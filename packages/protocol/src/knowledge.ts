@@ -1,0 +1,407 @@
+import { z } from 'zod';
+
+export const KnowledgeSourceTypeSchema = z.enum([
+  'feishu_wiki',
+  'feishu_folder',
+  'feishu_doc',
+  'feishu_chat',
+  'manual'
+]);
+export type KnowledgeSourceType = z.infer<typeof KnowledgeSourceTypeSchema>;
+
+export const KnowledgeTagColorSchema = z.enum([
+  'indigo',
+  'emerald',
+  'amber',
+  'rose',
+  'sky',
+  'violet',
+  'slate'
+]);
+export type KnowledgeTagColor = z.infer<typeof KnowledgeTagColorSchema>;
+
+export const KnowledgeFolderSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  parentId: z.string().nullable().default(null),
+  sourceRef: z.string().nullable().default(null),
+  sortOrder: z.number().int().default(0),
+  docCount: z.number().int().min(0).default(0),
+  createdAt: z.string(),
+  updatedAt: z.string()
+});
+export type KnowledgeFolder = z.infer<typeof KnowledgeFolderSchema>;
+
+export const CreateKnowledgeFolderInputSchema = z.object({
+  name: z.string().trim().min(1, '请输入文件夹名称').max(100),
+  parentId: z.string().nullable().optional().default(null),
+  sourceRef: z.string().nullable().optional()
+});
+export type CreateKnowledgeFolderInput = z.infer<typeof CreateKnowledgeFolderInputSchema>;
+
+export const UpdateKnowledgeFolderInputSchema = z.object({
+  name: z.string().trim().min(1, '文件夹名称不能为空').max(100).optional(),
+  parentId: z.string().nullable().optional(),
+  sortOrder: z.number().int().optional()
+});
+export type UpdateKnowledgeFolderInput = z.infer<typeof UpdateKnowledgeFolderInputSchema>;
+
+export const KnowledgeTagSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  color: KnowledgeTagColorSchema.default('indigo'),
+  docCount: z.number().int().min(0).default(0),
+  createdAt: z.string(),
+  updatedAt: z.string()
+});
+export type KnowledgeTag = z.infer<typeof KnowledgeTagSchema>;
+
+export const CreateKnowledgeTagInputSchema = z.object({
+  name: z.string().trim().min(1, '请输入标签名称').max(64),
+  color: KnowledgeTagColorSchema.default('indigo')
+});
+export type CreateKnowledgeTagInput = z.infer<typeof CreateKnowledgeTagInputSchema>;
+
+export const UpdateKnowledgeTagInputSchema = z.object({
+  name: z.string().trim().min(1, '标签名称不能为空').max(64).optional(),
+  color: KnowledgeTagColorSchema.optional()
+});
+export type UpdateKnowledgeTagInput = z.infer<typeof UpdateKnowledgeTagInputSchema>;
+
+export const KnowledgeSourceSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  sourceType: KnowledgeSourceTypeSchema,
+  externalRef: z.string(),
+  scopeTag: z.string().default('general'),
+  folderId: z.string().nullable().default(null),
+  tags: z.array(z.string()).default([]),
+  enabled: z.boolean().default(true),
+  syncCursor: z.string().nullable().default(null),
+  lastSyncedAt: z.string().nullable().default(null),
+  lastError: z.string().default(''),
+  docCount: z.number().int().min(0).default(0),
+  createdAt: z.string(),
+  updatedAt: z.string()
+});
+export type KnowledgeSource = z.infer<typeof KnowledgeSourceSchema>;
+
+export const CreateKnowledgeSourceInputSchema = z.object({
+  name: z.string().trim().min(1, '请输入数据源名称').max(120),
+  sourceType: KnowledgeSourceTypeSchema,
+  externalRef: z.string().trim().min(1, '请输入飞书链接、Wiki 空间 ID、文件夹 Token 或群 ID').max(500),
+  scopeTag: z.string().trim().min(1).max(64).default('general'),
+  folderId: z.string().nullable().optional().default(null),
+  tags: z.array(z.string().trim().min(1).max(64)).max(20).optional().default([]),
+  enabled: z.boolean().default(true)
+});
+export type CreateKnowledgeSourceInput = z.infer<typeof CreateKnowledgeSourceInputSchema>;
+
+export const UpdateKnowledgeSourceInputSchema = z.object({
+  name: z.string().trim().min(1, '数据源名称不能为空').max(120).optional(),
+  scopeTag: z.string().trim().min(1).max(64).optional(),
+  enabled: z.boolean().optional()
+});
+export type UpdateKnowledgeSourceInput = z.infer<typeof UpdateKnowledgeSourceInputSchema>;
+
+export const KnowledgeDocSchema = z.object({
+  id: z.string(),
+  sourceId: z.string().nullable().default(null),
+  folderId: z.string().nullable().default(null),
+  docToken: z.string(),
+  docType: z.string().default('docx'),
+  title: z.string(),
+  url: z.string().default(''),
+  scopeTag: z.string().default('general'),
+  tags: z.array(z.string()).default([]),
+  archived: z.boolean().default(false),
+  revisionId: z.string().nullable().default(null),
+  remoteUpdatedAt: z.string().nullable().default(null),
+  contentMarkdown: z.string().default(''),
+  summary: z.string().default(''),
+  chunkCount: z.number().int().min(0).default(0),
+  syncedAt: z.string(),
+  updatedAt: z.string()
+});
+export type KnowledgeDoc = z.infer<typeof KnowledgeDocSchema>;
+
+export const CreateManualDocInputSchema = z.object({
+  title: z.string().trim().min(1, '请输入文档标题').max(200),
+  contentMarkdown: z.string().trim().min(1, '请输入文档正文（支持 Markdown）'),
+  scopeTag: z.string().trim().min(1).max(64).default('general'),
+  folderId: z.string().nullable().optional().default(null),
+  tags: z.array(z.string().trim().min(1).max(64)).max(20).optional().default([]),
+  url: z.string().default('')
+});
+export type CreateManualDocInput = z.infer<typeof CreateManualDocInputSchema>;
+
+export const UpdateKnowledgeDocInputSchema = z.object({
+  title: z.string().trim().min(1, '文档标题不能为空').max(200).optional(),
+  folderId: z.string().nullable().optional(),
+  tags: z.array(z.string().trim().min(1).max(64)).max(20).optional(),
+  archived: z.boolean().optional(),
+  contentMarkdown: z.string().trim().min(1, '文档正文不能为空').optional()
+});
+export type UpdateKnowledgeDocInput = z.infer<typeof UpdateKnowledgeDocInputSchema>;
+
+export const BatchUpdateDocsInputSchema = z.object({
+  docIds: z.array(z.string().min(1)).min(1, '请至少选择一篇文档').max(200),
+  folderId: z.string().nullable().optional(),
+  archived: z.boolean().optional(),
+  addTags: z.array(z.string().trim().min(1).max(64)).max(20).optional(),
+  removeTags: z.array(z.string().trim().min(1).max(64)).max(20).optional()
+});
+export type BatchUpdateDocsInput = z.infer<typeof BatchUpdateDocsInputSchema>;
+
+export const KnowledgeChunkHitSchema = z.object({
+  chunkId: z.string(),
+  docId: z.string(),
+  docTitle: z.string(),
+  docUrl: z.string().default(''),
+  scopeTag: z.string(),
+  tags: z.array(z.string()).default([]),
+  headingPath: z.string(),
+  content: z.string(),
+  score: z.number()
+});
+export type KnowledgeChunkHit = z.infer<typeof KnowledgeChunkHitSchema>;
+
+export const QaStatusSchema = z.enum(['draft', 'approved', 'archived']);
+export type QaStatus = z.infer<typeof QaStatusSchema>;
+
+export const QaRiskLevelSchema = z.enum(['low', 'medium', 'high']);
+export type QaRiskLevel = z.infer<typeof QaRiskLevelSchema>;
+
+export const QaEntrySchema = z.object({
+  id: z.string(),
+  question: z.string(),
+  altQuestions: z.array(z.string()).default([]),
+  answer: z.string(),
+  scopeTag: z.string().default('general'),
+  status: QaStatusSchema.default('draft'),
+  sourceFeishuRef: z.string().nullable().default(null),
+  sourceLabel: z.string().default(''),
+  sanitizationNotes: z.string().default(''),
+  riskLevel: QaRiskLevelSchema.default('low'),
+  confidence: z.number().min(0).max(1).default(1),
+  autoManaged: z.boolean().default(false),
+  expiresAt: z.string().nullable().default(null),
+  supersedesQaId: z.string().nullable().default(null),
+  curatedReason: z.string().default(''),
+  createdAt: z.string(),
+  updatedAt: z.string()
+});
+export type QaEntry = z.infer<typeof QaEntrySchema>;
+
+export const CreateQaInputSchema = z.object({
+  question: z.string().trim().min(1, '请输入标准问题').max(500),
+  altQuestions: z.array(z.string().trim().min(1).max(300)).max(10).default([]),
+  answer: z.string().trim().min(1, '请输入标准答复').max(6000),
+  scopeTag: z.string().trim().min(1).max(64).default('general'),
+  status: QaStatusSchema.default('approved'),
+  sourceFeishuRef: z.string().nullable().optional(),
+  sourceLabel: z.string().max(120).default('人工录入'),
+  sanitizationNotes: z.string().max(500).default(''),
+  riskLevel: QaRiskLevelSchema.optional(),
+  confidence: z.number().min(0).max(1).optional(),
+  autoManaged: z.boolean().optional(),
+  expiresAt: z.string().nullable().optional(),
+  supersedesQaId: z.string().nullable().optional(),
+  curatedReason: z.string().max(500).optional()
+});
+export type CreateQaInput = z.infer<typeof CreateQaInputSchema>;
+
+export const UpdateQaInputSchema = z.object({
+  question: z.string().trim().min(1).max(500).optional(),
+  altQuestions: z.array(z.string().trim().min(1).max(300)).max(10).optional(),
+  answer: z.string().trim().min(1).max(6000).optional(),
+  scopeTag: z.string().trim().min(1).max(64).optional(),
+  status: QaStatusSchema.optional(),
+  riskLevel: QaRiskLevelSchema.optional(),
+  confidence: z.number().min(0).max(1).optional(),
+  autoManaged: z.boolean().optional(),
+  expiresAt: z.string().nullable().optional(),
+  curatedReason: z.string().max(500).optional(),
+  sanitizationNotes: z.string().max(500).optional()
+});
+export type UpdateQaInput = z.infer<typeof UpdateQaInputSchema>;
+
+export const QaAutopilotModeSchema = z.enum(['full_auto', 'guard_high_risk']);
+export type QaAutopilotMode = z.infer<typeof QaAutopilotModeSchema>;
+
+export const QaAutopilotConfigSchema = z.object({
+  enabled: z.boolean().default(true),
+  mode: QaAutopilotModeSchema.default('full_auto'),
+  autoLearnFromHumanReplies: z.boolean().default(true),
+  autoSyncFeishuChats: z.boolean().default(true),
+  autoExpireEnabled: z.boolean().default(true),
+  autoReconcileDocConflicts: z.boolean().default(true),
+  notifyFeishuOnHighRisk: z.boolean().default(true),
+  notifyFeishuOnAllAuto: z.boolean().default(false),
+  minConfidence: z.number().min(0.4).max(0.99).default(0.72)
+});
+export type QaAutopilotConfig = z.infer<typeof QaAutopilotConfigSchema>;
+
+export const UpdateQaAutopilotConfigInputSchema = QaAutopilotConfigSchema.partial();
+export type UpdateQaAutopilotConfigInput = z.infer<typeof UpdateQaAutopilotConfigInputSchema>;
+
+export const QaCurationActionSchema = z.enum([
+  'add',
+  'update',
+  'supersede',
+  'auto_expire',
+  'rollback',
+  'doc_conflict_archive'
+]);
+export type QaCurationAction = z.infer<typeof QaCurationActionSchema>;
+
+export const QaCurationSourceKindSchema = z.enum([
+  'feishu_chat',
+  'human_reply',
+  'wecom_servicer',
+  'transcript_paste',
+  'doc_sync',
+  'scheduler'
+]);
+export type QaCurationSourceKind = z.infer<typeof QaCurationSourceKindSchema>;
+
+export const QaSnapshotSchema = z.object({
+  id: z.string(),
+  question: z.string(),
+  altQuestions: z.array(z.string()).default([]),
+  answer: z.string(),
+  scopeTag: z.string().default('general'),
+  status: QaStatusSchema,
+  riskLevel: QaRiskLevelSchema.default('low'),
+  confidence: z.number().default(1),
+  autoManaged: z.boolean().default(false),
+  expiresAt: z.string().nullable().default(null),
+  supersedesQaId: z.string().nullable().default(null),
+  curatedReason: z.string().default(''),
+  sanitizationNotes: z.string().default('')
+});
+export type QaSnapshot = z.infer<typeof QaSnapshotSchema>;
+
+export const QaCurationEventSchema = z.object({
+  id: z.string(),
+  action: QaCurationActionSchema,
+  sourceKind: QaCurationSourceKindSchema,
+  sourceLabel: z.string().default(''),
+  qaId: z.string().nullable().default(null),
+  previousQaId: z.string().nullable().default(null),
+  riskLevel: QaRiskLevelSchema.default('low'),
+  summary: z.string(),
+  reason: z.string().default(''),
+  beforeSnapshot: QaSnapshotSchema.nullable().default(null),
+  afterSnapshot: QaSnapshotSchema.nullable().default(null),
+  notifiedFeishu: z.boolean().default(false),
+  rolledBackAt: z.string().nullable().default(null),
+  createdAt: z.string()
+});
+export type QaCurationEvent = z.infer<typeof QaCurationEventSchema>;
+
+export const IngestQaTranscriptInputSchema = z.object({
+  transcript: z.string().trim().min(4, '请粘贴需要 AI 消化的聊天记录或运营笔记').max(80_000),
+  sourceLabel: z.string().trim().max(120).optional(),
+  scopeTag: z.string().trim().max(64).optional()
+});
+export type IngestQaTranscriptInput = z.infer<typeof IngestQaTranscriptInputSchema>;
+
+export const QaCurationRunResultSchema = z.object({
+  added: z.number().int().min(0),
+  updated: z.number().int().min(0),
+  superseded: z.number().int().min(0),
+  drafted: z.number().int().min(0),
+  ignored: z.number().int().min(0),
+  expired: z.number().int().min(0),
+  notifiedFeishu: z.boolean().default(false),
+  events: z.array(QaCurationEventSchema).default([]),
+  summary: z.string()
+});
+export type QaCurationRunResult = z.infer<typeof QaCurationRunResultSchema>;
+
+export const FeishuChatGroupItemSchema = z.object({
+  chatId: z.string(),
+  name: z.string(),
+  description: z.string().default(''),
+  external: z.boolean().default(false),
+  chatMode: z.string().default('group'),
+  alreadyBound: z.boolean().default(false),
+  boundSourceId: z.string().nullable().default(null)
+});
+export type FeishuChatGroupItem = z.infer<typeof FeishuChatGroupItemSchema>;
+
+export const QaHitSchema = z.object({
+  id: z.string(),
+  question: z.string(),
+  answer: z.string(),
+  scopeTag: z.string(),
+  score: z.number()
+});
+export type QaHit = z.infer<typeof QaHitSchema>;
+
+export const HybridSearchInputSchema = z.object({
+  query: z.string().trim().min(1).max(500),
+  allowedScopes: z.array(z.string()).default(['general']),
+  limit: z.number().int().min(1).max(20).default(5)
+});
+export type HybridSearchInput = z.infer<typeof HybridSearchInputSchema>;
+
+export const FeishuAuthStatusSchema = z.object({
+  driver: z.enum(['openapi', 'lark-cli', 'disabled']),
+  connected: z.boolean(),
+  userAuthorized: z.boolean(),
+  userName: z.string().default(''),
+  openId: z.string().default(''),
+  grantedScopes: z.array(z.string()).default([]),
+  hasDocsScopes: z.boolean().default(false),
+  hasImScopes: z.boolean().default(false),
+  error: z.string().default('')
+});
+export type FeishuAuthStatus = z.infer<typeof FeishuAuthStatusSchema>;
+
+export const FeishuQrAuthSessionSchema = z.object({
+  sessionId: z.string(),
+  driver: z.enum(['openapi', 'lark-cli']),
+  status: z.enum(['pending', 'authorized', 'expired', 'failed']),
+  verificationUrl: z.string(),
+  userCode: z.string().default(''),
+  qrCodeDataUrl: z.string(),
+  expiresAt: z.string(),
+  message: z.string().default(''),
+  userName: z.string().default('')
+});
+export type FeishuQrAuthSession = z.infer<typeof FeishuQrAuthSessionSchema>;
+
+export const FeishuBulkDocSyncStatusSchema = z.object({
+  running: z.boolean(),
+  phase: z.enum(['idle', 'discovering', 'syncing', 'completed', 'failed']),
+  discoveredCount: z.number().int().min(0),
+  syncedCount: z.number().int().min(0),
+  skippedCount: z.number().int().min(0),
+  failedCount: z.number().int().min(0),
+  currentTitle: z.string().default(''),
+  lastFinishedAt: z.string().nullable().default(null),
+  lastError: z.string().default(''),
+  autoSyncAllDocsEnabled: z.boolean().default(false),
+  defaultScopeTag: z.string().default('general'),
+  defaultFolderId: z.string().nullable().default(null),
+  defaultTags: z.array(z.string()).default([])
+});
+export type FeishuBulkDocSyncStatus = z.infer<typeof FeishuBulkDocSyncStatusSchema>;
+
+export const StartFeishuBulkSyncInputSchema = z.object({
+  scopeTag: z.string().trim().min(1).max(64).optional(),
+  folderId: z.string().nullable().optional(),
+  tags: z.array(z.string().trim().min(1).max(64)).max(20).optional().default([]),
+  force: z.boolean().default(false)
+});
+export type StartFeishuBulkSyncInput = z.infer<typeof StartFeishuBulkSyncInputSchema>;
+
+export const UpdateFeishuAutoSyncInputSchema = z.object({
+  enabled: z.boolean(),
+  scopeTag: z.string().trim().min(1).max(64).optional(),
+  folderId: z.string().nullable().optional(),
+  tags: z.array(z.string().trim().min(1).max(64)).max(20).optional()
+});
+export type UpdateFeishuAutoSyncInput = z.infer<typeof UpdateFeishuAutoSyncInputSchema>;

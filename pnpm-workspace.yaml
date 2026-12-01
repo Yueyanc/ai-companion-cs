@@ -1,0 +1,12 @@
+packages:
+  - "packages/*"
+  - "apps/*"
+
+allowBuilds:
+  esbuild: true
+  protobufjs: true
+
+minimumReleaseAgeExclude:
+  - "@ai-sdk/gateway@4.0.159"
+  - "@ai-sdk/react@4.0.191"
+  - ai@7.0.186

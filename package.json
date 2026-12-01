@@ -1,0 +1,26 @@
+{
+  "name": "ai-companion-cs",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@12.11.2",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "dev": "pnpm --parallel --filter @companion/server --filter @companion/web dev",
+    "dev:server": "pnpm --filter @companion/server dev",
+    "dev:web": "pnpm --filter @companion/web dev",
+    "build": "pnpm --filter @companion/protocol build && pnpm --filter @companion/db build && pnpm --filter @companion/server build && pnpm --filter @companion/web build",
+    "typecheck": "pnpm -r typecheck",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "check": "pnpm build && pnpm typecheck && pnpm test"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2",
+    "vitest": "^3.1.1"
+  }
+}

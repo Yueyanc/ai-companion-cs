@@ -1,0 +1,1060 @@
+import { useChat, type UIMessage } from '@ai-sdk/react';
+import {
+  ActionBarPrimitive,
+  AssistantRuntimeProvider,
+  AttachmentPrimitive,
+  AuiIf,
+  ComposerPrimitive,
+  ErrorPrimitive,
+  MessagePrimitive,
+  ThreadPrimitive,
+  useAuiState,
+  type AttachmentAdapter,
+  type CompleteAttachment,
+  type PendingAttachment,
+  type ReasoningMessagePartProps,
+  type ToolCallMessagePartProps
+} from '@assistant-ui/react';
+import { useAISDKRuntime } from '@assistant-ui/react-ai-sdk';
+import { MarkdownTextPrimitive } from '@assistant-ui/react-markdown';
+import type { Client, Conversation, ConversationMessage } from '@companion/protocol';
+import { DefaultChatTransport } from 'ai';
+import {
+  AlertTriangle,
+  ArrowDown,
+  ArrowUp,
+  BookOpen,
+  Brain,
+  CalendarClock,
+  Check,
+  CheckCircle2,
+  ChevronRight,
+  Copy,
+  FileText,
+  ImagePlus,
+  KeyRound,
+  Loader2,
+  RefreshCw,
+  Search,
+  Sparkles,
+  Square,
+  Trash2,
+  UserCheck,
+  Wrench,
+  X,
+  ZoomIn
+} from 'lucide-react';
+import { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
+import { toast } from 'sonner';
+import { Button } from '../../components/ui/button';
+import { Dialog, DialogContent, DialogTitle } from '../../components/ui/dialog';
+import { cn } from '../../lib/utils';
+
+const ImagePreviewContext = createContext<((img: { url: string; name: string }) => void) | null>(
+  null
+);
+
+function readFileAsDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result ?? ''));
+    reader.onerror = () => reject(new Error('读取图片失败'));
+    reader.readAsDataURL(file);
+  });
+}
+
+async function encodeImageForChat(file: File): Promise<{ dataUrl: string; mediaType: string }> {
+  // Keep small files and animated GIFs untouched
+  if (file.type === 'image/gif' || file.size <= 450 * 1024) {
+    return { dataUrl: await readFileAsDataUrl(file), mediaType: file.type || 'image/png' };
+  }
+
+  try {
+    const bitmap = await createImageBitmap(file);
+    const MAX_EDGE = 1600;
+    const scale = Math.min(1, MAX_EDGE / Math.max(bitmap.width, bitmap.height));
+    const width = Math.max(1, Math.round(bitmap.width * scale));
+    const height = Math.max(1, Math.round(bitmap.height * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      bitmap.close();
+      return { dataUrl: await readFileAsDataUrl(file), mediaType: file.type || 'image/png' };
+    }
+    ctx.drawImage(bitmap, 0, 0, width, height);
+    bitmap.close();
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.86);
+    return { dataUrl, mediaType: 'image/jpeg' };
+  } catch {
+    return { dataUrl: await readFileAsDataUrl(file), mediaType: file.type || 'image/png' };
+  }
+}
+
+class CompressedImageAttachmentAdapter implements AttachmentAdapter {
+  accept = 'image/*';
+
+  async add({ file }: { file: File }): Promise<PendingAttachment> {
+    if (!file.type.startsWith('image/')) {
+      toast.error('目前仅支持发送图片（PNG / JPG / WebP / GIF）');
+      throw new Error('仅支持图片格式');
+    }
+    if (file.size > 15 * 1024 * 1024) {
+      toast.error('单张图片请小于 15MB');
+      throw new Error('图片体积过大');
+    }
+    return {
+      id: `img_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      type: 'image',
+      name: file.name || `screenshot-${Date.now()}.png`,
+      contentType: file.type || 'image/png',
+      file,
+      status: { type: 'requires-action', reason: 'composer-send' }
+    };
+  }
+
+  async send(attachment: PendingAttachment): Promise<CompleteAttachment> {
+    const { dataUrl, mediaType } = await encodeImageForChat(attachment.file);
+    return {
+      id: attachment.id,
+      type: 'image',
+      name: attachment.name,
+      contentType: mediaType,
+      content: [{ type: 'image', image: dataUrl }],
+      status: { type: 'complete' }
+    };
+  }
+
+  async remove(): Promise<void> {
+    // No-op: local object URLs are revoked on unmount
+  }
+}
+
+function useAttachmentImagePreview(): { url: string; name: string } {
+  const name = useAuiState(s => s.attachment.name || '图片');
+  const file = useAuiState(s => s.attachment.file);
+  const directUrl = useAuiState(s => {
+    const parts = s.attachment.content;
+    if (!parts) return '';
+    for (const p of parts) {
+      if (p.type === 'image' && typeof p.image === 'string') return p.image;
+    }
+    return '';
+  });
+
+  const [blobUrl, setBlobUrl] = useState('');
+  useEffect(() => {
+    if (directUrl || !file) {
+      setBlobUrl('');
+      return;
+    }
+    const created = URL.createObjectURL(file);
+    setBlobUrl(created);
+    return () => URL.revokeObjectURL(created);
+  }, [directUrl, file]);
+
+  return { url: directUrl || blobUrl, name };
+}
+
+function ComposerImageThumb() {
+  const { url, name } = useAttachmentImagePreview();
+  const openPreview = useContext(ImagePreviewContext);
+
+  return (
+    <AttachmentPrimitive.Root className="group relative h-16 w-16 shrink-0 overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--surface-subtle)] shadow-[var(--shadow-xs)]">
+      {url ? (
+        <button
+          type="button"
+          onClick={() => openPreview?.({ url, name })}
+          title={`预览 ${name}`}
+          className="h-full w-full cursor-pointer"
+        >
+          <img src={url} alt={name} className="h-full w-full object-cover" />
+        </button>
+      ) : (
+        <div className="flex h-full w-full items-center justify-center text-[10px] text-[var(--text-muted)]">
+          图片
+        </div>
+      )}
+      <AttachmentPrimitive.Remove asChild>
+        <button
+          type="button"
+          title="移除图片"
+          className="pressable absolute right-1 top-1 inline-flex h-5 w-5 items-center justify-center rounded-full bg-stone-900/75 text-white shadow hover:bg-rose-600 cursor-pointer"
+        >
+          <X className="h-3 w-3" />
+        </button>
+      </AttachmentPrimitive.Remove>
+    </AttachmentPrimitive.Root>
+  );
+}
+
+function MessageImageAttachment() {
+  const { url, name } = useAttachmentImagePreview();
+  const openPreview = useContext(ImagePreviewContext);
+  if (!url) return null;
+
+  return (
+    <AttachmentPrimitive.Root className="group relative overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-subtle)] shadow-[var(--shadow-xs)]">
+      <button
+        type="button"
+        onClick={() => openPreview?.({ url, name })}
+        title={`查看大图：${name}`}
+        className="relative block max-h-56 max-w-[260px] cursor-pointer overflow-hidden"
+      >
+        <img
+          src={url}
+          alt={name}
+          className="max-h-56 max-w-[260px] object-cover transition-transform duration-200 group-hover:scale-[1.02]"
+        />
+        <span className="pointer-events-none absolute right-2 bottom-2 inline-flex items-center gap-1 rounded-md bg-stone-950/65 px-1.5 py-0.5 text-[10px] text-white opacity-0 transition-opacity group-hover:opacity-100">
+          <ZoomIn className="h-2.5 w-2.5" />
+          查看大图
+        </span>
+      </button>
+    </AttachmentPrimitive.Root>
+  );
+}
+
+const TOOL_META: Record<
+  string,
+  { label: string; runningLabel: string; icon: React.ComponentType<{ className?: string }> }
+> = {
+  search_qa: { label: '检索精选 Q&A', runningLabel: '正在检索精选 Q&A…', icon: Search },
+  search_docs: { label: '检索飞书知识库', runningLabel: '正在检索飞书知识库…', icon: BookOpen },
+  read_full_doc: { label: '通读完整 SOP', runningLabel: '正在通读完整 SOP…', icon: FileText },
+  update_client_memory: {
+    label: '更新学员长期记忆',
+    runningLabel: '正在更新学员记忆…',
+    icon: Brain
+  },
+  schedule_followup: {
+    label: '预约主动跟进',
+    runningLabel: '正在预约主动跟进…',
+    icon: CalendarClock
+  },
+  handoff_to_human: {
+    label: '转人工运营接待',
+    runningLabel: '正在转人工并发送告警…',
+    icon: UserCheck
+  },
+  redeem_activation_code: {
+    label: '核销陪跑激活码',
+    runningLabel: '正在核销激活码…',
+    icon: KeyRound
+  }
+};
+
+const STARTER_PROMPTS = [
+  {
+    title: '问单价与报备',
+    prompt: 'CapCut 拉新美区多少钱一单？怎么开白报备？'
+  },
+  {
+    title: '纯小白起步',
+    prompt: '我是纯小白想做番茄小说推文，手机和账号怎么准备？'
+  },
+  {
+    title: '测查单转人工',
+    prompt: '我昨天回填了 5 单怎么后台没统计到，帮我查一下转人工'
+  }
+];
+
+function dbMessagesToUiMessages(dbMessages: ConversationMessage[]): UIMessage[] {
+  return dbMessages
+    .filter(m => m.role === 'customer' || m.role === 'assistant' || m.role === 'human_agent')
+    .map(m => {
+      if (m.role === 'customer') {
+        const parts: UIMessage['parts'] = [];
+        for (const att of m.attachments ?? []) {
+          parts.push({
+            type: 'file',
+            url: att.url,
+            mediaType: att.mediaType,
+            filename: att.filename
+          });
+        }
+        if (m.content.trim()) {
+          parts.push({ type: 'text', text: m.content });
+        }
+        return {
+          id: m.id,
+          role: 'user' as const,
+          parts
+        };
+      }
+      const parts: UIMessage['parts'] = [];
+      if (m.reasoningText && m.reasoningText.trim()) {
+        parts.push({
+          type: 'reasoning',
+          text: m.reasoningText.trim(),
+          state: 'done'
+        });
+      }
+      m.toolTraces.forEach((tr, idx) => {
+        parts.push({
+          type: 'dynamic-tool',
+          toolName: tr.toolName,
+          toolCallId: `${m.id}_tr_${idx}`,
+          state: 'output-available',
+          input: tr.args,
+          output: { summary: tr.resultPreview, durationMs: tr.durationMs }
+        });
+      });
+      parts.push({
+        type: 'text',
+        text: m.role === 'human_agent' ? `**【人工运营回复】**\n\n${m.content}` : m.content
+      });
+      return {
+        id: m.id,
+        role: 'assistant' as const,
+        parts
+      };
+    });
+}
+
+function summarizeToolResult(toolName: string, result: unknown): {
+  summary: string;
+  docTitles: string[];
+} {
+  if (!result || typeof result !== 'object') {
+    return { summary: result ? String(result).slice(0, 100) : '', docTitles: [] };
+  }
+  const obj = result as Record<string, unknown>;
+  if (typeof obj.summary === 'string') {
+    return { summary: obj.summary, docTitles: [] };
+  }
+  if (typeof obj.error === 'string') {
+    return { summary: obj.error, docTitles: [] };
+  }
+  if ((toolName === 'search_docs' || toolName === 'search_qa') && Array.isArray(obj.hits)) {
+    const hits = obj.hits as Array<Record<string, unknown>>;
+    const titles = Array.from(
+      new Set(
+        hits
+          .map(h => String(h.docTitle ?? h.question ?? '').trim())
+          .filter(Boolean)
+      )
+    ).slice(0, 4);
+    if (hits.length === 0) return { summary: '未命中相关条目', docTitles: [] };
+    return {
+      summary: `命中 ${hits.length} 条`,
+      docTitles: titles
+    };
+  }
+  if (toolName === 'read_full_doc' && typeof obj.title === 'string') {
+    return { summary: `已通读《${obj.title}》`, docTitles: [] };
+  }
+  if (toolName === 'update_client_memory') {
+    const added = Number(obj.addedCount ?? 0);
+    const superseded = Number(obj.supersededCount ?? 0);
+    return { summary: `新增 ${added} 条记忆，归档 ${superseded} 条`, docTitles: [] };
+  }
+  if (toolName === 'schedule_followup' && obj.ok) {
+    return { summary: '已创建 48h 窗口内跟进任务', docTitles: [] };
+  }
+  if (toolName === 'handoff_to_human' && obj.ok) {
+    return { summary: '已切换人工接待并推送飞书告警', docTitles: [] };
+  }
+  return { summary: '执行完成', docTitles: [] };
+}
+
+function extractReasoningHeadline(raw: string): string {
+  const firstLine = raw
+    .split('\n')
+    .map(l => l.replace(/^[#>*\s`]+/, '').replace(/\*+/g, '').trim())
+    .find(Boolean);
+  if (!firstLine) return '';
+  return firstLine.length > 42 ? `${firstLine.slice(0, 42)}…` : firstLine;
+}
+
+function AssistantLiveStatus({
+  label,
+  hasPrecedingContent
+}: {
+  label: string;
+  hasPrecedingContent: boolean;
+}) {
+  const [elapsedSec, setElapsedSec] = useState(0);
+
+  useEffect(() => {
+    const started = Date.now();
+    setElapsedSec(0);
+    const timer = window.setInterval(() => {
+      setElapsedSec((Date.now() - started) / 1000);
+    }, 150);
+    return () => window.clearInterval(timer);
+  }, [label]);
+
+  return (
+    <div
+      className={cn(
+        'flex items-center gap-2.5 text-[12.5px]',
+        hasPrecedingContent ? 'mt-2.5 border-t border-[var(--border-subtle)]/70 pt-2.5' : 'py-0.5'
+      )}
+    >
+      <span className="inline-flex items-center gap-1" aria-hidden="true">
+        <span className="typing-dot" />
+        <span className="typing-dot" />
+        <span className="typing-dot" />
+      </span>
+      <span className="text-shimmer font-medium">{label}</span>
+      {elapsedSec >= 0.5 ? (
+        <span className="ml-auto font-mono text-[10.5px] tabular-nums text-[var(--text-muted)]">
+          {elapsedSec.toFixed(1)}s
+        </span>
+      ) : null}
+    </div>
+  );
+}
+
+const SuppressEmptyPart = () => null;
+
+function SimulatorReasoning({ text, status }: ReasoningMessagePartProps) {
+  const isRunning = status.type === 'running';
+  const [userPinned, setUserPinned] = useState<boolean | null>(null);
+  const [autoOpen, setAutoOpen] = useState<boolean>(isRunning);
+  const [elapsedSec, setElapsedSec] = useState(0);
+  const startedAtRef = useRef<number | null>(null);
+  const scrollBoxRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!isRunning) return;
+    setAutoOpen(true);
+    if (startedAtRef.current === null) {
+      startedAtRef.current = Date.now();
+    }
+    const timer = window.setInterval(() => {
+      if (startedAtRef.current !== null) {
+        setElapsedSec((Date.now() - startedAtRef.current) / 1000);
+      }
+    }, 150);
+    return () => window.clearInterval(timer);
+  }, [isRunning]);
+
+  useEffect(() => {
+    if (isRunning) return;
+    if (!autoOpen) return;
+    const t = window.setTimeout(() => setAutoOpen(false), 650);
+    return () => window.clearTimeout(t);
+  }, [isRunning, autoOpen]);
+
+  useEffect(() => {
+    if (isRunning && scrollBoxRef.current) {
+      scrollBoxRef.current.scrollTop = scrollBoxRef.current.scrollHeight;
+    }
+  }, [isRunning, text]);
+
+  const isOpen = userPinned !== null ? userPinned : autoOpen;
+  const trimmed = text.trim();
+  const charCount = trimmed.length;
+  const headline = useMemo(() => extractReasoningHeadline(trimmed), [trimmed]);
+
+  if (!trimmed && !isRunning) return null;
+
+  return (
+    <div
+      className={cn(
+        'chat-msg-enter my-1.5 rounded-xl border transition-colors',
+        isRunning
+          ? 'border-[var(--brand-border)] bg-[var(--brand-soft)]/35'
+          : 'border-[var(--border-subtle)] bg-[var(--surface-subtle)]/55'
+      )}
+    >
+      <button
+        type="button"
+        onClick={() => setUserPinned(!isOpen)}
+        className="flex w-full items-center gap-2 px-3 py-2 text-left text-[12px] hover:bg-[var(--surface-hover)]/50 rounded-xl cursor-pointer"
+      >
+        {isRunning ? (
+          <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--brand)]" />
+        ) : (
+          <Brain className="h-3.5 w-3.5 shrink-0 text-[var(--brand)] opacity-80" />
+        )}
+
+        {isRunning ? (
+          <span className="text-shimmer font-medium shrink-0">正在深度思考…</span>
+        ) : (
+          <span className="font-medium text-[var(--text-secondary)] shrink-0">深度思考</span>
+        )}
+
+        {!isOpen && headline ? (
+          <span className="truncate text-[11px] text-[var(--text-muted)]">· {headline}</span>
+        ) : null}
+
+        <span className="ml-auto flex shrink-0 items-center gap-1.5">
+          {elapsedSec > 0.2 ? (
+            <span className="rounded-md bg-[var(--surface-card)]/80 px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-[var(--text-muted)]">
+              {elapsedSec.toFixed(1)}s
+            </span>
+          ) : null}
+          {!isRunning && charCount > 0 ? (
+            <span className="text-[10.5px] tabular-nums text-[var(--text-muted)]">
+              {charCount} 字
+            </span>
+          ) : null}
+          <ChevronRight
+            className={cn(
+              'h-3.5 w-3.5 text-[var(--text-muted)] transition-transform duration-150',
+              isOpen && 'rotate-90'
+            )}
+          />
+        </span>
+      </button>
+
+      <div className="collapse-grid" data-open={isOpen ? 'true' : 'false'}>
+        <div>
+          <div
+            ref={scrollBoxRef}
+            className="max-h-56 overflow-y-auto border-t border-[var(--border-subtle)] px-3 py-2.5"
+          >
+            <div className="md-prose border-l-2 border-[var(--brand-border)] pl-2.5 text-[12px] leading-relaxed text-[var(--text-secondary)] [&_p]:text-[var(--text-secondary)] [&_p]:my-1 [&_strong]:text-[var(--text-primary)]">
+              {trimmed ? (
+                <ReactMarkdown remarkPlugins={[remarkGfm]}>{trimmed}</ReactMarkdown>
+              ) : (
+                <span>正在推演检索策略与回复思路…</span>
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function SimulatorToolCall({
+  toolName,
+  args,
+  result,
+  status
+}: ToolCallMessagePartProps<Record<string, unknown>, unknown>) {
+  const [expanded, setExpanded] = useState(false);
+  const meta = TOOL_META[toolName] ?? {
+    label: toolName,
+    runningLabel: `正在调用 ${toolName}…`,
+    icon: Wrench
+  };
+  const Icon = meta.icon;
+  const isRunning = status.type === 'running';
+  const isError = status.type === 'incomplete' && status.reason === 'error';
+  const { summary, docTitles } = useMemo(
+    () => (isRunning ? { summary: '', docTitles: [] } : summarizeToolResult(toolName, result)),
+    [isRunning, toolName, result]
+  );
+
+  const queryPreview =
+    args && typeof args === 'object'
+      ? String(args.query ?? args.topic ?? args.reason ?? args.code ?? '').trim()
+      : '';
+
+  return (
+    <div
+      className={cn(
+        'my-1.5 rounded-xl border text-[11.5px] transition-colors',
+        isRunning
+          ? 'border-[var(--brand-border)] bg-[var(--brand-soft)]/35'
+          : 'border-[var(--border-subtle)] bg-[var(--surface-subtle)]/70'
+      )}
+    >
+      <button
+        type="button"
+        onClick={() => setExpanded(e => !e)}
+        className="flex w-full items-center gap-2 px-2.5 py-1.5 text-left hover:bg-[var(--surface-hover)]/60 rounded-xl cursor-pointer"
+      >
+        {isRunning ? (
+          <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--brand)]" />
+        ) : isError ? (
+          <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-rose-500" />
+        ) : (
+          <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
+        )}
+        <Icon className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
+        <span
+          className={cn(
+            'font-medium',
+            isRunning ? 'text-shimmer' : 'text-[var(--text-primary)]'
+          )}
+        >
+          {isRunning ? meta.runningLabel : meta.label}
+        </span>
+        {queryPreview ? (
+          <span className="truncate rounded bg-[var(--surface-card)] px-1.5 py-0.5 text-[10.5px] text-[var(--text-secondary)]">
+            {queryPreview}
+          </span>
+        ) : null}
+        {!isRunning && summary ? (
+          <span className="truncate text-[11px] text-[var(--text-muted)]">· {summary}</span>
+        ) : null}
+        <ChevronRight
+          className={cn(
+            'ml-auto h-3.5 w-3.5 shrink-0 text-[var(--text-muted)] transition-transform duration-150',
+            expanded && 'rotate-90'
+          )}
+        />
+      </button>
+
+      {!isRunning && docTitles.length > 0 ? (
+        <div className="flex flex-wrap gap-1 px-2.5 pb-2">
+          {docTitles.map(title => (
+            <span
+              key={title}
+              className="inline-flex items-center gap-1 rounded-md bg-emerald-500/10 px-2 py-0.5 text-[10.5px] font-medium text-emerald-700 dark:text-emerald-300"
+            >
+              <FileText className="h-2.5 w-2.5" />
+              {title}
+            </span>
+          ))}
+        </div>
+      ) : null}
+
+      <div className="collapse-grid" data-open={expanded ? 'true' : 'false'}>
+        <div>
+          <div className="border-t border-[var(--border-subtle)] px-3 py-2 space-y-1.5 font-mono text-[10.5px] text-[var(--text-secondary)]">
+            <div>
+              <div className="mb-0.5 text-[10px] font-sans font-semibold text-[var(--text-muted)]">
+                调用参数
+              </div>
+              <pre className="max-h-32 overflow-auto rounded-lg bg-[var(--surface-canvas)] p-2">
+                {JSON.stringify(args ?? {}, null, 2)}
+              </pre>
+            </div>
+            {!isRunning && result !== undefined ? (
+              <div>
+                <div className="mb-0.5 text-[10px] font-sans font-semibold text-[var(--text-muted)]">
+                  返回结果
+                </div>
+                <pre className="max-h-44 overflow-auto rounded-lg bg-[var(--surface-canvas)] p-2">
+                  {JSON.stringify(result, null, 2).slice(0, 2000)}
+                </pre>
+              </div>
+            ) : null}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function SimulatorMarkdownText() {
+  return (
+    <MarkdownTextPrimitive
+      remarkPlugins={[remarkGfm]}
+      smooth
+      className="md-prose text-[13px] leading-relaxed text-[var(--text-primary)]"
+    />
+  );
+}
+
+function UserMessage() {
+  const hasAttachments = useAuiState(s => (s.message.attachments?.length ?? 0) > 0);
+  const hasText = useAuiState(s =>
+    s.message.content.some(p => p.type === 'text' && p.text.trim().length > 0)
+  );
+
+  return (
+    <MessagePrimitive.Root className="chat-msg-enter group flex flex-col items-end gap-1.5 py-1.5">
+      {hasAttachments ? (
+        <div className="flex max-w-[82%] flex-wrap justify-end gap-1.5">
+          <MessagePrimitive.Attachments components={{ Image: MessageImageAttachment }} />
+        </div>
+      ) : null}
+
+      {hasText ? (
+        <div className="max-w-[82%] rounded-2xl rounded-tr-md bg-[var(--brand)] px-3.5 py-2.5 text-[13px] leading-relaxed text-white shadow-[var(--shadow-xs)] whitespace-pre-wrap break-words">
+          <MessagePrimitive.Parts />
+        </div>
+      ) : null}
+
+      {hasText ? (
+        <ActionBarPrimitive.Root
+          hideWhenRunning
+          autohide="not-last"
+          className="flex items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100"
+        >
+          <ActionBarPrimitive.Copy asChild>
+            <button
+              type="button"
+              title="复制消息"
+              className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[10.5px] text-[var(--text-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
+            >
+              <AuiIf condition={s => s.message.isCopied}>
+                <Check className="h-3 w-3 text-emerald-500" />
+              </AuiIf>
+              <AuiIf condition={s => !s.message.isCopied}>
+                <Copy className="h-3 w-3" />
+              </AuiIf>
+            </button>
+          </ActionBarPrimitive.Copy>
+        </ActionBarPrimitive.Root>
+      ) : null}
+    </MessagePrimitive.Root>
+  );
+}
+
+function AssistantMessage() {
+  const isRunning = useAuiState(s => s.message.status?.type === 'running');
+
+  const liveStatusCode = useAuiState(s => {
+    if (s.message.status?.type !== 'running') return '';
+    const content = s.message.content;
+    if (content.length === 0) return 'init';
+
+    const hasActiveTool = content.some(p => p.type === 'tool-call' && p.result === undefined);
+    if (hasActiveTool) return '';
+
+    const last = content[content.length - 1];
+    if (last?.type === 'text' && last.text.trim().length > 0) return '';
+    if (last?.type === 'reasoning') return '';
+
+    const hasCompletedTools = content.some(p => p.type === 'tool-call');
+    const hasPreceding = content.some(p => p.type !== 'text' || p.text.trim().length > 0);
+    if (hasCompletedTools) return hasPreceding ? 'after_tools_sep' : 'after_tools';
+    return hasPreceding ? 'composing_sep' : 'composing';
+  });
+
+  const liveStatusLabel =
+    liveStatusCode === 'init'
+      ? '正在思考并分析学员问题…'
+      : liveStatusCode.startsWith('after_tools')
+        ? '正在结合检索结果思考并组织回复…'
+        : liveStatusCode.startsWith('composing')
+          ? '正在组织回复…'
+          : '';
+  const liveStatusHasPreceding = liveStatusCode.endsWith('_sep');
+
+  return (
+    <MessagePrimitive.Root className="chat-msg-enter group flex items-start gap-2.5 py-2">
+      <div
+        className={cn(
+          'mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-blue-500 to-indigo-600 text-white shadow-[var(--shadow-xs)] transition-shadow',
+          isRunning && 'avatar-pulse'
+        )}
+      >
+        <Sparkles className={cn('h-3.5 w-3.5', isRunning && 'animate-pulse')} />
+      </div>
+      <div className="min-w-0 flex-1 space-y-1">
+        <div
+          className={cn(
+            'rounded-2xl rounded-tl-md border px-4 py-3 transition-colors',
+            isRunning
+              ? 'border-[var(--brand-border)]/70 bg-[var(--surface-canvas)]/90'
+              : 'border-[var(--border-subtle)] bg-[var(--surface-canvas)]/75'
+          )}
+        >
+          <MessagePrimitive.Parts
+            components={{
+              Empty: SuppressEmptyPart,
+              Reasoning: SimulatorReasoning,
+              Text: SimulatorMarkdownText,
+              tools: { Fallback: SimulatorToolCall }
+            }}
+          />
+
+          {liveStatusLabel ? (
+            <AssistantLiveStatus
+              label={liveStatusLabel}
+              hasPrecedingContent={liveStatusHasPreceding}
+            />
+          ) : null}
+
+          <MessagePrimitive.Error>
+            <div className="mt-2 flex items-center gap-1.5 rounded-lg border border-rose-500/25 bg-rose-500/10 px-2.5 py-1.5 text-xs text-rose-700 dark:text-rose-300">
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+              <ErrorPrimitive.Message />
+            </div>
+          </MessagePrimitive.Error>
+        </div>
+
+        <ActionBarPrimitive.Root
+          hideWhenRunning
+          className="flex items-center gap-1 pl-1 opacity-0 transition-opacity group-hover:opacity-100"
+        >
+          <ActionBarPrimitive.Copy asChild>
+            <button
+              type="button"
+              className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11px] text-[var(--text-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
+            >
+              <AuiIf condition={s => s.message.isCopied}>
+                <Check className="h-3 w-3 text-emerald-500" />
+                <span>已复制</span>
+              </AuiIf>
+              <AuiIf condition={s => !s.message.isCopied}>
+                <Copy className="h-3 w-3" />
+                <span>复制</span>
+              </AuiIf>
+            </button>
+          </ActionBarPrimitive.Copy>
+
+          <ActionBarPrimitive.Reload asChild>
+            <button
+              type="button"
+              className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11px] text-[var(--text-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
+            >
+              <RefreshCw className="h-3 w-3" />
+              <span>重新生成</span>
+            </button>
+          </ActionBarPrimitive.Reload>
+        </ActionBarPrimitive.Root>
+      </div>
+    </MessagePrimitive.Root>
+  );
+}
+
+function ComposerAttachmentStrip() {
+  const count = useAuiState(s => s.composer.attachments.length);
+  if (count === 0) return null;
+  return (
+    <div className="flex flex-wrap gap-2 px-1 pb-2">
+      <ComposerPrimitive.Attachments components={{ Image: ComposerImageThumb }} />
+    </div>
+  );
+}
+
+export interface SimulatorThreadProps {
+  client: Client;
+  conversation: Conversation | null;
+  initialMessages: ConversationMessage[];
+  onTurnFinished: () => void;
+  onReleaseToAi: () => void;
+  onRequestClear: () => void;
+}
+
+export function SimulatorThread({
+  client,
+  conversation,
+  initialMessages,
+  onTurnFinished,
+  onReleaseToAi,
+  onRequestClear
+}: SimulatorThreadProps) {
+  const clientRef = useRef(client);
+  clientRef.current = client;
+
+  const [previewImage, setPreviewImage] = useState<{ url: string; name: string } | null>(null);
+
+  const initialUiMessages = useMemo(
+    () => dbMessagesToUiMessages(initialMessages),
+    // Only evaluate on mount (parent remounts via key when switching testers or clearing history)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    []
+  );
+
+  const imageAdapter = useMemo(() => new CompressedImageAttachmentAdapter(), []);
+
+  const transport = useMemo(
+    () =>
+      new DefaultChatTransport({
+        api: '/api/simulator/stream',
+        credentials: 'include',
+        body: () => ({
+          externalUserId: clientRef.current.externalUserId,
+          nickname: clientRef.current.nickname,
+          tier: clientRef.current.tier,
+          allowedScopes: clientRef.current.allowedScopes
+        })
+      }),
+    []
+  );
+
+  const chat = useChat({
+    id: client.id,
+    messages: initialUiMessages,
+    transport,
+    onFinish: () => {
+      onTurnFinished();
+    },
+    onError: err => {
+      toast.error(err.message || '流式对话请求失败');
+    }
+  });
+
+  const runtime = useAISDKRuntime(chat, {
+    joinStrategy: 'none',
+    adapters: { attachments: imageAdapter }
+  });
+
+  return (
+    <ImagePreviewContext.Provider value={setPreviewImage}>
+      <AssistantRuntimeProvider runtime={runtime}>
+        <ComposerPrimitive.AttachmentDropzone className="group/drop flex h-full min-h-0 flex-col bg-[var(--surface-card)] transition-colors data-[dragging=true]:bg-[var(--brand-soft)]/25 data-[dragging=true]:ring-2 data-[dragging=true]:ring-inset data-[dragging=true]:ring-[var(--brand)]">
+          <ThreadPrimitive.Root className="flex h-full min-h-0 flex-col">
+            {/* Compact Active Tester Header */}
+            <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--surface-canvas)]/60 px-4 py-3">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <h2 className="truncate text-[13.5px] font-semibold text-[var(--text-primary)]">
+                    {client.nickname}
+                  </h2>
+                  <span className="rounded-md bg-[var(--surface-hover)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
+                    {client.externalUserId}
+                  </span>
+                  <span className="hidden items-center gap-1 rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10px] font-medium text-emerald-700 sm:inline-flex dark:text-emerald-300">
+                    <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+                    SSE · 支持发图
+                  </span>
+                </div>
+                <p className="mt-0.5 truncate text-[11px] text-[var(--text-muted)]">
+                  支持选图、Ctrl+V 粘贴截图或直接拖拽图片，实时测试 AI 看图排查与知识库陪跑
+                </p>
+              </div>
+
+              <div className="flex shrink-0 items-center gap-1.5">
+                {conversation?.mode === 'human_handoff' ? (
+                  <Button variant="amber-soft" size="xs" onClick={onReleaseToAi}>
+                    <AlertTriangle className="h-3 w-3" />
+                    人工接管中 · 交还 AI
+                  </Button>
+                ) : null}
+
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  onClick={onRequestClear}
+                  title="清空当前测试员的历史聊天记录"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  清空记录
+                </Button>
+              </div>
+            </div>
+
+            {/* Auto-scrolling Message Viewport */}
+            <div className="relative min-h-0 flex-1">
+              <ThreadPrimitive.Viewport className="flex h-full flex-col overflow-y-auto px-4 py-3 scroll-smooth">
+                <ThreadPrimitive.Empty>
+                  <div className="my-auto flex flex-col items-center justify-center py-10 text-center space-y-4">
+                    <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-[var(--brand-soft)] text-[var(--brand)] shadow-[var(--shadow-xs)]">
+                      <Sparkles className="h-5 w-5" />
+                    </div>
+                    <div className="space-y-1">
+                      <p className="text-sm font-semibold text-[var(--text-primary)]">
+                        以「{client.nickname}」身份开始实时 SSE 陪跑调试
+                      </p>
+                      <p className="max-w-md text-xs text-[var(--text-muted)]">
+                        70 篇绘唐 · 漫像工坊拉新教程已就绪；可直接发文字，或粘贴/拖拽报备与报错截图测试 AI 看图诊断
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap justify-center gap-2 pt-1 max-w-xl">
+                      {STARTER_PROMPTS.map(item => (
+                        <ThreadPrimitive.Suggestion
+                          key={item.prompt}
+                          prompt={item.prompt}
+                          send
+                          className="pressable rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-canvas)] px-3 py-2 text-left text-[11.5px] text-[var(--text-secondary)] transition-colors hover:border-[var(--brand-border)] hover:bg-[var(--brand-soft)]/50 hover:text-[var(--brand)] cursor-pointer"
+                        >
+                          <div className="text-[10px] font-semibold text-[var(--brand)]">
+                            {item.title}
+                          </div>
+                          <div className="mt-0.5 line-clamp-1">{item.prompt}</div>
+                        </ThreadPrimitive.Suggestion>
+                      ))}
+                    </div>
+                  </div>
+                </ThreadPrimitive.Empty>
+
+                <ThreadPrimitive.Messages
+                  components={{
+                    UserMessage,
+                    AssistantMessage
+                  }}
+                />
+              </ThreadPrimitive.Viewport>
+
+              {/* Subtle Drop Indicator Overlay */}
+              <div className="pointer-events-none absolute inset-3 hidden items-center justify-center rounded-2xl border-2 border-dashed border-[var(--brand)] bg-[var(--surface-card)]/90 backdrop-blur-xs group-data-[dragging=true]/drop:flex">
+                <div className="flex flex-col items-center gap-1.5 text-[var(--brand)]">
+                  <ImagePlus className="h-7 w-7" />
+                  <span className="text-xs font-semibold">松开即可添加截图到对话</span>
+                </div>
+              </div>
+
+              <ThreadPrimitive.ScrollToBottom asChild>
+                <button
+                  type="button"
+                  title="回到底部"
+                  className="pressable absolute bottom-3 left-1/2 -translate-x-1/2 inline-flex h-7 items-center gap-1 rounded-full border border-[var(--border-strong)] bg-[var(--surface-card)]/95 px-2.5 text-[11px] font-medium text-[var(--text-secondary)] shadow-[var(--shadow-sm)] backdrop-blur-sm hover:text-[var(--text-primary)] disabled:hidden"
+                >
+                  <ArrowDown className="h-3 w-3" />
+                  最新消息
+                </button>
+              </ThreadPrimitive.ScrollToBottom>
+            </div>
+
+            {/* Composer Input with Image Attachment Button + Thumbnails + Paste Support */}
+            <div className="shrink-0 border-t border-[var(--border-subtle)] bg-[var(--surface-canvas)]/45 p-3">
+              <ComposerPrimitive.Root className="rounded-2xl border border-[var(--border-strong)] bg-[var(--surface-card)] p-2 shadow-[var(--shadow-xs)] focus-within:border-[var(--brand)] focus-within:ring-2 focus-within:ring-[var(--brand)]/15 transition-all">
+                <ComposerAttachmentStrip />
+
+                <div className="flex items-end gap-1.5">
+                  <ComposerPrimitive.AddAttachment asChild>
+                    <button
+                      type="button"
+                      title="发送图片（也可直接 Ctrl+V 粘贴或拖拽截图）"
+                      className="pressable inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-xl text-[var(--text-secondary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--brand)] cursor-pointer"
+                    >
+                      <ImagePlus className="h-4 w-4" />
+                    </button>
+                  </ComposerPrimitive.AddAttachment>
+
+                  <ComposerPrimitive.Input
+                    rows={1}
+                    autoFocus
+                    addAttachmentOnPaste
+                    placeholder={`以「${client.nickname}」身份提问，或直接 Ctrl+V 粘贴截图…`}
+                    className="max-h-36 min-h-[36px] flex-1 resize-none bg-transparent px-1.5 py-1.5 text-[13px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
+                  />
+
+                  <AuiIf condition={s => !s.thread.isRunning}>
+                    <ComposerPrimitive.Send asChild>
+                      <button
+                        type="button"
+                        title="发送"
+                        className="pressable inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[var(--brand)] text-white shadow-[var(--shadow-xs)] transition-colors hover:bg-[var(--brand-hover)] disabled:opacity-40 disabled:pointer-events-none cursor-pointer"
+                      >
+                        <ArrowUp className="h-4 w-4" />
+                      </button>
+                    </ComposerPrimitive.Send>
+                  </AuiIf>
+
+                  <AuiIf condition={s => s.thread.isRunning}>
+                    <ComposerPrimitive.Cancel asChild>
+                      <button
+                        type="button"
+                        title="停止生成"
+                        className="pressable inline-flex h-8 shrink-0 items-center gap-1 rounded-xl bg-rose-600 px-2.5 text-[11.5px] font-medium text-white shadow-[var(--shadow-xs)] hover:bg-rose-500 cursor-pointer"
+                      >
+                        <Square className="h-3 w-3 fill-current" />
+                        停止
+                      </button>
+                    </ComposerPrimitive.Cancel>
+                  </AuiIf>
+                </div>
+              </ComposerPrimitive.Root>
+            </div>
+          </ThreadPrimitive.Root>
+        </ComposerPrimitive.AttachmentDropzone>
+      </AssistantRuntimeProvider>
+
+      {/* Full-size Image Lightbox */}
+      <Dialog open={Boolean(previewImage)} onOpenChange={open => !open && setPreviewImage(null)}>
+        <DialogContent className="max-w-3xl p-3">
+          <DialogTitle className="truncate pr-8 text-xs font-medium text-[var(--text-secondary)]">
+            {previewImage?.name ?? '图片预览'}
+          </DialogTitle>
+          {previewImage ? (
+            <div className="mt-2 flex max-h-[78vh] items-center justify-center overflow-auto rounded-xl bg-[var(--surface-canvas)] p-2">
+              <img
+                src={previewImage.url}
+                alt={previewImage.name}
+                className="max-h-[74vh] max-w-full rounded-lg object-contain"
+              />
+            </div>
+          ) : null}
+        </DialogContent>
+      </Dialog>
+    </ImagePreviewContext.Provider>
+  );
+}

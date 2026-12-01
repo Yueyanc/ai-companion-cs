@@ -1,0 +1,39 @@
+name: ai-companion-cs
+
+services:
+  paradedb:
+    image: paradedb/paradedb:latest
+    container_name: companion-paradedb
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-companion_change_me}
+      POSTGRES_DB: ${POSTGRES_DB:-ai_companion}
+    volumes:
+      - ./data/paradedb:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-ai_companion}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  app:
+    build: .
+    container_name: companion-app
+    restart: unless-stopped
+    depends_on:
+      paradedb:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-companion_change_me}@paradedb:5432/${POSTGRES_DB:-ai_companion}
+      OPS_DATA_DIR: /app/data
+    volumes:
+      - ./data:/app/data
+    ports:
+      - "${COMPANION_BIND_ADDR:-0.0.0.0:3800}:3800"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true

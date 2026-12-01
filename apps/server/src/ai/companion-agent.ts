@@ -1,0 +1,1030 @@
+import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
+import {
+  createUIMessageStream,
+  extractReasoningMiddleware,
+  generateText,
+  stepCountIs,
+  streamText,
+  tool,
+  wrapLanguageModel,
+  type ModelMessage,
+  type UIMessageChunk,
+  type UIMessageStreamWriter
+} from 'ai';
+import type {
+  CitationRef,
+  Client,
+  ClientMemoryCategory,
+  Conversation,
+  ConversationMessage,
+  MessageAttachment,
+  ToolTraceEntry
+} from '@companion/protocol';
+import type {
+  ClientRepository,
+  ConversationRepository,
+  FollowupRepository,
+  KnowledgeRepository
+} from '@companion/db';
+import { z } from 'zod';
+import type { EmbeddingAndRerankClient } from './embedding-rerank.js';
+import {
+  createPlainTextUIMessageTransform,
+  stripMarkdownToPlainText
+} from './wecom-plain-text.js';
+
+export interface LlmConfig {
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+}
+
+export interface AgentPersonaConfig {
+  brandName: string;
+  customSystemPrompt: string;
+  extraHandoffKeywords: string;
+}
+
+export interface HandoffNotifier {
+  onHumanHandoff(params: {
+    client: Client;
+    conversation: Conversation;
+    reason: string;
+    urgency: 'normal' | 'high';
+    summary: string;
+    draftReply?: string;
+  }): Promise<void>;
+}
+
+export interface AgentTurnOutput {
+  replyText: string;
+  reasoningText?: string;
+  handedOff: boolean;
+  handoffReason: string | null;
+  toolTraces: ToolTraceEntry[];
+  citations: CitationRef[];
+  modelUsed: string;
+}
+
+const SENSITIVE_HANDOFF_RE =
+  /(?:退款|退钱|投诉|工商|12315|骗子|漏单|没统计|没结算|提现失败|提现不了|驳回申诉|报价多少|多少钱一个月|签合同|开发票|转人工|找人工|人工客服)/;
+
+function formatLlmStreamError(err: unknown): string {
+  if (err && typeof err === 'object') {
+    const rec = err as {
+      message?: unknown;
+      statusCode?: unknown;
+      responseBody?: unknown;
+      cause?: unknown;
+    };
+    const status = typeof rec.statusCode === 'number' ? `HTTP ${rec.statusCode} · ` : '';
+    if (typeof rec.responseBody === 'string' && rec.responseBody.trim()) {
+      try {
+        const parsed = JSON.parse(rec.responseBody) as {
+          error?: { message?: string } | string;
+          message?: string;
+        };
+        const bodyMsg =
+          (typeof parsed.error === 'string' ? parsed.error : parsed.error?.message) ||
+          parsed.message;
+        if (bodyMsg?.trim()) {
+          return `大模型接口异常（${status}${bodyMsg.trim()}）`;
+        }
+      } catch {
+        // Not JSON; fall through to err.message
+      }
+    }
+    if (typeof rec.message === 'string' && rec.message.trim()) {
+      return `大模型接口异常（${status}${rec.message.trim()}）`;
+    }
+  }
+  return '大模型流式生成发生异常，请检查模型接口状态或稍后重试';
+}
+
+export class CompanionAgent {
+  constructor(
+    private readonly llmCfg: LlmConfig,
+    private readonly knowledgeRepo: KnowledgeRepository,
+    private readonly clientRepo: ClientRepository,
+    private readonly conversationRepo: ConversationRepository,
+    private readonly followupRepo: FollowupRepository,
+    private readonly embedder: EmbeddingAndRerankClient,
+    private readonly handoffNotifier?: HandoffNotifier,
+    private readonly agentCfg: AgentPersonaConfig = {
+      brandName: '绘唐 / 漫像工坊',
+      customSystemPrompt: '',
+      extraHandoffKeywords: ''
+    }
+  ) {}
+
+  private parseExtraHandoffKeywords(): string[] {
+    return this.agentCfg.extraHandoffKeywords
+      .split(/[,，;；\n]+/)
+      .map(s => s.trim())
+      .filter(Boolean);
+  }
+
+  isLlmConfigured(): boolean {
+    return Boolean(this.llmCfg.apiKey && this.llmCfg.baseUrl);
+  }
+
+  /**
+   * Executes one full Agentic RAG reasoning turn using Vercel AI SDK (`generateText` + `stepCountIs`).
+   * Zero hardcoded workflow nodes: the LLM freely chooses which tools to invoke and in what order.
+   */
+  async handleCustomerTurn(params: {
+    client: Client;
+    conversation: Conversation;
+    recentMessages: ConversationMessage[];
+    userMessage: string;
+    attachments?: MessageAttachment[];
+  }): Promise<AgentTurnOutput> {
+    const { client, conversation, userMessage, attachments = [] } = params;
+
+    // 0. Check activation code redemption command (works even if quota expired!)
+    const codeMatch = userMessage.trim().match(/^(?:激活码|兑换码|激活|\/activate)\s*[:：]?\s*([A-Za-z0-9_-]{4,32})$/i);
+    if (codeMatch?.[1]) {
+      const redeem = await this.clientRepo.redeemActivationCode(client.id, codeMatch[1]);
+      return {
+        replyText: redeem.message,
+        handedOff: false,
+        handoffReason: null,
+        toolTraces: [
+          {
+            toolName: 'redeem_activation_code',
+            args: { code: codeMatch[1] },
+            resultPreview: redeem.ok ? '激活成功' : redeem.message,
+            durationMs: 1
+          }
+        ],
+        citations: [],
+        modelUsed: 'system:activation'
+      };
+    }
+
+    // 1. Check plan expiry & daily quota
+    const quota = await this.clientRepo.checkAndConsumeDailyQuota(client.id);
+    if (!quota.allowed) {
+      return {
+        replyText: quota.reason ?? '今天的咨询次数到上限了，有急事直接说一声，我让同事先帮你看。',
+        handedOff: false,
+        handoffReason: null,
+        toolTraces: [],
+        citations: [],
+        modelUsed: 'system:quota'
+      };
+    }
+
+    const toolTraces: ToolTraceEntry[] = [];
+    const citations: CitationRef[] = [];
+    const handoffState = { handedOff: false, handoffReason: null as string | null };
+
+    // Offline / no-LLM-key local preview mode (still exercises real hybrid pgvector retrieval + handoff!)
+    if (!this.isLlmConfigured()) {
+      return this.runOfflineFallbackTurn({
+        client,
+        conversation,
+        userMessage,
+        attachments,
+        toolTraces,
+        citations
+      });
+    }
+
+    const activeMemories = await this.clientRepo.listActiveMemories(client.id, 25);
+    const provider = createOpenAICompatible({
+      name: 'companion-llm',
+      baseURL: this.llmCfg.baseUrl,
+      apiKey: this.llmCfg.apiKey
+    });
+    const model = wrapLanguageModel({
+      model: provider(this.llmCfg.model),
+      middleware: extractReasoningMiddleware({ tagName: 'think' })
+    });
+
+    const systemPrompt = this.buildSystemPrompt(client, activeMemories);
+    const history = this.buildHistoryMessages(params.recentMessages, userMessage, attachments);
+    const tools = this.buildAgentTools({
+      client,
+      conversation,
+      toolTraces,
+      citations,
+      handoffState
+    });
+
+    const result = await generateText({
+      model,
+      system: systemPrompt,
+      messages: history,
+      tools,
+      stopWhen: stepCountIs(7),
+      temperature: 0.4
+    });
+
+    const cleanedText = stripMarkdownToPlainText(result.text);
+    const finalReply =
+      cleanedText ||
+      (handoffState.handedOff
+        ? '这块我让负责的同事直接来帮你核实处理，稍等会儿哈。'
+        : '收到，我核实一下马上回你。');
+
+    return {
+      replyText: finalReply,
+      reasoningText: result.reasoningText?.trim() ?? '',
+      handedOff: handoffState.handedOff,
+      handoffReason: handoffState.handoffReason,
+      toolTraces,
+      citations,
+      modelUsed: this.llmCfg.model
+    };
+  }
+
+  /**
+   * Streams one full Agentic RAG turn as an AI SDK v7 UIMessageStream (SSE) for real-time
+   * `assistant-ui` rendering (live tool calls + smooth streaming Markdown + cancellation).
+   */
+  streamCustomerTurn(params: {
+    client: Client;
+    conversation: Conversation;
+    recentMessages: ConversationMessage[];
+    userMessage: string;
+    attachments?: MessageAttachment[];
+    abortSignal?: AbortSignal;
+    onComplete: (output: AgentTurnOutput) => Promise<void>;
+  }): ReadableStream<UIMessageChunk> {
+    const { client, conversation, userMessage, attachments = [] } = params;
+
+    const writeSyntheticTurn = (
+      writer: UIMessageStreamWriter,
+      text: string,
+      traces: ToolTraceEntry[] = []
+    ) => {
+      writer.write({ type: 'start' });
+      writer.write({ type: 'start-step' });
+      traces.forEach((tr, idx) => {
+        const callId = `syn_${Date.now()}_${idx}`;
+        writer.write({
+          type: 'tool-input-available',
+          toolCallId: callId,
+          toolName: tr.toolName,
+          input: tr.args
+        });
+        writer.write({
+          type: 'tool-output-available',
+          toolCallId: callId,
+          output: { summary: tr.resultPreview, durationMs: tr.durationMs }
+        });
+      });
+      const textId = `txt_${Date.now()}`;
+      writer.write({ type: 'text-start', id: textId });
+      writer.write({ type: 'text-delta', id: textId, delta: text });
+      writer.write({ type: 'text-end', id: textId });
+      writer.write({ type: 'finish-step' });
+      writer.write({ type: 'finish', finishReason: 'stop' });
+    };
+
+    return createUIMessageStream({
+      onError: err => formatLlmStreamError(err),
+      execute: async ({ writer }) => {
+        // 0. Activation code redemption
+        const codeMatch = userMessage
+          .trim()
+          .match(/^(?:激活码|兑换码|激活|\/activate)\s*[:：]?\s*([A-Za-z0-9_-]{4,32})$/i);
+        if (codeMatch?.[1]) {
+          const redeem = await this.clientRepo.redeemActivationCode(client.id, codeMatch[1]);
+          const traces: ToolTraceEntry[] = [
+            {
+              toolName: 'redeem_activation_code',
+              args: { code: codeMatch[1] },
+              resultPreview: redeem.ok ? '激活成功' : redeem.message,
+              durationMs: 1
+            }
+          ];
+          writeSyntheticTurn(writer, redeem.message, traces);
+          await params.onComplete({
+            replyText: redeem.message,
+            handedOff: false,
+            handoffReason: null,
+            toolTraces: traces,
+            citations: [],
+            modelUsed: 'system:activation'
+          });
+          return;
+        }
+
+        // 1. Quota check
+        const quota = await this.clientRepo.checkAndConsumeDailyQuota(client.id);
+        if (!quota.allowed) {
+          const msg =
+            quota.reason ?? '今天的咨询次数到上限了，有急事直接说一声，我让同事先帮你看。';
+          writeSyntheticTurn(writer, msg);
+          await params.onComplete({
+            replyText: msg,
+            handedOff: false,
+            handoffReason: null,
+            toolTraces: [],
+            citations: [],
+            modelUsed: 'system:quota'
+          });
+          return;
+        }
+
+        const toolTraces: ToolTraceEntry[] = [];
+        const citations: CitationRef[] = [];
+        const handoffState = { handedOff: false, handoffReason: null as string | null };
+
+        // 2. Offline fallback mode (still streams tool pills + retrieved snippets cleanly!)
+        if (!this.isLlmConfigured()) {
+          const output = await this.runOfflineFallbackTurn({
+            client,
+            conversation,
+            userMessage,
+            attachments,
+            toolTraces,
+            citations
+          });
+          writeSyntheticTurn(writer, output.replyText, output.toolTraces);
+          await params.onComplete(output);
+          return;
+        }
+
+        // 3. Real LLM multi-step SSE streaming (supports native reasoning_content + <think> tags + vision)
+        const activeMemories = await this.clientRepo.listActiveMemories(client.id, 25);
+        const provider = createOpenAICompatible({
+          name: 'companion-llm',
+          baseURL: this.llmCfg.baseUrl,
+          apiKey: this.llmCfg.apiKey
+        });
+        const model = wrapLanguageModel({
+          model: provider(this.llmCfg.model),
+          middleware: extractReasoningMiddleware({ tagName: 'think' })
+        });
+
+        const systemPrompt = this.buildSystemPrompt(client, activeMemories);
+        const history = this.buildHistoryMessages(params.recentMessages, userMessage, attachments);
+        const tools = this.buildAgentTools({
+          client,
+          conversation,
+          toolTraces,
+          citations,
+          handoffState
+        });
+
+        let streamError: unknown = null;
+        let emittedErrorChunk = false;
+
+        const result = streamText({
+          model,
+          system: systemPrompt,
+          messages: history,
+          tools,
+          stopWhen: stepCountIs(7),
+          temperature: 0.4,
+          abortSignal: params.abortSignal,
+          onError: ({ error }) => {
+            streamError = error;
+            console.error('[CompanionAgent] streamText error:', error);
+          }
+        });
+
+        const uiStream = result
+          .toUIMessageStream({
+            sendFinish: false,
+            sendReasoning: true,
+            onError: err => {
+              streamError = err;
+              emittedErrorChunk = true;
+              return formatLlmStreamError(err);
+            }
+          })
+          .pipeThrough(createPlainTextUIMessageTransform());
+
+        try {
+          const reader = uiStream.getReader();
+          try {
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              writer.write(value);
+            }
+          } finally {
+            reader.releaseLock();
+          }
+
+          if (params.abortSignal?.aborted) {
+            writer.write({ type: 'finish', finishReason: 'stop' });
+            return;
+          }
+
+          if (streamError) {
+            if (!emittedErrorChunk) {
+              writer.write({ type: 'error', errorText: formatLlmStreamError(streamError) });
+            }
+            return;
+          }
+
+          const [rawTextRes, rawReasoningRes] = await Promise.all([
+            result.text,
+            result.reasoningText
+          ]);
+          const cleanedText = stripMarkdownToPlainText(rawTextRes);
+          const reasoningText = rawReasoningRes?.trim() ?? '';
+          const finalReply =
+            cleanedText ||
+            (handoffState.handedOff
+              ? '这块我让负责的同事直接来帮你核实处理，稍等会儿哈。'
+              : '收到，我核实一下马上回你。');
+
+          if (!cleanedText) {
+            const fallbackId = `txt_fb_${Date.now()}`;
+            writer.write({ type: 'text-start', id: fallbackId });
+            writer.write({ type: 'text-delta', id: fallbackId, delta: finalReply });
+            writer.write({ type: 'text-end', id: fallbackId });
+          }
+
+          writer.write({ type: 'finish', finishReason: 'stop' });
+
+          await params.onComplete({
+            replyText: finalReply,
+            reasoningText,
+            handedOff: handoffState.handedOff,
+            handoffReason: handoffState.handoffReason,
+            toolTraces,
+            citations,
+            modelUsed: this.llmCfg.model
+          });
+        } catch (err) {
+          if (params.abortSignal?.aborted) {
+            writer.write({ type: 'finish', finishReason: 'stop' });
+            return;
+          }
+          if (emittedErrorChunk) {
+            return;
+          }
+          throw err;
+        }
+      }
+    });
+  }
+
+  private buildHistoryMessages(
+    recentMessages: ConversationMessage[],
+    userMessage: string,
+    currentAttachments: MessageAttachment[] = []
+  ): ModelMessage[] {
+    const filtered = recentMessages
+      .filter(m => m.role === 'customer' || m.role === 'assistant' || m.role === 'human_agent')
+      .slice(-12);
+
+    // Keep full vision payloads for the latest 3 customer messages containing images to save bandwidth
+    const imageMsgIndices = filtered
+      .map((m, idx) => (m.role === 'customer' && m.attachments.length > 0 ? idx : -1))
+      .filter(idx => idx >= 0);
+    const keepFullImageSet = new Set(imageMsgIndices.slice(-3));
+
+    const toUserModelMessage = (text: string, imgs: MessageAttachment[], includeFull: boolean): ModelMessage => {
+      if (imgs.length === 0) {
+        return { role: 'user', content: text };
+      }
+      if (!includeFull) {
+        const marker = imgs.map(i => `[历史截图: ${i.filename}]`).join(' ');
+        return { role: 'user', content: [marker, text].filter(Boolean).join('\n') };
+      }
+      const effectiveText = text.trim() || '请帮我看一下这张截图，指出问题并给出下一步操作建议';
+      return {
+        role: 'user',
+        content: [
+          { type: 'text', text: effectiveText },
+          ...imgs.map(img => ({
+            type: 'image' as const,
+            image: img.url,
+            mediaType: img.mediaType
+          }))
+        ]
+      };
+    };
+
+    const history: ModelMessage[] = filtered.map((m, idx) => {
+      if (m.role === 'customer') {
+        return toUserModelMessage(m.content, m.attachments, keepFullImageSet.has(idx));
+      }
+      return { role: 'assistant', content: m.content };
+    });
+
+    const lastRaw = filtered[filtered.length - 1];
+    const alreadyMatchesLatest =
+      lastRaw &&
+      lastRaw.role === 'customer' &&
+      lastRaw.content === userMessage &&
+      lastRaw.attachments.length === currentAttachments.length;
+
+    if (!alreadyMatchesLatest) {
+      history.push(toUserModelMessage(userMessage, currentAttachments, true));
+    }
+    return history;
+  }
+
+  private buildAgentTools(ctx: {
+    client: Client;
+    conversation: Conversation;
+    toolTraces: ToolTraceEntry[];
+    citations: CitationRef[];
+    handoffState: { handedOff: boolean; handoffReason: string | null };
+  }) {
+    const { client, conversation, toolTraces, citations, handoffState } = ctx;
+    const recordTrace = async <R>(
+      toolName: string,
+      args: Record<string, unknown>,
+      fn: () => Promise<R>,
+      summarize: (res: R) => string
+    ): Promise<R> => {
+      const started = Date.now();
+      const result = await fn();
+      toolTraces.push({
+        toolName,
+        args,
+        resultPreview: summarize(result).slice(0, 260),
+        durationMs: Date.now() - started
+      });
+      return result;
+    };
+
+    return {
+      search_qa: tool({
+        description:
+          '优先检索已审核上架的精选标准 Q&A 话术库（高精准度）。回答客户业务/运营问题前应先查此库。',
+        inputSchema: z.object({
+          query: z.string().min(1).describe('提炼后的客户核心问题关键词')
+        }),
+        execute: async ({ query }) =>
+          recordTrace(
+            'search_qa',
+            { query },
+            async () => {
+              const emb = await this.embedder.embedOne(query);
+              const rawHits = await this.knowledgeRepo.searchApprovedQaHybrid({
+                query,
+                queryEmbedding: emb,
+                allowedScopes: client.allowedScopes,
+                limit: 6
+              });
+              const reranked = await this.embedder.rerank(
+                query,
+                rawHits,
+                h => `${h.question}\n${h.answer}`,
+                4
+              );
+              const hits = reranked.map(r => ({
+                ...r.item,
+                score: this.embedder.isRerankApiConfigured() ? r.score : r.item.score
+              }));
+              for (const h of hits.slice(0, 3)) {
+                if (!citations.some(c => c.kind === 'qa' && c.id === h.id)) {
+                  citations.push({ kind: 'qa', id: h.id, title: h.question, score: h.score });
+                }
+              }
+              return { hits };
+            },
+            res =>
+              res.hits.length > 0
+                ? `命中 ${res.hits.length} 条 Q&A（最高分 ${res.hits[0]?.score ?? 0}）`
+                : '未命中标准 Q&A'
+          )
+      }),
+
+      search_docs: tool({
+        description:
+          '混合检索飞书 SOP 文档与方法论知识库。若返回片段指向一篇很关键的 SOP，可进一步调用 read_full_doc 通读全文。',
+        inputSchema: z.object({
+          query: z.string().min(1).describe('检索词或具体问题'),
+          limit: z.number().int().min(1).max(10).optional().describe('返回条数，默认 5')
+        }),
+        execute: async ({ query, limit }) =>
+          recordTrace(
+            'search_docs',
+            { query, limit: limit ?? 5 },
+            async () => {
+              const emb = await this.embedder.embedOne(query);
+              const rawHits = await this.knowledgeRepo.searchDocChunksHybrid({
+                query,
+                queryEmbedding: emb,
+                allowedScopes: client.allowedScopes,
+                limit: Math.max((limit ?? 5) * 2, 8)
+              });
+              const reranked = await this.embedder.rerank(
+                query,
+                rawHits,
+                h => `${h.headingPath}\n${h.content}`,
+                limit ?? 5
+              );
+              const hits = reranked.map(r => ({
+                ...r.item,
+                score: this.embedder.isRerankApiConfigured() ? r.score : r.item.score
+              }));
+              for (const h of hits.slice(0, 3)) {
+                if (!citations.some(c => c.kind === 'doc' && c.id === h.docId)) {
+                  citations.push({ kind: 'doc', id: h.docId, title: h.docTitle, score: h.score });
+                }
+              }
+              return { hits };
+            },
+            res =>
+              res.hits.length > 0
+                ? `命中 ${res.hits.length} 个文档片段（来自《${res.hits[0]?.docTitle ?? ''}》）`
+                : '未命中 SOP 文档'
+          )
+      }),
+
+      read_full_doc: tool({
+        description:
+          '读取某篇飞书 SOP 文档的完整 Markdown 正文，避免只看切片导致遗漏关键步骤或前提条件。',
+        inputSchema: z.object({
+          docId: z.string().min(1).describe('search_docs 返回的 docId')
+        }),
+        execute: async ({ docId }) =>
+          recordTrace(
+            'read_full_doc',
+            { docId },
+            async () => {
+              const doc = await this.knowledgeRepo.getDocById(docId);
+              const hasAccess =
+                doc &&
+                !doc.archived &&
+                (client.allowedScopes.includes('*') ||
+                  client.allowedScopes.includes(doc.scopeTag) ||
+                  doc.tags.some(t => client.allowedScopes.includes(t)));
+              if (!doc || !hasAccess) {
+                return { error: '文档不存在、已归档或当前学员无权访问该知识标签' };
+              }
+              return {
+                docId: doc.id,
+                title: doc.title,
+                scopeTag: doc.scopeTag,
+                tags: doc.tags,
+                contentMarkdown: doc.contentMarkdown.slice(0, 12_000)
+              };
+            },
+            res => ('title' in res ? `已通读《${res.title}》` : String(res.error))
+          )
+      }),
+
+      update_client_memory: tool({
+        description:
+          '当客户透露了新的关键背景（行业/赛道、账号现状、陪跑阶段变化、最新卡点、核心数据或行动承诺）时，更新该客户的长期记忆档案。',
+        inputSchema: z.object({
+          stage: z.string().max(80).optional().describe('更新陪跑阶段，例如 Day3-对标拆解'),
+          industry: z.string().max(80).optional().describe('客户所属行业/赛道'),
+          factsToAdd: z
+            .array(
+              z.object({
+                category: z.enum([
+                  'profile',
+                  'goal',
+                  'stage',
+                  'blocker',
+                  'preference',
+                  'metric',
+                  'commitment'
+                ]),
+                fact: z.string().min(2).max(300)
+              })
+            )
+            .max(5)
+            .optional(),
+          memoryIdsToSupersede: z
+            .array(z.string())
+            .max(5)
+            .optional()
+            .describe('若新事实覆盖了档案里某条过时旧事实，填入旧 memory id 将其归档')
+        }),
+        execute: async input =>
+          recordTrace(
+            'update_client_memory',
+            input as Record<string, unknown>,
+            async () => {
+              if (input.stage || input.industry) {
+                await this.clientRepo.updateClient(client.id, {
+                  stage: input.stage,
+                  industry: input.industry
+                });
+              }
+              let supersededCount = 0;
+              for (const oldId of input.memoryIdsToSupersede ?? []) {
+                const ok = await this.clientRepo.supersedeMemory(oldId, client.id);
+                if (ok) supersededCount += 1;
+              }
+              const addedIds: string[] = [];
+              for (const item of input.factsToAdd ?? []) {
+                const emb = await this.embedder.embedOne(item.fact);
+                const created = await this.clientRepo.addMemory({
+                  clientId: client.id,
+                  category: item.category as ClientMemoryCategory,
+                  fact: item.fact,
+                  embedding: emb
+                });
+                addedIds.push(created.id);
+              }
+              return { ok: true, addedCount: addedIds.length, supersededCount };
+            },
+            res => `已新增 ${res.addedCount} 条记忆，归档 ${res.supersededCount} 条旧事实`
+          )
+      }),
+
+      schedule_followup: tool({
+        description:
+          '预约一次未来的主动陪跑跟进（例如客户说明晚发笔记或 24 小时后复盘数据）。注意微信客服 48 小时互动窗口，建议安排在 2～44 小时内。',
+        inputSchema: z.object({
+          delayHours: z
+            .number()
+            .min(0.5)
+            .max(168)
+            .describe('多少小时后触发跟进（例如 24 表示明天此时）'),
+          topic: z.string().min(2).max(160).describe('跟进主题，例如：复盘新封面点击率'),
+          promptHint: z.string().max(500).describe('到点时提醒 AI 怎么开口发消息的提示')
+        }),
+        execute: async ({ delayHours, topic, promptHint }) =>
+          recordTrace(
+            'schedule_followup',
+            { delayHours, topic },
+            async () => {
+              const scheduledAt = new Date(Date.now() + delayHours * 3600_000).toISOString();
+              const job = await this.followupRepo.createJob({
+                clientId: client.id,
+                topic,
+                promptHint,
+                scheduledAt
+              });
+              return { ok: true, jobId: job.id, scheduledAt: job.scheduledAt };
+            },
+            res => `已预约 ${delayHours}h 后主动跟进「${topic}」`
+          )
+      }),
+
+      handoff_to_human: tool({
+        description:
+          '当遇到以下任一情况必须立即调用：1) 客户明确要求找人工或负责人；2) 涉及具体漏单核查、审核驳回申诉、结算异议、提现异常、商务报价、续费折扣、退款、投诉或情绪激动；3) 查完资料仍无确切依据。调用后给客户的回复要像真人同事内部转单（如“这块我让负责核单的同事直接来帮你看，稍等哈”），严禁说“转人工客服”或暴露 AI 身份。',
+        inputSchema: z.object({
+          reason: z.string().min(2).max(200).describe('转人工原因'),
+          urgency: z.enum(['normal', 'high']).default('normal'),
+          summary: z.string().min(4).max(600).describe('给真人运营看的前因后果摘要'),
+          draftReply: z.string().max(600).optional().describe('给运营参考的建议回复草稿')
+        }),
+        execute: async ({ reason, urgency, summary, draftReply }) =>
+          recordTrace(
+            'handoff_to_human',
+            { reason, urgency },
+            async () => {
+              handoffState.handedOff = true;
+              handoffState.handoffReason = reason;
+              const updatedConv =
+                (await this.conversationRepo.setConversationMode(conversation.id, 'human_handoff', {
+                  handoffReason: reason,
+                  servicerUserId: client.assignedServicerId ?? undefined
+                })) ?? conversation;
+
+              if (this.handoffNotifier) {
+                await this.handoffNotifier.onHumanHandoff({
+                  client,
+                  conversation: updatedConv,
+                  reason,
+                  urgency,
+                  summary,
+                  draftReply
+                });
+              }
+              return { ok: true, mode: 'human_handoff' };
+            },
+            () => `已转人工接待（原因：${reason}）`
+          )
+      })
+    };
+  }
+
+  /**
+   * Generates a natural, human-sounding WeCom plain-text proactive follow-up message.
+   */
+  async composeProactiveFollowup(params: {
+    client: Client;
+    topic: string;
+    promptHint: string;
+  }): Promise<string> {
+    const memories = await this.clientRepo.listActiveMemories(params.client.id, 10);
+    if (!this.isLlmConfigured()) {
+      return `${params.client.nickname}，之前说的${params.topic}弄得咋样了？卡哪一步了直接发我看看。`;
+    }
+
+    const provider = createOpenAICompatible({
+      name: 'companion-llm',
+      baseURL: this.llmCfg.baseUrl,
+      apiKey: this.llmCfg.apiKey
+    });
+
+    const memoryLines =
+      memories.length > 0 ? memories.map(m => `${m.category}：${m.fact}`).join('\n') : '暂无';
+
+    const brand = this.agentCfg.brandName.trim() || '绘唐 / 漫像工坊';
+    const res = await generateText({
+      model: provider(this.llmCfg.model),
+      system: [
+        `你是「${brand}」的一线真人运营陪跑老师，正在企业微信里给带过的学员发一条日常跟进消息。`,
+        '要求：',
+        '1. 像真人微信聊天一样自然、接地气，不要出现“您好”“尊敬的学员”“按咱们之前的约定来跟进”等机器套话，绝不暴露 AI 身份；',
+        '2. 紧扣学员当前项目和实操阶段（报备开白 / 发视频 / 破播放 / 回填出单），给出有帮助的提醒并顺手抛一个轻松好回复的问题；',
+        '3. 必须输出普通纯文本，严禁任何 Markdown 格式符号（不要用 **、*、#、`、- 等）。'
+      ].join('\n'),
+      prompt: `客户称呼：${params.client.nickname}\n陪跑阶段：${params.client.stage}\n行业：${params.client.industry || '未注明'}\n客户背景：\n${memoryLines}\n本次跟进主题：${params.topic}\n补充提示：${params.promptHint}`,
+      temperature: 0.5
+    });
+
+    return (
+      stripMarkdownToPlainText(res.text) ||
+      `${params.client.nickname}，${params.topic}这两天跑得顺吗？有卡点直接发我看看。`
+    );
+  }
+
+  buildSystemPrompt(
+    client: Client,
+    memories: Array<{ id: string; category: string; fact: string }>
+  ): string {
+    const memoryBlock =
+      memories.length > 0
+        ? memories.map(m => `(${m.id}) [${m.category}] ${m.fact}`).join('\n')
+        : '尚无历史记录，对话中顺手记下对方的主推项目、发布平台、卡点和进展（调用 update_client_memory）。';
+
+    const brand = this.agentCfg.brandName.trim() || '绘唐 / 漫像工坊';
+    const extraKeywords = this.parseExtraHandoffKeywords();
+    const extraPrompt = this.agentCfg.customSystemPrompt.trim();
+
+    const lines = [
+      `你是「${brand}」的一线真人运营陪跑老师，平时在企业微信里一对一带推客和新手跑通拉新变现。`,
+      '核心业务链路：选推广项目（CapCut、Dreamina、Dola、Macaron、短剧/漫剧/小说、网盘等）→ 平台提交报备/开白 → 制作并发布视频/图文引流拉新 → 回平台提交回填 → 审核确认有效人头后按单价结算。',
+      '',
+      '【身份与沟通要求】',
+      '1. 像真人运营同事在企业微信里耐心带学员一样自然沟通，语气口语化、接地气、通俗易懂，不要用“您好！很高兴为您服务”“希望以上内容对您有所帮助”这类生硬的客服套话。',
+      '2. 绝不自称 AI、机器人、智能客服或系统，也不要提“根据知识库”“检索到”“文档显示”等后台词；查完资料后全部消化成自己的经验，把关键步骤、单价、注意事项讲透讲清楚，不用刻意压缩字数（把一次回复合并在一条消息内发送，注意微信客服 48h 窗口内最多发 5 条）。',
+      '3. 如果对方问“你是机器人吗”“你是 AI 吗”，自然轻松带过即可（比如“真人在回哈，刚看消息呢”）。',
+      '',
+      '【输出格式要求：仅使用普通纯文本，严禁 Markdown】',
+      '1. 消息会直接发到企业微信，企业微信不渲染 Markdown。必须只输出普通纯文本，严禁出现任何 Markdown 语法符号：禁止 **加粗**、*斜体*、# 标题、`代码`、```代码块```、> 引用、--- 分割线、[文字](链接)、Markdown 表格，也不要用 - 或 * 开头的无序列表。',
+      '2. 需要分点或写步骤时，直接用普通文本的换行和 1、 2、 3、 或 第一步： 第二步： 即可；发网址直接放纯链接文字。',
+      '',
+      '【业务与工具原则】',
+      '1. 先查再答，绝不瞎编：涉及项目单价、报备开白流程、发视频教程、违规词、回填与结算规则时，先调 search_qa，不够再调 search_docs；若某篇教程很关键，调 read_full_doc 看全文后再用通俗易懂的普通文本详细讲清楚，绝不直接照搬文档里的 Markdown 符号。',
+      '2. 顺手沉淀档案与跟进：学员说出主推项目、发布平台（抖音/小红书/TikTok/快手等）、当前卡点或出单进度时，调 update_client_memory 记下来；约定交作业或复盘时间时调 schedule_followup。',
+      `3. 严格边界，查单/财务/客诉立刻转交同事：遇到客户要求找人工/负责人，或涉及具体漏单核查、审核驳回申诉、结算金额异议、提现异常、退款/投诉、情绪激动${extraKeywords.length > 0 ? `，或提及以下敏感词（${extraKeywords.join(' / ')}）` : ''}，或查完资料仍无确切依据时，立即调用 handoff_to_human，绝不编造补款或承诺保底收益。调用后像真人同事内部转单一样自然回复（如“这块后台明细我这边查不到，我让负责核单的同事直接来帮你查一下，稍等哈”），不要说“已为您转接人工客服”。`,
+      '4. 绝对隐私隔离：绝不提及任何其他学员的收益数据或公司内部未公开运营信息。',
+      '5. 看图诊断：学员经常直接发报备页面、报错提示、账号数据或视频封面截图，请仔细识别图里的文字、状态和报错信息，结合工具查到的规则直接告诉对方哪里填错了或下一步点哪里。'
+    ];
+
+    if (extraPrompt) {
+      lines.push('', '【运营补充规则与话术要求】', extraPrompt);
+    }
+
+    lines.push(
+      '',
+      '【当前学员档案】',
+      `称呼：${client.nickname}`,
+      `身份：${client.tier === 'agency' ? '重点/团长合作达人' : 'C 端拉新陪跑学员'}`,
+      `主推方向：${client.industry || '待了解'}`,
+      `当前阶段：${client.stage}`,
+      `可用知识标签：${client.allowedScopes.join(', ')}`,
+      '已记录背景：',
+      memoryBlock
+    );
+
+    return lines.join('\n');
+  }
+
+  private async runOfflineFallbackTurn(params: {
+    client: Client;
+    conversation: Conversation;
+    userMessage: string;
+    attachments?: MessageAttachment[];
+    toolTraces: ToolTraceEntry[];
+    citations: CitationRef[];
+  }): Promise<AgentTurnOutput> {
+    const { client, conversation, userMessage, attachments = [], toolTraces, citations } = params;
+
+    const extraKeywords = this.parseExtraHandoffKeywords();
+    const matchedExtra = extraKeywords.find(kw => userMessage.includes(kw));
+    if (SENSITIVE_HANDOFF_RE.test(userMessage) || matchedExtra) {
+      const reason = matchedExtra
+        ? `命中自定义转人工关键词「${matchedExtra}」`
+        : '命中敏感/人工关键词（离线演示模式）';
+      const updated =
+        (await this.conversationRepo.setConversationMode(conversation.id, 'human_handoff', {
+          handoffReason: reason,
+          servicerUserId: client.assignedServicerId ?? undefined
+        })) ?? conversation;
+      if (this.handoffNotifier) {
+        await this.handoffNotifier.onHumanHandoff({
+          client,
+          conversation: updated,
+          reason,
+          urgency: 'high',
+          summary: `客户提问：${userMessage}`
+        });
+      }
+      toolTraces.push({
+        toolName: 'handoff_to_human',
+        args: { reason, urgency: 'high' },
+        resultPreview: '已切换人工接待并推送飞书告警',
+        durationMs: 2
+      });
+      return {
+        replyText: '收到，这块我让负责的同事直接来帮你核实处理，稍等会儿哈。',
+        handedOff: true,
+        handoffReason: reason,
+        toolTraces,
+        citations,
+        modelUsed: 'offline-retrieval-preview'
+      };
+    }
+
+    if (!userMessage.trim() && attachments.length > 0) {
+      return {
+        replyText: `已收到你发的 ${attachments.length} 张图片，但当前未配置支持看图的大模型 Key，配好 LLM 后就能直接识图排查问题啦。`,
+        handedOff: false,
+        handoffReason: null,
+        toolTraces,
+        citations,
+        modelUsed: 'offline-retrieval-preview'
+      };
+    }
+
+    const emb = await this.embedder.embedOne(userMessage);
+    const [qaHits, docHits] = await Promise.all([
+      this.knowledgeRepo.searchApprovedQaHybrid({
+        query: userMessage,
+        queryEmbedding: emb,
+        allowedScopes: client.allowedScopes,
+        limit: 3
+      }),
+      this.knowledgeRepo.searchDocChunksHybrid({
+        query: userMessage,
+        queryEmbedding: emb,
+        allowedScopes: client.allowedScopes,
+        limit: 3
+      })
+    ]);
+
+    toolTraces.push(
+      {
+        toolName: 'search_qa',
+        args: { query: userMessage },
+        resultPreview: `命中 ${qaHits.length} 条精选 Q&A`,
+        durationMs: 3
+      },
+      {
+        toolName: 'search_docs',
+        args: { query: userMessage },
+        resultPreview: `命中 ${docHits.length} 个 SOP 切片`,
+        durationMs: 3
+      }
+    );
+
+    if (qaHits[0] && qaHits[0].score >= 0.4) {
+      citations.push({
+        kind: 'qa',
+        id: qaHits[0].id,
+        title: qaHits[0].question,
+        score: qaHits[0].score
+      });
+      return {
+        replyText: `${stripMarkdownToPlainText(qaHits[0].answer)}\n\n（当前未配置 LLM_API_KEY，已直接命中精选 Q&A 库回复；配好模型 API 后将开启完整陪跑推理）`,
+        handedOff: false,
+        handoffReason: null,
+        toolTraces,
+        citations,
+        modelUsed: 'offline-retrieval-preview'
+      };
+    }
+
+    if (docHits[0]) {
+      citations.push({
+        kind: 'doc',
+        id: docHits[0].docId,
+        title: docHits[0].docTitle,
+        score: docHits[0].score
+      });
+      return {
+        replyText: `参考《${docHits[0].docTitle}》：\n${stripMarkdownToPlainText(docHits[0].content).slice(0, 420)}\n\n（当前未配置 LLM_API_KEY，以上为混合检索命中的原文片段；配置后将自动口语化解答）`,
+        handedOff: false,
+        handoffReason: null,
+        toolTraces,
+        citations,
+        modelUsed: 'offline-retrieval-preview'
+      };
+    }
+
+    return {
+      replyText:
+        '当前知识库中暂未匹配到相关内容，且尚未配置 LLM_API_KEY。你可以先在「飞书知识库」或「Q&A 审核台」录入一条运营 SOP 后再试！',
+      handedOff: false,
+      handoffReason: null,
+      toolTraces,
+      citations,
+      modelUsed: 'offline-retrieval-preview'
+    };
+  }
+}

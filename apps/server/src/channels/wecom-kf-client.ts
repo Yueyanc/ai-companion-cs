@@ -1,0 +1,339 @@
+import { decrypt, getSignature } from '@wecom/crypto';
+import { XMLParser } from 'fast-xml-parser';
+
+export interface WeComKfConfig {
+  corpId: string;
+  kfSecret: string;
+  token: string;
+  encodingAesKey: string;
+  defaultOpenKfId: string;
+  defaultServicerUserId: string;
+}
+
+export interface WeComSyncedMessage {
+  msgid: string;
+  open_kfid: string;
+  external_userid?: string;
+  send_time: number;
+  origin: number; // 3 = customer, 4 = system event, 5 = servicer
+  servicer_userid?: string;
+  msgtype: string;
+  text?: { content?: string; menu_id?: string };
+  event?: {
+    event_type?: string;
+    open_kfid?: string;
+    external_userid?: string;
+    scene?: string;
+    welcome_code?: string;
+  };
+}
+
+export interface WeComCallbackEvent {
+  token: string;
+  openKfId: string;
+}
+
+const WECOM_API_BASE = 'https://qyapi.weixin.qq.com/cgi-bin';
+const xmlParser = new XMLParser({ ignoreAttributes: true, parseTagValue: false });
+
+export class WeComKfClient {
+  private accessTokenCache: { token: string; expiresAtMs: number } | null = null;
+
+  constructor(private readonly config: WeComKfConfig) {}
+
+  isConfigured(): boolean {
+    return Boolean(this.config.corpId && this.config.kfSecret);
+  }
+
+  isCallbackConfigured(): boolean {
+    return Boolean(this.config.token && this.config.encodingAesKey);
+  }
+
+  resetTokenCache(): void {
+    this.accessTokenCache = null;
+  }
+
+  async testAccessToken(): Promise<void> {
+    this.resetTokenCache();
+    await this.getAccessToken();
+  }
+
+  /**
+   * Handles WeCom GET URL verification using official `@wecom/crypto`.
+   */
+  verifyCallbackUrl(params: {
+    msgSignature: string;
+    timestamp: string;
+    nonce: string;
+    echostr: string;
+  }): string {
+    if (!this.isCallbackConfigured()) {
+      throw new Error('未配置 WECOM_KF_TOKEN / WECOM_KF_ENCODING_AES_KEY');
+    }
+    const expected = getSignature(
+      this.config.token,
+      params.timestamp,
+      params.nonce,
+      params.echostr
+    );
+    if (expected !== params.msgSignature) {
+      throw new Error('企业微信回调签名校验失败');
+    }
+    const decoded = decrypt(this.config.encodingAesKey, params.echostr);
+    return decoded.message;
+  }
+
+  /**
+   * Verifies and decrypts WeCom POST XML callback using official `@wecom/crypto`.
+   */
+  parseCallbackEvent(params: {
+    msgSignature: string;
+    timestamp: string;
+    nonce: string;
+    rawXmlBody: string;
+  }): WeComCallbackEvent {
+    if (!this.isCallbackConfigured()) {
+      throw new Error('未配置 WECOM_KF_TOKEN / WECOM_KF_ENCODING_AES_KEY');
+    }
+    const outer = xmlParser.parse(params.rawXmlBody) as { xml?: { Encrypt?: string } };
+    const encrypted = String(outer.xml?.Encrypt ?? '');
+    if (!encrypted) {
+      throw new Error('回调 XML 缺少 Encrypt 字段');
+    }
+
+    const expected = getSignature(this.config.token, params.timestamp, params.nonce, encrypted);
+    if (expected !== params.msgSignature) {
+      throw new Error('企业微信回调消息签名校验失败');
+    }
+
+    const decoded = decrypt(this.config.encodingAesKey, encrypted);
+    const inner = xmlParser.parse(decoded.message) as {
+      xml?: { Token?: string; OpenKfId?: string };
+    };
+    return {
+      token: String(inner.xml?.Token ?? ''),
+      openKfId: String(inner.xml?.OpenKfId ?? this.config.defaultOpenKfId)
+    };
+  }
+
+  private async getAccessToken(): Promise<string> {
+    if (!this.isConfigured()) {
+      throw new Error('未配置 WECOM_CORP_ID / WECOM_KF_SECRET');
+    }
+    const now = Date.now();
+    if (this.accessTokenCache && this.accessTokenCache.expiresAtMs > now) {
+      return this.accessTokenCache.token;
+    }
+
+    const url = `${WECOM_API_BASE}/gettoken?corpid=${encodeURIComponent(
+      this.config.corpId
+    )}&corpsecret=${encodeURIComponent(this.config.kfSecret)}`;
+    const res = await fetch(url);
+    const json = (await res.json()) as {
+      errcode?: number;
+      errmsg?: string;
+      access_token?: string;
+      expires_in?: number;
+    };
+    if (!res.ok || json.errcode !== 0 || !json.access_token) {
+      throw new Error(json.errmsg || `获取企业微信 access_token 失败 (${res.status})`);
+    }
+
+    this.accessTokenCache = {
+      token: json.access_token,
+      expiresAtMs: now + (json.expires_in ?? 7200) * 1000 - 180_000
+    };
+    return this.accessTokenCache.token;
+  }
+
+  /**
+   * 1. `kf/sync_msg`: Pulls encrypted message events using persistent cursor pagination.
+   */
+  async syncMessages(params: {
+    cursor?: string | null;
+    token?: string;
+    openKfId?: string;
+    limit?: number;
+  }): Promise<{
+    nextCursor: string;
+    hasMore: boolean;
+    messages: WeComSyncedMessage[];
+  }> {
+    const accessToken = await this.getAccessToken();
+    const body: Record<string, unknown> = {
+      limit: Math.min(Math.max(params.limit ?? 100, 1), 1000)
+    };
+    if (params.cursor) body.cursor = params.cursor;
+    if (params.token) body.token = params.token;
+    if (params.openKfId) body.open_kfid = params.openKfId;
+
+    const res = await fetch(`${WECOM_API_BASE}/kf/sync_msg?access_token=${encodeURIComponent(accessToken)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    });
+    const json = (await res.json()) as {
+      errcode?: number;
+      errmsg?: string;
+      next_cursor?: string;
+      has_more?: number;
+      msg_list?: WeComSyncedMessage[];
+    };
+    if (!res.ok || json.errcode !== 0) {
+      throw new Error(json.errmsg || `kf/sync_msg 调用失败 (${json.errcode ?? res.status})`);
+    }
+    return {
+      nextCursor: json.next_cursor ?? params.cursor ?? '',
+      hasMore: json.has_more === 1,
+      messages: Array.isArray(json.msg_list) ? json.msg_list : []
+    };
+  }
+
+  /**
+   * 2. `kf/send_msg`: Sends a text reply to a customer within their 48h / 5-msg window.
+   */
+  async sendTextMessage(params: {
+    openKfId: string;
+    externalUserId: string;
+    content: string;
+    msgid?: string;
+  }): Promise<{ ok: boolean; msgid?: string; error?: string }> {
+    if (!this.isConfigured()) {
+      return { ok: false, error: '未配置企业微信「微信客服」凭据' };
+    }
+    try {
+      const accessToken = await this.getAccessToken();
+      const payload: Record<string, unknown> = {
+        touser: params.externalUserId,
+        open_kfid: params.openKfId,
+        msgtype: 'text',
+        text: { content: params.content.slice(0, 2048) }
+      };
+      if (params.msgid) payload.msgid = params.msgid;
+
+      const res = await fetch(
+        `${WECOM_API_BASE}/kf/send_msg?access_token=${encodeURIComponent(accessToken)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        }
+      );
+      const json = (await res.json()) as { errcode?: number; errmsg?: string; msgid?: string };
+      if (!res.ok || json.errcode !== 0) {
+        return {
+          ok: false,
+          error: json.errmsg || `kf/send_msg 返回错误 (${json.errcode ?? res.status})`
+        };
+      }
+      return { ok: true, msgid: json.msgid };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : '微信客服发消息异常' };
+    }
+  }
+
+  /**
+   * 3. `kf/service_state/get`: Queries current session reception state (0/1/2/3/4).
+   */
+  async getServiceState(params: {
+    openKfId: string;
+    externalUserId: string;
+  }): Promise<{ serviceState: number; servicerUserId?: string }> {
+    const accessToken = await this.getAccessToken();
+    const res = await fetch(
+      `${WECOM_API_BASE}/kf/service_state/get?access_token=${encodeURIComponent(accessToken)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          open_kfid: params.openKfId,
+          external_userid: params.externalUserId
+        })
+      }
+    );
+    const json = (await res.json()) as {
+      errcode?: number;
+      errmsg?: string;
+      service_state?: number;
+      servicer_userid?: string;
+    };
+    if (!res.ok || json.errcode !== 0) {
+      throw new Error(json.errmsg || `kf/service_state/get 失败 (${json.errcode ?? res.status})`);
+    }
+    return {
+      serviceState: Number(json.service_state ?? 0),
+      servicerUserId: json.servicer_userid
+    };
+  }
+
+  /**
+   * 4. `kf/service_state/trans`: Transitions session between AI (1), Human Servicer (3), or Closed (4).
+   */
+  async transitionServiceState(params: {
+    openKfId: string;
+    externalUserId: string;
+    targetState: 1 | 2 | 3 | 4;
+    servicerUserId?: string;
+  }): Promise<{ ok: boolean; error?: string }> {
+    if (!this.isConfigured()) {
+      return { ok: false, error: '未配置企业微信「微信客服」凭据' };
+    }
+    try {
+      const accessToken = await this.getAccessToken();
+      const body: Record<string, unknown> = {
+        open_kfid: params.openKfId,
+        external_userid: params.externalUserId,
+        service_state: params.targetState
+      };
+      const servicer = params.servicerUserId || this.config.defaultServicerUserId;
+      if (params.targetState === 3 && servicer) {
+        body.servicer_userid = servicer;
+      }
+
+      const res = await fetch(
+        `${WECOM_API_BASE}/kf/service_state/trans?access_token=${encodeURIComponent(accessToken)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body)
+        }
+      );
+      const json = (await res.json()) as { errcode?: number; errmsg?: string };
+      if (!res.ok || json.errcode !== 0) {
+        return {
+          ok: false,
+          error: json.errmsg || `kf/service_state/trans 失败 (${json.errcode ?? res.status})`
+        };
+      }
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : '会话转接异常' };
+    }
+  }
+
+  /**
+   * 5. `kf/add_contact_way`: Generates a scene-tagged customer entry URL/QR link.
+   */
+  async createContactWay(params: {
+    openKfId?: string;
+    scene?: string;
+  }): Promise<{ url: string }> {
+    const accessToken = await this.getAccessToken();
+    const res = await fetch(
+      `${WECOM_API_BASE}/kf/add_contact_way?access_token=${encodeURIComponent(accessToken)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          open_kfid: params.openKfId || this.config.defaultOpenKfId,
+          scene: params.scene || 'general'
+        })
+      }
+    );
+    const json = (await res.json()) as { errcode?: number; errmsg?: string; url?: string };
+    if (!res.ok || json.errcode !== 0 || !json.url) {
+      throw new Error(json.errmsg || `生成客服链接失败 (${json.errcode ?? res.status})`);
+    }
+    return { url: json.url };
+  }
+}
