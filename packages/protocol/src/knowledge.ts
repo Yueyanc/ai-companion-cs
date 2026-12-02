@@ -117,6 +117,7 @@ export const KnowledgeDocSchema = z.object({
   origin: KnowledgeDocOriginSchema.default('feishu_sync'),
   manuallyModified: z.boolean().default(false),
   autoClassifiedAt: z.string().nullable().default(null),
+  classificationReason: z.string().default(''),
   title: z.string(),
   url: z.string().default(''),
   scopeTag: z.string().default('general'),
@@ -468,6 +469,13 @@ export const FeishuQrAuthSessionSchema = z.object({
 });
 export type FeishuQrAuthSession = z.infer<typeof FeishuQrAuthSessionSchema>;
 
+export const FailedDocClassificationSchema = z.object({
+  docId: z.string(),
+  title: z.string(),
+  error: z.string().default('')
+});
+export type FailedDocClassification = z.infer<typeof FailedDocClassificationSchema>;
+
 export const FeishuBulkDocSyncStatusSchema = z.object({
   running: z.boolean(),
   phase: z.enum(['idle', 'discovering', 'syncing', 'classifying', 'completed', 'failed']),
@@ -477,6 +485,8 @@ export const FeishuBulkDocSyncStatusSchema = z.object({
   failedCount: z.number().int().min(0),
   classifiedCount: z.number().int().min(0).default(0),
   archivedCount: z.number().int().min(0).default(0),
+  classificationFailedCount: z.number().int().min(0).default(0),
+  failedDocs: z.array(FailedDocClassificationSchema).default([]),
   currentTitle: z.string().default(''),
   lastFinishedAt: z.string().nullable().default(null),
   lastError: z.string().default(''),
@@ -507,7 +517,9 @@ export const UpdateFeishuAutoSyncInputSchema = z.object({
 export type UpdateFeishuAutoSyncInput = z.infer<typeof UpdateFeishuAutoSyncInputSchema>;
 
 export const StartDocReclassifyInputSchema = z.object({
-  includeAutoArchived: z.boolean().default(false)
+  includeAutoArchived: z.boolean().default(false),
+  onlyFailed: z.boolean().default(false),
+  docIds: z.array(z.string().min(1)).max(500).optional()
 });
 export type StartDocReclassifyInput = z.infer<typeof StartDocReclassifyInputSchema>;
 
@@ -516,12 +528,15 @@ export const DocReclassifyEligibleSummarySchema = z.object({
   eligibleAutoArchivedCount: z.number().int().min(0).default(0),
   skippedManualImportCount: z.number().int().min(0).default(0),
   skippedManuallyModifiedCount: z.number().int().min(0).default(0),
-  hasTargetFolders: z.boolean().default(false)
+  failedCount: z.number().int().min(0).default(0),
+  hasTargetFolders: z.boolean().default(false),
+  llmConfigured: z.boolean().default(false)
 });
 export type DocReclassifyEligibleSummary = z.infer<typeof DocReclassifyEligibleSummarySchema>;
 
 export const DocReclassifyStatusSchema = z.object({
   running: z.boolean(),
+  mode: z.enum(['all_auto', 'retry_failed']).default('all_auto'),
   phase: z.enum(['idle', 'scanning', 'classifying', 'completed', 'failed']),
   totalCount: z.number().int().min(0).default(0),
   processedCount: z.number().int().min(0).default(0),
@@ -532,6 +547,7 @@ export const DocReclassifyStatusSchema = z.object({
   restoredCount: z.number().int().min(0).default(0),
   skippedProtectedCount: z.number().int().min(0).default(0),
   failedCount: z.number().int().min(0).default(0),
+  failedDocs: z.array(FailedDocClassificationSchema).default([]),
   includeAutoArchived: z.boolean().default(false),
   currentTitle: z.string().default(''),
   lastFinishedAt: z.string().nullable().default(null),
@@ -541,7 +557,9 @@ export const DocReclassifyStatusSchema = z.object({
     eligibleAutoArchivedCount: 0,
     skippedManualImportCount: 0,
     skippedManuallyModifiedCount: 0,
-    hasTargetFolders: false
+    failedCount: 0,
+    hasTargetFolders: false,
+    llmConfigured: false
   })
 });
 export type DocReclassifyStatus = z.infer<typeof DocReclassifyStatusSchema>;

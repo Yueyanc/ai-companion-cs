@@ -291,6 +291,15 @@ export function DocEditModal({
 
             {/* Edit Form Body */}
             <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4 text-xs">
+              {doc.classificationReason ? (
+                <div className="rounded-xl border border-violet-500/20 bg-violet-500/8 px-3.5 py-2 text-[11px] leading-relaxed text-violet-800 dark:text-violet-300">
+                  <span className="font-medium">
+                    {doc.archived ? 'AI 归档理由：' : 'AI 归类理由：'}
+                  </span>
+                  <span>{doc.classificationReason}</span>
+                </div>
+              ) : null}
+
               {doc.archived ? (
                 <div className="flex items-center justify-between gap-2 rounded-xl border border-amber-500/25 bg-amber-500/10 px-3.5 py-2 text-[11px] text-amber-800 dark:text-amber-300">
                   <span>当前文档已归档（AI 不检索，飞书同步自动跳过）</span>

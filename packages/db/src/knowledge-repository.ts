@@ -155,6 +155,7 @@ interface DocRow {
   origin?: KnowledgeDocOrigin;
   manually_modified?: boolean;
   auto_classified_at?: string | Date | null;
+  classification_reason?: string;
   title: string;
   url: string;
   scope_tag: string;
@@ -463,6 +464,7 @@ export class KnowledgeRepository {
       origin: inferredOrigin,
       manuallyModified: Boolean(row.manually_modified ?? inferredOrigin === 'manual'),
       autoClassifiedAt: toIsoOrNull(row.auto_classified_at),
+      classificationReason: row.classification_reason ?? '',
       title: row.title,
       url: row.url,
       scopeTag: row.scope_tag,
@@ -1152,6 +1154,8 @@ export class KnowledgeRepository {
       markManual?: boolean;
       /** Records timestamp of latest AI classification/screening pass. */
       touchAutoClassified?: boolean;
+      /** Stores the AI/rule reasoning for why the doc was classified or archived. */
+      classificationReason?: string;
     }
   ): Promise<KnowledgeDoc | null> {
     const existing = await this.getDocById(docId);
@@ -1170,6 +1174,12 @@ export class KnowledgeRepository {
       patch.tags !== undefined ? (nextTags[0] ?? 'general') : existing.scopeTag;
     const markManual = patch.markManual !== false;
     const nextManuallyModified = markManual ? true : existing.manuallyModified;
+    const nextReason =
+      patch.classificationReason !== undefined
+        ? patch.classificationReason.trim().slice(0, 300)
+        : markManual && (patch.folderId !== undefined || patch.archived !== undefined)
+          ? ''
+          : existing.classificationReason;
     const metadataChanged =
       nextTitle !== existing.title ||
       nextFolderId !== existing.folderId ||
@@ -1191,7 +1201,8 @@ export class KnowledgeRepository {
              archived = $6,
              manually_modified = $7,
              auto_classified_at = CASE WHEN $8 THEN NOW() ELSE auto_classified_at END,
-             updated_at = CASE WHEN $9 THEN NOW() ELSE updated_at END
+             classification_reason = $9,
+             updated_at = CASE WHEN $10 THEN NOW() ELSE updated_at END
          WHERE id = $1`,
         [
           docId,
@@ -1202,6 +1213,7 @@ export class KnowledgeRepository {
           nextArchived,
           nextManuallyModified,
           Boolean(patch.touchAutoClassified),
+          nextReason,
           markManual || metadataChanged
         ]
       );

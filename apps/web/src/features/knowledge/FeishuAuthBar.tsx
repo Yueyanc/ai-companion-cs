@@ -5,10 +5,11 @@ import {
   CloudDownload,
   Loader2,
   QrCode,
+  RotateCcw,
   ShieldCheck,
   Sparkles
 } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { companionApi } from '../../api/client';
 import { triggerGlobalFeishuQrAuth } from '../../components/layout/FeishuTopBarAuth';
@@ -51,6 +52,7 @@ export function FeishuAuthBar() {
   const [reclassifyDialogOpen, setReclassifyDialogOpen] = useState(false);
   const [includeAutoArchived, setIncludeAutoArchived] = useState(false);
   const [startingReclassify, setStartingReclassify] = useState(false);
+  const [retryingFailed, setRetryingFailed] = useState(false);
 
   const prevBulkRunningRef = useRef(false);
   const prevReclassifyRunningRef = useRef(false);
@@ -63,34 +65,64 @@ export function FeishuAuthBar() {
     }
   }, [bulkStatus]);
 
+  const handleRetryFailedDocs = useCallback(async () => {
+    setRetryingFailed(true);
+    try {
+      const status = await companionApi.startDocReclassify({ onlyFailed: true });
+      qc.setQueryData(queryKeys.docReclassify, status);
+      prevReclassifyRunningRef.current = status.running;
+      setReclassifyDialogOpen(false);
+      toast.info(`已开始重试 ${status.totalCount} 篇失败文档`, {
+        description: '仅重新调用大模型识别上次失败的文档，成功文档不受影响'
+      });
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '启动重试失败文档出错');
+    } finally {
+      setRetryingFailed(false);
+    }
+  }, [qc]);
+
   // Trigger toast & refresh knowledge when bulk sync finishes
   useEffect(() => {
     const isRunning = Boolean(bulkStatus?.running);
     if (prevBulkRunningRef.current && !isRunning && bulkStatus) {
       void invalidateKnowledge();
-      if (bulkStatus.phase === 'completed') {
+      const clsFailed = bulkStatus.classificationFailedCount ?? 0;
+      if (bulkStatus.phase === 'completed' && clsFailed === 0) {
         const classifiedPart =
           bulkStatus.classifiedCount > 0 ? ` · 自动归类 ${bulkStatus.classifiedCount} 篇` : '';
         const archivedPart =
           (bulkStatus.archivedCount ?? 0) > 0 ? ` · 非业务归档 ${bulkStatus.archivedCount} 篇` : '';
         const failedPart =
-          bulkStatus.failedCount > 0 ? ` · 失败 ${bulkStatus.failedCount} 篇` : '';
+          bulkStatus.failedCount > 0 ? ` · 拉取失败 ${bulkStatus.failedCount} 篇` : '';
         toast.success('飞书文档同步完成', {
           description: `发现 ${bulkStatus.discoveredCount} 篇 · 更新 ${bulkStatus.syncedCount} 篇 · 跳过 ${bulkStatus.skippedCount} 篇${classifiedPart}${archivedPart}${failedPart}`
+        });
+      } else if (clsFailed > 0) {
+        toast.error(`大模型筛选失败 ${clsFailed} 篇`, {
+          description:
+            bulkStatus.lastError ||
+            '失败文档已安全留在原位（未降级规则猜测），可点击「一键重试失败文档」重新识别',
+          action: {
+            label: `重试 (${clsFailed})`,
+            onClick: () => void handleRetryFailedDocs()
+          }
         });
       } else if (bulkStatus.phase === 'failed' && bulkStatus.lastError) {
         toast.error(`飞书同步失败：${bulkStatus.lastError}`);
       }
     }
     prevBulkRunningRef.current = isRunning;
-  }, [bulkStatus, invalidateKnowledge]);
+  }, [bulkStatus, invalidateKnowledge, handleRetryFailedDocs]);
 
-  // Trigger toast & refresh knowledge when stock auto-doc reclassification finishes
+  // Trigger toast & refresh knowledge when stock auto-doc reclassification / failed-retry finishes
   useEffect(() => {
     const isRunning = Boolean(reclassifyStatus?.running);
     if (prevReclassifyRunningRef.current && !isRunning && reclassifyStatus) {
       void invalidateKnowledge();
-      if (reclassifyStatus.phase === 'completed') {
+      const titlePrefix =
+        reclassifyStatus.mode === 'retry_failed' ? '失败文档重试' : '存量自动文档再识别';
+      if (reclassifyStatus.phase === 'completed' && reclassifyStatus.failedCount === 0) {
         const parts: string[] = [];
         if (reclassifyStatus.movedCount > 0) {
           parts.push(`归类调整 ${reclassifyStatus.movedCount} 篇`);
@@ -107,18 +139,28 @@ export function FeishuAuthBar() {
         if (reclassifyStatus.skippedProtectedCount > 0) {
           parts.push(`跳过手动/已改 ${reclassifyStatus.skippedProtectedCount} 篇`);
         }
-        toast.success('存量自动文档再识别完成', {
+        toast.success(`${titlePrefix}完成`, {
           description:
             parts.length > 0
               ? parts.join(' · ')
               : '没有需要调整的自动存量文档（手动导入与已修改文档已跳过）'
         });
+      } else if (reclassifyStatus.failedCount > 0) {
+        toast.error(`${titlePrefix}有 ${reclassifyStatus.failedCount} 篇大模型识别失败`, {
+          description:
+            reclassifyStatus.lastError ||
+            '失败文档已安全留在原位，可点击「一键重试失败文档」继续识别',
+          action: {
+            label: `重试 (${reclassifyStatus.failedCount})`,
+            onClick: () => void handleRetryFailedDocs()
+          }
+        });
       } else if (reclassifyStatus.phase === 'failed' && reclassifyStatus.lastError) {
-        toast.error(`存量再识别失败：${reclassifyStatus.lastError}`);
+        toast.error(`${titlePrefix}失败：${reclassifyStatus.lastError}`);
       }
     }
     prevReclassifyRunningRef.current = isRunning;
-  }, [reclassifyStatus, invalidateKnowledge]);
+  }, [reclassifyStatus, invalidateKnowledge, handleRetryFailedDocs]);
 
   async function handleStartBulkSync() {
     try {
@@ -130,7 +172,7 @@ export function FeishuAuthBar() {
       prevBulkRunningRef.current = status.running;
       toast.info('已开始扫描飞书文档', {
         description: autoClassify
-          ? '拉取完成后将自动筛选业务相关性：符合业务的按当前文件夹归类存放，无关文档自动归档（已手动分类文档不受影响）'
+          ? '拉取完成后将由大模型严格筛选业务相关性：符合业务的按当前文件夹归类，非业务自动归档，异常则报错并支持一键重试'
           : '新文档将统一放入「未分类」文件夹，已归档文档自动跳过'
       });
     } catch (err) {
@@ -212,7 +254,10 @@ export function FeishuAuthBar() {
         : reclassifyStatus && reclassifyStatus.totalCount > 0
           ? Math.min(
               95,
-              Math.max(12, Math.round((reclassifyStatus.processedCount / reclassifyStatus.totalCount) * 95))
+              Math.max(
+                12,
+                Math.round((reclassifyStatus.processedCount / reclassifyStatus.totalCount) * 95)
+              )
             )
           : 0;
 
@@ -222,9 +267,13 @@ export function FeishuAuthBar() {
   const skippedManualImportCount = eligible?.skippedManualImportCount ?? 0;
   const skippedManuallyModifiedCount = eligible?.skippedManuallyModifiedCount ?? 0;
   const hasTargetFolders = eligible?.hasTargetFolders ?? false;
+  const llmConfigured = eligible?.llmConfigured ?? false;
   const pendingScanTotal = includeAutoArchived
     ? eligibleActiveCount + eligibleAutoArchivedCount
     : eligibleActiveCount;
+
+  const persistedFailedDocs = reclassifyStatus?.failedDocs ?? [];
+  const failedRetryCount = persistedFailedDocs.length;
 
   const fullyAuthorized = Boolean(feishuAuth?.userAuthorized && feishuAuth?.hasDocsScopes);
   const anyJobRunning = Boolean(bulkStatus?.running || reclassifyStatus?.running);
@@ -244,6 +293,14 @@ export function FeishuAuthBar() {
   const showBulkBanner = Boolean(
     !showReclassifyBanner && bulkStatus && bulkStatus.phase !== 'idle'
   );
+  const showStandaloneFailedBanner = Boolean(
+    !showBulkBanner && !showReclassifyBanner && !anyJobRunning && failedRetryCount > 0
+  );
+
+  const failedPreviewTitles = persistedFailedDocs
+    .slice(0, 3)
+    .map(d => `《${d.title}》`)
+    .join('、');
 
   return (
     <>
@@ -279,7 +336,7 @@ export function FeishuAuthBar() {
           <div className="flex flex-wrap items-center gap-2.5 text-xs">
             <label
               className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-[var(--text-secondary)] select-none"
-              title="拉取完成后自动判断文档是否符合业务：符合业务的按当前已有文件夹归类存放，无关文档自动归档（已手动分类与已归档文档不受影响）"
+              title="拉取完成后由大模型严格判断文档是否符合对外客服业务：符合业务的归类到当前对应文件夹，非业务自动归档；若模型异常直接报错并保留原位供重试（不降级规则猜测）"
             >
               <input
                 type="checkbox"
@@ -311,12 +368,29 @@ export function FeishuAuthBar() {
               15 分钟自动同步
             </label>
 
+            {failedRetryCount > 0 && !anyJobRunning ? (
+              <Button
+                variant="amber-soft"
+                size="sm"
+                disabled={retryingFailed}
+                onClick={() => void handleRetryFailedDocs()}
+                title={`一键重试上次大模型识别失败的 ${failedRetryCount} 篇文档`}
+              >
+                {retryingFailed ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <RotateCcw className="h-3.5 w-3.5" />
+                )}
+                重试失败 ({failedRetryCount})
+              </Button>
+            ) : null}
+
             <Button
               variant="secondary"
               size="sm"
               disabled={anyJobRunning}
               onClick={handleOpenReclassifyDialog}
-              title="对本地自动拉取且未手动移动/修改的存量文档重新做业务相关性筛选与目录归类"
+              title="对本地自动拉取且未手动移动/修改的存量文档重新调用大模型筛选与目录归类"
             >
               {reclassifyStatus?.running ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--brand)]" />
@@ -324,7 +398,9 @@ export function FeishuAuthBar() {
                 <Sparkles className="h-3.5 w-3.5 text-amber-500" />
               )}
               {reclassifyStatus?.running
-                ? '再识别中…'
+                ? reclassifyStatus.mode === 'retry_failed'
+                  ? '重试中…'
+                  : '再识别中…'
                 : eligibleActiveCount > 0
                   ? `存量再识别 (${eligibleActiveCount})`
                   : '存量再识别'}
@@ -361,10 +437,10 @@ export function FeishuAuthBar() {
               <div className="flex items-center gap-2 font-medium min-w-0">
                 {bulkStatus.running ? (
                   <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--brand)]" />
-                ) : bulkStatus.phase === 'completed' ? (
-                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
-                ) : (
+                ) : bulkStatus.phase === 'failed' || (bulkStatus.classificationFailedCount ?? 0) > 0 ? (
                   <AlertCircle className="h-3.5 w-3.5 shrink-0 text-rose-500" />
+                ) : (
+                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
                 )}
                 <span className="truncate">
                   {bulkStatus.phase === 'discovering'
@@ -372,10 +448,12 @@ export function FeishuAuthBar() {
                     : bulkStatus.phase === 'syncing'
                       ? `正在同步：${bulkStatus.currentTitle || '解析中'}`
                       : bulkStatus.phase === 'classifying'
-                        ? `正在筛选业务并归类：${bulkStatus.currentTitle || '分析中…'}`
-                        : bulkStatus.phase === 'completed'
-                          ? '上次同步已完成'
-                          : `同步出错：${bulkStatus.lastError || '未知错误'}`}
+                        ? `正在大模型筛选归类：${bulkStatus.currentTitle || '分析中…'}`
+                        : bulkStatus.phase === 'failed'
+                          ? bulkStatus.lastError || '同步或大模型筛选失败'
+                          : (bulkStatus.classificationFailedCount ?? 0) > 0
+                            ? `同步已完成，但有 ${bulkStatus.classificationFailedCount} 篇大模型筛选失败`
+                            : '上次同步已完成'}
                 </span>
               </div>
               <div className="flex flex-wrap items-center gap-3 text-[11px] tabular-nums text-[var(--text-muted)]">
@@ -392,8 +470,13 @@ export function FeishuAuthBar() {
                     归档 {bulkStatus.archivedCount}
                   </span>
                 ) : null}
+                {(bulkStatus.classificationFailedCount ?? 0) > 0 ? (
+                  <span className="font-medium text-rose-500">
+                    识别失败 {bulkStatus.classificationFailedCount}
+                  </span>
+                ) : null}
                 {bulkStatus.failedCount > 0 ? (
-                  <span className="text-rose-500">失败 {bulkStatus.failedCount}</span>
+                  <span className="text-rose-500">拉取失败 {bulkStatus.failedCount}</span>
                 ) : null}
               </div>
             </div>
@@ -404,9 +487,11 @@ export function FeishuAuthBar() {
                   className={`h-full transition-[width] duration-300 ease-out ${
                     bulkStatus.phase === 'failed'
                       ? 'bg-rose-500'
-                      : bulkStatus.phase === 'completed'
-                        ? 'bg-emerald-500'
-                        : 'bg-[var(--brand)]'
+                      : (bulkStatus.classificationFailedCount ?? 0) > 0
+                        ? 'bg-amber-500'
+                        : bulkStatus.phase === 'completed'
+                          ? 'bg-emerald-500'
+                          : 'bg-[var(--brand)]'
                   }`}
                   style={{
                     width: `${bulkStatus.phase === 'discovering' ? 18 : Math.max(bulkPercent, bulkStatus.running ? 10 : 0)}%`
@@ -414,29 +499,51 @@ export function FeishuAuthBar() {
                 />
               </div>
             ) : null}
+
+            {!bulkStatus.running && failedRetryCount > 0 ? (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-500/25 bg-rose-500/8 px-2.5 py-1.5 text-[11px] text-rose-700 dark:text-rose-300">
+                <span className="min-w-0 truncate">
+                  {bulkStatus.lastError || persistedFailedDocs[0]?.error || '大模型识别失败'}
+                  {failedPreviewTitles ? `（${failedPreviewTitles}${failedRetryCount > 3 ? ` 等 ${failedRetryCount} 篇` : ''}）` : ''}
+                </span>
+                <Button
+                  variant="danger"
+                  size="xs"
+                  disabled={retryingFailed || anyJobRunning}
+                  onClick={() => void handleRetryFailedDocs()}
+                >
+                  <RotateCcw className="h-3 w-3" />
+                  一键重试失败文档 ({failedRetryCount})
+                </Button>
+              </div>
+            ) : null}
           </div>
         ) : null}
 
-        {/* Live Progress Banner: Stock Auto-Doc Re-Identification */}
+        {/* Live Progress Banner: Stock Auto-Doc Re-Identification / Failed Retry */}
         {showReclassifyBanner && reclassifyStatus ? (
           <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-canvas)] px-3 py-2 space-y-1.5 text-xs">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2 font-medium min-w-0">
                 {reclassifyStatus.running ? (
                   <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--brand)]" />
-                ) : reclassifyStatus.phase === 'completed' ? (
-                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
-                ) : (
+                ) : reclassifyStatus.phase === 'failed' || reclassifyStatus.failedCount > 0 ? (
                   <AlertCircle className="h-3.5 w-3.5 shrink-0 text-rose-500" />
+                ) : (
+                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
                 )}
                 <span className="truncate">
                   {reclassifyStatus.phase === 'scanning'
-                    ? '正在统计未手动修改的自动存量文档…'
+                    ? reclassifyStatus.currentTitle || '正在统计文档…'
                     : reclassifyStatus.phase === 'classifying'
-                      ? `正在再识别存量自动文档：${reclassifyStatus.currentTitle || '分析中…'}`
-                      : reclassifyStatus.phase === 'completed'
-                        ? '存量自动文档再识别已完成'
-                        : `再识别出错：${reclassifyStatus.lastError || '未知错误'}`}
+                      ? `${reclassifyStatus.mode === 'retry_failed' ? '正在重试失败文档' : '正在再识别存量自动文档'}：${reclassifyStatus.currentTitle || '分析中…'}`
+                      : reclassifyStatus.phase === 'failed'
+                        ? reclassifyStatus.lastError || '大模型识别失败'
+                        : reclassifyStatus.failedCount > 0
+                          ? `已完成部分识别，仍有 ${reclassifyStatus.failedCount} 篇大模型识别失败`
+                          : reclassifyStatus.mode === 'retry_failed'
+                            ? '失败文档重试已完成'
+                            : '存量自动文档再识别已完成'}
                 </span>
               </div>
               <div className="flex flex-wrap items-center gap-3 text-[11px] tabular-nums text-[var(--text-muted)]">
@@ -463,7 +570,9 @@ export function FeishuAuthBar() {
                   <span>跳过受保护 {reclassifyStatus.skippedProtectedCount}</span>
                 ) : null}
                 {reclassifyStatus.failedCount > 0 ? (
-                  <span className="text-rose-500">失败 {reclassifyStatus.failedCount}</span>
+                  <span className="font-medium text-rose-500">
+                    识别失败 {reclassifyStatus.failedCount}
+                  </span>
                 ) : null}
               </div>
             </div>
@@ -474,9 +583,11 @@ export function FeishuAuthBar() {
                   className={`h-full transition-[width] duration-300 ease-out ${
                     reclassifyStatus.phase === 'failed'
                       ? 'bg-rose-500'
-                      : reclassifyStatus.phase === 'completed'
-                        ? 'bg-emerald-500'
-                        : 'bg-[var(--brand)]'
+                      : reclassifyStatus.failedCount > 0
+                        ? 'bg-amber-500'
+                        : reclassifyStatus.phase === 'completed'
+                          ? 'bg-emerald-500'
+                          : 'bg-[var(--brand)]'
                   }`}
                   style={{
                     width: `${reclassifyStatus.phase === 'scanning' ? 15 : Math.max(reclassifyPercent, reclassifyStatus.running ? 10 : 0)}%`
@@ -484,6 +595,47 @@ export function FeishuAuthBar() {
                 />
               </div>
             ) : null}
+
+            {!reclassifyStatus.running && failedRetryCount > 0 ? (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-500/25 bg-rose-500/8 px-2.5 py-1.5 text-[11px] text-rose-700 dark:text-rose-300">
+                <span className="min-w-0 truncate">
+                  {reclassifyStatus.lastError || persistedFailedDocs[0]?.error || '大模型识别失败'}
+                  {failedPreviewTitles ? `（${failedPreviewTitles}${failedRetryCount > 3 ? ` 等 ${failedRetryCount} 篇` : ''}）` : ''}
+                </span>
+                <Button
+                  variant="danger"
+                  size="xs"
+                  disabled={retryingFailed || anyJobRunning}
+                  onClick={() => void handleRetryFailedDocs()}
+                >
+                  <RotateCcw className="h-3 w-3" />
+                  一键重试失败文档 ({failedRetryCount})
+                </Button>
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+
+        {/* Persisted Failed-Docs Reminder Strip (survives page reload / server restart) */}
+        {showStandaloneFailedBanner ? (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-500/25 bg-rose-500/8 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
+            <div className="flex items-center gap-2 min-w-0">
+              <AlertCircle className="h-3.5 w-3.5 shrink-0 text-rose-500" />
+              <span className="truncate">
+                有 <strong>{failedRetryCount}</strong> 篇文档上次大模型识别失败（已留在原位）：
+                {persistedFailedDocs[0]?.error || '大模型调用异常'}
+                {failedPreviewTitles ? ` · ${failedPreviewTitles}${failedRetryCount > 3 ? ' 等' : ''}` : ''}
+              </span>
+            </div>
+            <Button
+              variant="danger"
+              size="xs"
+              disabled={retryingFailed || anyJobRunning}
+              onClick={() => void handleRetryFailedDocs()}
+            >
+              <RotateCcw className="h-3 w-3" />
+              一键重试失败文档 ({failedRetryCount})
+            </Button>
           </div>
         ) : null}
       </section>
@@ -497,7 +649,7 @@ export function FeishuAuthBar() {
               存量自动文档再识别
             </DialogTitle>
             <DialogDescription>
-              直接基于本地已拉取的正文，按当前业务文件夹目录重新筛选归类，无需重新连接飞书。
+              直接基于本地已拉取的正文，严格调用大模型按当前业务文件夹目录重新筛选归类，无需重新连接飞书。
             </DialogDescription>
           </DialogHeader>
 
@@ -505,7 +657,8 @@ export function FeishuAuthBar() {
             <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-canvas)] p-3 space-y-1">
               <div className="text-[11px] text-[var(--text-muted)]">可再识别（自动存量）</div>
               <div className="text-xl font-semibold tabular-nums text-[var(--text-primary)]">
-                {pendingScanTotal} <span className="text-xs font-normal text-[var(--text-muted)]">篇</span>
+                {pendingScanTotal}{' '}
+                <span className="text-xs font-normal text-[var(--text-muted)]">篇</span>
               </div>
               <div className="text-[11px] text-[var(--text-muted)]">
                 活跃 {eligibleActiveCount} 篇
@@ -550,40 +703,67 @@ export function FeishuAuthBar() {
           ) : null}
 
           <ul className="space-y-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-canvas)]/60 px-3.5 py-2.5 text-[11px] leading-relaxed text-[var(--text-secondary)]">
-            <li>• 符合现有业务目录的存量文档：自动归类或调整到最贴合的子文件夹</li>
-            <li>• 不符合业务（行政、个人笔记、日常杂项、空白草稿等）：自动移入「已归档」并退出 AI 检索</li>
-            <li>• 手动导入、手动移动、手动改过内容/标签、或手动归档/恢复的文档永远不受影响</li>
+            <li>• 符合对外客服/陪跑业务的文档：自动归类或调整到最贴合的子文件夹</li>
+            <li>• 公司内部运营管理 SOP、会议纪要、热点日报、空白占位等：自动移入「已归档」</li>
+            <li>• 模型接口异常时直接报错并保留原位（绝不降级规则乱猜），支持一键重试失败文档</li>
+            <li>• 手动导入、手动移动、手动修改或手动归档/恢复的文档永远不受影响</li>
           </ul>
 
-          {!hasTargetFolders ? (
+          {!llmConfigured ? (
+            <div className="flex items-start gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
+              <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              <span>
+                尚未配置对话大模型 API（Base URL / API Key / 模型名），请先前往「设置」完成配置后再执行识别。
+              </span>
+            </div>
+          ) : !hasTargetFolders ? (
             <div className="flex items-start gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
               <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-              <span>当前除「未分类」外还没有业务文件夹，请先新建文件夹或点击工具栏「推荐分类」后再执行再识别。</span>
+              <span>
+                当前除「未分类」外还没有业务文件夹，请先新建文件夹或点击工具栏「推荐分类」后再执行再识别。
+              </span>
             </div>
           ) : null}
 
-          <DialogFooter>
-            <Button
-              variant="secondary"
-              size="sm"
-              onClick={() => setReclassifyDialogOpen(false)}
-              disabled={startingReclassify}
-            >
-              取消
-            </Button>
-            <Button
-              variant="primary"
-              size="sm"
-              disabled={startingReclassify || !hasTargetFolders || pendingScanTotal === 0}
-              onClick={() => void handleConfirmReclassify()}
-            >
-              {startingReclassify ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <Sparkles className="h-3.5 w-3.5" />
-              )}
-              {pendingScanTotal > 0 ? `开始再识别（${pendingScanTotal} 篇）` : '暂无可再识别文档'}
-            </Button>
+          <DialogFooter className="flex-wrap justify-between gap-2">
+            <div>
+              {failedRetryCount > 0 && llmConfigured && hasTargetFolders ? (
+                <Button
+                  variant="amber-soft"
+                  size="sm"
+                  disabled={retryingFailed || startingReclassify}
+                  onClick={() => void handleRetryFailedDocs()}
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  仅重试失败 ({failedRetryCount})
+                </Button>
+              ) : null}
+            </div>
+            <div className="flex items-center gap-2">
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => setReclassifyDialogOpen(false)}
+                disabled={startingReclassify}
+              >
+                取消
+              </Button>
+              <Button
+                variant="primary"
+                size="sm"
+                disabled={
+                  startingReclassify || !llmConfigured || !hasTargetFolders || pendingScanTotal === 0
+                }
+                onClick={() => void handleConfirmReclassify()}
+              >
+                {startingReclassify ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Sparkles className="h-3.5 w-3.5" />
+                )}
+                {pendingScanTotal > 0 ? `开始再识别（${pendingScanTotal} 篇）` : '暂无可再识别文档'}
+              </Button>
+            </div>
           </DialogFooter>
         </DialogContent>
       </Dialog>

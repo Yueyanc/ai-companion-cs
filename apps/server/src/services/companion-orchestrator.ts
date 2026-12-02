@@ -16,6 +16,7 @@ import {
   type CreateQaInput,
   type DocReclassifyEligibleSummary,
   type DocReclassifyStatus,
+  type FailedDocClassification,
   type FeishuBulkDocSyncStatus,
   type FeishuChatBackfillInput,
   type FeishuChatBackfillStatus,
@@ -36,7 +37,11 @@ import {
   type UpdateQaInput
 } from '@companion/protocol';
 import type { AgentTurnOutput, CompanionAgent, HandoffNotifier } from '../ai/companion-agent.js';
-import { classifyDocsIntoFolders, type DocClassificationInput } from '../ai/doc-folder-classifier.js';
+import {
+  classifyDocsIntoFolders,
+  isDocClassifierLlmConfigured,
+  type DocClassificationInput
+} from '../ai/doc-folder-classifier.js';
 import type { EmbeddingAndRerankClient } from '../ai/embedding-rerank.js';
 import { ActiveTurnRegistry } from '../ai/turn-steering.js';
 import type {
@@ -69,6 +74,7 @@ export interface ProcessTurnResult {
 
 const AUTO_SYNC_ALL_DOCS_KEY = 'feishu:auto_sync_all_docs';
 const QA_AUTOPILOT_CONFIG_KEY = 'system:qa_autopilot_config';
+const DOC_CLASSIFY_FAILED_KEY = 'knowledge:doc_classify_failed';
 
 function toQaSnapshot(entry: QaEntry): QaSnapshot {
   return {
@@ -158,6 +164,8 @@ export class CompanionOrchestrator implements HandoffNotifier {
     failedCount: 0,
     classifiedCount: 0,
     archivedCount: 0,
+    classificationFailedCount: 0,
+    failedDocs: [],
     currentTitle: '',
     lastFinishedAt: null,
     lastError: '',
@@ -169,6 +177,7 @@ export class CompanionOrchestrator implements HandoffNotifier {
   };
   private reclassifyStatus: DocReclassifyStatus = {
     running: false,
+    mode: 'all_auto',
     phase: 'idle',
     totalCount: 0,
     processedCount: 0,
@@ -179,6 +188,7 @@ export class CompanionOrchestrator implements HandoffNotifier {
     restoredCount: 0,
     skippedProtectedCount: 0,
     failedCount: 0,
+    failedDocs: [],
     includeAutoArchived: false,
     currentTitle: '',
     lastFinishedAt: null,
@@ -188,7 +198,9 @@ export class CompanionOrchestrator implements HandoffNotifier {
       eligibleAutoArchivedCount: 0,
       skippedManualImportCount: 0,
       skippedManuallyModifiedCount: 0,
-      hasTargetFolders: false
+      failedCount: 0,
+      hasTargetFolders: false,
+      llmConfigured: false
     }
   };
   private chatBackfillAbort = false;
@@ -679,6 +691,8 @@ export class CompanionOrchestrator implements HandoffNotifier {
       failedCount: 0,
       classifiedCount: 0,
       archivedCount: 0,
+      classificationFailedCount: 0,
+      failedDocs: [],
       currentTitle: '正在扫描飞书全部 Wiki 知识库与云盘目录…',
       lastError: '',
       autoClassifyEnabled: autoClassify,
@@ -788,50 +802,55 @@ export class CompanionOrchestrator implements HandoffNotifier {
         }
       }
 
-      // Phase 3: Screen unclassified Feishu docs for business relevance:
+      // Phase 3: Screen unclassified Feishu docs strictly via configured LLM (NO heuristic fallback).
       // - Business-relevant docs -> classified into the best matching existing folder.
-      // - Non-business / irrelevant docs -> archived automatically (excluded from AI search & skipped on future syncs).
+      // - Non-business / internal ops / empty docs -> archived automatically.
+      // - LLM errors or unconfigured LLM -> leave failed docs untouched in 「未分类」 and record for 1-click retry.
       // INVARIANT: Docs already placed in a specific non-uncategorized folder (or already archived) are NEVER moved/archived.
+      let allClassificationFailed = false;
       if (autoClassify && !rootFolderId) {
-        try {
-          const [currentFolders, currentTags] = await Promise.all([
-            this.knowledgeRepo.listFolders(),
-            this.knowledgeRepo.listTags()
-          ]);
-          const hasTargetFolders = currentFolders.some(
-            f => f.id !== uncategorizedFolderId && !(f.parentId === null && f.name.trim() === '未分类')
+        const [currentFolders, currentTags] = await Promise.all([
+          this.knowledgeRepo.listFolders(),
+          this.knowledgeRepo.listTags()
+        ]);
+        const hasTargetFolders = currentFolders.some(
+          f => f.id !== uncategorizedFolderId && !(f.parentId === null && f.name.trim() === '未分类')
+        );
+
+        if (hasTargetFolders) {
+          const activeDocs = await this.knowledgeRepo.listDocs({ archived: false, limit: 5000 });
+          const unclassifiedDocs = activeDocs.filter(
+            d =>
+              d.origin === 'feishu_sync' &&
+              !d.manuallyModified &&
+              (d.folderId === null || d.folderId === uncategorizedFolderId) &&
+              (syncedDocIds.has(d.id) || discoveredTokenSet.has(d.docToken))
           );
 
-          if (hasTargetFolders) {
-            const activeDocs = await this.knowledgeRepo.listDocs({ archived: false, limit: 5000 });
-            const unclassifiedDocs = activeDocs.filter(
-              d =>
-                d.origin === 'feishu_sync' &&
-                !d.manuallyModified &&
-                (d.folderId === null || d.folderId === uncategorizedFolderId) &&
-                (syncedDocIds.has(d.id) || discoveredTokenSet.has(d.docToken))
-            );
+          if (unclassifiedDocs.length > 0) {
+            this.bulkSyncStatus.phase = 'classifying';
+            this.bulkSyncStatus.currentTitle = `正在筛选并归类 ${unclassifiedDocs.length} 篇未分类文档…`;
 
-            if (unclassifiedDocs.length > 0) {
-              this.bulkSyncStatus.phase = 'classifying';
-              this.bulkSyncStatus.currentTitle = `正在筛选并归类 ${unclassifiedDocs.length} 篇未分类文档…`;
-
-              const classificationInputs: DocClassificationInput[] = [];
-              for (const doc of unclassifiedDocs) {
-                let content = fetchedContentByToken.get(doc.docToken);
-                if (!content) {
-                  const full = await this.knowledgeRepo.getDocById(doc.id);
-                  content = full?.contentMarkdown || doc.summary;
-                }
-                classificationInputs.push({
-                  id: doc.id,
-                  title: doc.title,
-                  contentMarkdown: content ?? '',
-                  feishuPath: feishuPathByToken.get(doc.docToken)
-                });
+            const classificationInputs: DocClassificationInput[] = [];
+            for (const doc of unclassifiedDocs) {
+              let content = fetchedContentByToken.get(doc.docToken);
+              if (!content) {
+                const full = await this.knowledgeRepo.getDocById(doc.id);
+                content = full?.contentMarkdown || doc.summary;
               }
+              classificationInputs.push({
+                id: doc.id,
+                title: doc.title,
+                contentMarkdown: content ?? '',
+                feishuPath: feishuPathByToken.get(doc.docToken)
+              });
+            }
 
-              const assignments = await classifyDocsIntoFolders({
+            const succeededIds = new Set<string>();
+            const newlyFailed: FailedDocClassification[] = [];
+
+            try {
+              const { assignments, failed } = await classifyDocsIntoFolders({
                 llmCfg: this.qaDistiller.getLlmConfig(),
                 docs: classificationInputs,
                 folders: currentFolders,
@@ -842,36 +861,67 @@ export class CompanionOrchestrator implements HandoffNotifier {
                 }
               });
 
+              newlyFailed.push(...failed);
+
               for (const [docId, assignment] of assignments.entries()) {
                 try {
                   if (assignment.decision === 'classify' && assignment.folderId) {
                     await this.knowledgeRepo.updateDocMetadata(docId, {
                       folderId: assignment.folderId,
                       markManual: false,
-                      touchAutoClassified: true
+                      touchAutoClassified: true,
+                      classificationReason: assignment.reason
                     });
                     this.bulkSyncStatus.classifiedCount += 1;
+                    succeededIds.add(docId);
                   } else if (assignment.decision === 'archive') {
                     await this.knowledgeRepo.updateDocMetadata(docId, {
                       archived: true,
                       markManual: false,
-                      touchAutoClassified: true
+                      touchAutoClassified: true,
+                      classificationReason: assignment.reason
                     });
                     this.bulkSyncStatus.archivedCount += 1;
+                    succeededIds.add(docId);
                   }
-                } catch {
-                  // Ignore single-doc update error so the rest of screening completes cleanly
+                } catch (err) {
+                  const targetDoc = unclassifiedDocs.find(d => d.id === docId);
+                  newlyFailed.push({
+                    docId,
+                    title: targetDoc?.title ?? docId,
+                    error: err instanceof Error ? err.message : '写入分类结果失败'
+                  });
                 }
               }
+            } catch (err) {
+              const errMsg = err instanceof Error ? err.message : '大模型筛选分类失败';
+              for (const doc of unclassifiedDocs) {
+                newlyFailed.push({
+                  docId: doc.id,
+                  title: doc.title,
+                  error: errMsg
+                });
+              }
+            }
+
+            await this.mergePersistedFailedDocs(succeededIds, newlyFailed);
+            this.bulkSyncStatus.classificationFailedCount = newlyFailed.length;
+            this.bulkSyncStatus.failedDocs = newlyFailed.slice(0, 200);
+
+            if (newlyFailed.length > 0) {
+              const firstErr = newlyFailed[0]?.error || '大模型调用失败';
+              this.bulkSyncStatus.lastError =
+                succeededIds.size === 0
+                  ? `大模型自动筛选全部失败（${newlyFailed.length} 篇）：${firstErr}`
+                  : `${newlyFailed.length} 篇文档大模型筛选失败（已留在原位，可一键重试）：${firstErr}`;
+              allClassificationFailed = succeededIds.size === 0;
             }
           }
-        } catch {
-          // Classification is best-effort after sync; synced docs remain safely in 「未分类」
         }
       }
 
       this.bulkSyncStatus.running = false;
-      this.bulkSyncStatus.phase = 'completed';
+      this.bulkSyncStatus.phase = allClassificationFailed ? 'failed' : 'completed';
       this.bulkSyncStatus.currentTitle = '';
       this.bulkSyncStatus.lastFinishedAt = new Date().toISOString();
     } catch (err) {
@@ -883,11 +933,78 @@ export class CompanionOrchestrator implements HandoffNotifier {
     }
   }
 
-  private async computeReclassifyEligibleSummary(): Promise<DocReclassifyEligibleSummary> {
+  private async loadPersistedFailedDocs(
+    allDocs?: KnowledgeDoc[]
+  ): Promise<FailedDocClassification[]> {
+    const raw = await this.followupRepo.getCursor(DOC_CLASSIFY_FAILED_KEY);
+    if (!raw) return [];
+    let parsed: FailedDocClassification[] = [];
+    try {
+      const arr = JSON.parse(raw) as unknown;
+      if (Array.isArray(arr)) {
+        parsed = arr
+          .filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object'))
+          .map(x => ({
+            docId: String(x.docId ?? '').trim(),
+            title: String(x.title ?? '').trim(),
+            error: String(x.error ?? '').trim()
+          }))
+          .filter(x => x.docId.length > 0);
+      }
+    } catch {
+      return [];
+    }
+    if (parsed.length === 0) return [];
+
+    const docs = allDocs ?? (await this.knowledgeRepo.listDocs({ limit: 5000 }));
+    const docById = new Map(docs.map(d => [d.id, d]));
+    const pruned: FailedDocClassification[] = [];
+    for (const item of parsed) {
+      const live = docById.get(item.docId);
+      if (!live || live.origin === 'manual' || live.manuallyModified) continue;
+      pruned.push({
+        docId: live.id,
+        title: live.title || item.title,
+        error: item.error
+      });
+    }
+
+    if (pruned.length !== parsed.length) {
+      await this.followupRepo.setCursor(DOC_CLASSIFY_FAILED_KEY, JSON.stringify(pruned));
+    }
+    return pruned;
+  }
+
+  private async mergePersistedFailedDocs(
+    succeededIds: ReadonlySet<string>,
+    newlyFailed: FailedDocClassification[]
+  ): Promise<FailedDocClassification[]> {
+    const existing = await this.loadPersistedFailedDocs();
+    const map = new Map<string, FailedDocClassification>();
+    for (const item of existing) {
+      if (!succeededIds.has(item.docId)) {
+        map.set(item.docId, item);
+      }
+    }
+    for (const item of newlyFailed) {
+      if (!succeededIds.has(item.docId)) {
+        map.set(item.docId, item);
+      }
+    }
+    const next = [...map.values()].slice(0, 500);
+    await this.followupRepo.setCursor(DOC_CLASSIFY_FAILED_KEY, JSON.stringify(next));
+    return next;
+  }
+
+  private async computeReclassifyEligibleSummary(): Promise<{
+    eligible: DocReclassifyEligibleSummary;
+    persistedFailed: FailedDocClassification[];
+  }> {
     const [folders, docs] = await Promise.all([
       this.knowledgeRepo.listFolders(),
       this.knowledgeRepo.listDocs({ limit: 5000 })
     ]);
+    const persistedFailed = await this.loadPersistedFailedDocs(docs);
     const hasTargetFolders = folders.some(
       f => !(f.parentId === null && f.name.trim() === '未分类')
     );
@@ -910,42 +1027,78 @@ export class CompanionOrchestrator implements HandoffNotifier {
     }
 
     return {
-      eligibleActiveCount,
-      eligibleAutoArchivedCount,
-      skippedManualImportCount,
-      skippedManuallyModifiedCount,
-      hasTargetFolders
+      eligible: {
+        eligibleActiveCount,
+        eligibleAutoArchivedCount,
+        skippedManualImportCount,
+        skippedManuallyModifiedCount,
+        failedCount: persistedFailed.length,
+        hasTargetFolders,
+        llmConfigured: isDocClassifierLlmConfigured(this.qaDistiller.getLlmConfig())
+      },
+      persistedFailed
     };
   }
 
   async getDocReclassifyStatus(): Promise<DocReclassifyStatus> {
-    const eligible = await this.computeReclassifyEligibleSummary();
+    const { eligible, persistedFailed } = await this.computeReclassifyEligibleSummary();
     this.reclassifyStatus.eligible = eligible;
-    return { ...this.reclassifyStatus, eligible: { ...eligible } };
+    if (!this.reclassifyStatus.running) {
+      this.reclassifyStatus.failedDocs = persistedFailed;
+    }
+    return {
+      ...this.reclassifyStatus,
+      failedDocs: [...this.reclassifyStatus.failedDocs],
+      eligible: { ...eligible }
+    };
   }
 
   async startReclassifyAutoDocs(options?: {
     includeAutoArchived?: boolean;
+    onlyFailed?: boolean;
+    docIds?: string[];
   }): Promise<DocReclassifyStatus> {
     if (this.reclassifyStatus.running) {
       return this.getDocReclassifyStatus();
     }
     if (this.bulkSyncStatus.running) {
-      throw new Error('飞书文档同步正在进行中，请等待完成后再执行存量再识别');
+      throw new Error('飞书文档同步正在进行中，请等待完成后再执行识别');
     }
 
+    const onlyFailed = Boolean(options?.onlyFailed);
+    const explicitDocIds = options?.docIds?.filter(Boolean) ?? [];
     const includeAutoArchived = Boolean(options?.includeAutoArchived);
-    const eligible = await this.computeReclassifyEligibleSummary();
+    const { eligible, persistedFailed } = await this.computeReclassifyEligibleSummary();
+
     if (!eligible.hasTargetFolders) {
       throw new Error('当前知识库除「未分类」外还没有业务文件夹，请先新建文件夹或点击「推荐分类」');
     }
+    if (!eligible.llmConfigured) {
+      throw new Error('未配置对话大模型 API（Base URL / API Key / 模型名），请先前往「设置」配置模型后再执行识别');
+    }
+    if (onlyFailed && persistedFailed.length === 0 && explicitDocIds.length === 0) {
+      throw new Error('当前没有待重试的失败文档');
+    }
 
-    const totalExpected = includeAutoArchived
-      ? eligible.eligibleActiveCount + eligible.eligibleAutoArchivedCount
-      : eligible.eligibleActiveCount;
+    const targetIdSet =
+      explicitDocIds.length > 0
+        ? new Set(explicitDocIds)
+        : onlyFailed
+          ? new Set(persistedFailed.map(d => d.docId))
+          : null;
+
+    const totalExpected = targetIdSet
+      ? targetIdSet.size
+      : includeAutoArchived
+        ? eligible.eligibleActiveCount + eligible.eligibleAutoArchivedCount
+        : eligible.eligibleActiveCount;
+
+    const mode: 'all_auto' | 'retry_failed' =
+      onlyFailed || explicitDocIds.length > 0 ? 'retry_failed' : 'all_auto';
 
     this.reclassifyStatus = {
       running: true,
+      mode,
       phase: 'scanning',
       totalCount: totalExpected,
       processedCount: 0,
@@ -957,18 +1110,32 @@ export class CompanionOrchestrator implements HandoffNotifier {
       skippedProtectedCount:
         eligible.skippedManualImportCount + eligible.skippedManuallyModifiedCount,
       failedCount: 0,
+      failedDocs: persistedFailed,
       includeAutoArchived,
-      currentTitle: '正在统计未手动修改的自动存量文档…',
+      currentTitle:
+        mode === 'retry_failed'
+          ? `正在准备重试 ${totalExpected} 篇失败文档…`
+          : '正在统计未手动修改的自动存量文档…',
       lastFinishedAt: this.reclassifyStatus.lastFinishedAt,
       lastError: '',
       eligible
     };
 
-    void this.runReclassifyAutoDocsWorker(includeAutoArchived);
-    return { ...this.reclassifyStatus, eligible: { ...eligible } };
+    void this.runReclassifyAutoDocsWorker({
+      includeAutoArchived,
+      targetDocIds: targetIdSet
+    });
+    return {
+      ...this.reclassifyStatus,
+      failedDocs: [...this.reclassifyStatus.failedDocs],
+      eligible: { ...eligible }
+    };
   }
 
-  private async runReclassifyAutoDocsWorker(includeAutoArchived: boolean): Promise<void> {
+  private async runReclassifyAutoDocsWorker(params: {
+    includeAutoArchived: boolean;
+    targetDocIds: ReadonlySet<string> | null;
+  }): Promise<void> {
     try {
       const [currentFolders, currentTags, allDocs, uncategorizedFolderId] = await Promise.all([
         this.knowledgeRepo.listFolders(),
@@ -982,12 +1149,14 @@ export class CompanionOrchestrator implements HandoffNotifier {
       );
       if (!hasTargetFolders) {
         this.reclassifyStatus.running = false;
-        this.reclassifyStatus.phase = 'completed';
+        this.reclassifyStatus.phase = 'failed';
         this.reclassifyStatus.currentTitle = '';
         this.reclassifyStatus.lastFinishedAt = new Date().toISOString();
         this.reclassifyStatus.lastError =
-          '当前知识库除「未分类」外还没有业务文件夹，已跳过再识别';
-        this.reclassifyStatus.eligible = await this.computeReclassifyEligibleSummary();
+          '当前知识库除「未分类」外还没有业务文件夹，无法执行识别';
+        const refreshed = await this.computeReclassifyEligibleSummary();
+        this.reclassifyStatus.eligible = refreshed.eligible;
+        this.reclassifyStatus.failedDocs = refreshed.persistedFailed;
         return;
       }
 
@@ -999,7 +1168,13 @@ export class CompanionOrchestrator implements HandoffNotifier {
           skippedProtectedCount += 1;
           continue;
         }
-        if (doc.archived && !includeAutoArchived) {
+        if (params.targetDocIds) {
+          if (params.targetDocIds.has(doc.id)) {
+            targetDocs.push(doc);
+          }
+          continue;
+        }
+        if (doc.archived && !params.includeAutoArchived) {
           continue;
         }
         targetDocs.push(doc);
@@ -1013,12 +1188,17 @@ export class CompanionOrchestrator implements HandoffNotifier {
         this.reclassifyStatus.phase = 'completed';
         this.reclassifyStatus.currentTitle = '';
         this.reclassifyStatus.lastFinishedAt = new Date().toISOString();
-        this.reclassifyStatus.eligible = await this.computeReclassifyEligibleSummary();
+        const refreshed = await this.computeReclassifyEligibleSummary();
+        this.reclassifyStatus.eligible = refreshed.eligible;
+        this.reclassifyStatus.failedDocs = refreshed.persistedFailed;
         return;
       }
 
       this.reclassifyStatus.phase = 'classifying';
-      this.reclassifyStatus.currentTitle = `准备识别 ${targetDocs.length} 篇存量自动文档…`;
+      this.reclassifyStatus.currentTitle =
+        this.reclassifyStatus.mode === 'retry_failed'
+          ? `准备重试 ${targetDocs.length} 篇失败文档…`
+          : `准备识别 ${targetDocs.length} 篇存量自动文档…`;
 
       const targetById = new Map(targetDocs.map(d => [d.id, d]));
       const classificationInputs: DocClassificationInput[] = [];
@@ -1031,7 +1211,7 @@ export class CompanionOrchestrator implements HandoffNotifier {
         });
       }
 
-      const assignments = await classifyDocsIntoFolders({
+      const { assignments, failed } = await classifyDocsIntoFolders({
         llmCfg: this.qaDistiller.getLlmConfig(),
         docs: classificationInputs,
         folders: currentFolders,
@@ -1040,9 +1220,12 @@ export class CompanionOrchestrator implements HandoffNotifier {
         onBatchProgress: (done, total, lastTitle) => {
           this.reclassifyStatus.processedCount = done;
           this.reclassifyStatus.totalCount = total;
-          this.reclassifyStatus.currentTitle = `(${done}/${total}) ${lastTitle || '业务筛选与归类中…'}`;
+          this.reclassifyStatus.currentTitle = `(${done}/${total}) ${lastTitle || '大模型业务筛选中…'}`;
         }
       });
+
+      const succeededIds = new Set<string>();
+      const newlyFailed: FailedDocClassification[] = [...failed];
 
       for (const [docId, assignment] of assignments.entries()) {
         const doc = targetById.get(docId);
@@ -1052,6 +1235,7 @@ export class CompanionOrchestrator implements HandoffNotifier {
           const fresh = await this.knowledgeRepo.getDocById(docId);
           if (!fresh || fresh.origin === 'manual' || fresh.manuallyModified) {
             this.reclassifyStatus.skippedProtectedCount += 1;
+            succeededIds.add(docId);
             continue;
           }
 
@@ -1061,7 +1245,8 @@ export class CompanionOrchestrator implements HandoffNotifier {
                 archived: false,
                 folderId: assignment.folderId,
                 markManual: false,
-                touchAutoClassified: true
+                touchAutoClassified: true,
+                classificationReason: assignment.reason
               });
               this.reclassifyStatus.restoredCount += 1;
               this.reclassifyStatus.classifiedCount += 1;
@@ -1069,54 +1254,86 @@ export class CompanionOrchestrator implements HandoffNotifier {
               await this.knowledgeRepo.updateDocMetadata(docId, {
                 folderId: assignment.folderId,
                 markManual: false,
-                touchAutoClassified: true
+                touchAutoClassified: true,
+                classificationReason: assignment.reason
               });
               this.reclassifyStatus.movedCount += 1;
               this.reclassifyStatus.classifiedCount += 1;
             } else {
               await this.knowledgeRepo.updateDocMetadata(docId, {
                 markManual: false,
-                touchAutoClassified: true
+                touchAutoClassified: true,
+                classificationReason: assignment.reason
               });
               this.reclassifyStatus.keptCount += 1;
             }
+            succeededIds.add(docId);
           } else if (assignment.decision === 'archive') {
             if (!fresh.archived) {
               await this.knowledgeRepo.updateDocMetadata(docId, {
                 archived: true,
                 markManual: false,
-                touchAutoClassified: true
+                touchAutoClassified: true,
+                classificationReason: assignment.reason
               });
               this.reclassifyStatus.archivedCount += 1;
             } else {
               await this.knowledgeRepo.updateDocMetadata(docId, {
                 markManual: false,
-                touchAutoClassified: true
+                touchAutoClassified: true,
+                classificationReason: assignment.reason
               });
               this.reclassifyStatus.keptCount += 1;
             }
+            succeededIds.add(docId);
           }
-        } catch {
-          this.reclassifyStatus.failedCount += 1;
+        } catch (err) {
+          newlyFailed.push({
+            docId,
+            title: doc.title,
+            error: err instanceof Error ? err.message : '写入分类结果失败'
+          });
         }
       }
 
+      const persistedFailed = await this.mergePersistedFailedDocs(succeededIds, newlyFailed);
+      this.reclassifyStatus.failedCount = newlyFailed.length;
+      this.reclassifyStatus.failedDocs = persistedFailed;
       this.reclassifyStatus.processedCount = targetDocs.length;
       this.reclassifyStatus.running = false;
-      this.reclassifyStatus.phase = 'completed';
       this.reclassifyStatus.currentTitle = '';
       this.reclassifyStatus.lastFinishedAt = new Date().toISOString();
-      this.reclassifyStatus.eligible = await this.computeReclassifyEligibleSummary();
+
+      if (newlyFailed.length > 0) {
+        const firstErr = newlyFailed[0]?.error || '大模型调用失败';
+        this.reclassifyStatus.lastError =
+          succeededIds.size === 0
+            ? `大模型识别全部失败（${newlyFailed.length} 篇）：${firstErr}`
+            : `${newlyFailed.length} 篇文档大模型识别失败（已留在原位，可一键重试）：${firstErr}`;
+        this.reclassifyStatus.phase = succeededIds.size === 0 ? 'failed' : 'completed';
+      } else {
+        this.reclassifyStatus.phase = 'completed';
+      }
+
+      // Sync bulkSyncStatus.failedDocs so its banner reflects cleared retries too
+      this.bulkSyncStatus.failedDocs = persistedFailed;
+      this.bulkSyncStatus.classificationFailedCount = persistedFailed.length;
+
+      const refreshed = await this.computeReclassifyEligibleSummary();
+      this.reclassifyStatus.eligible = refreshed.eligible;
     } catch (err) {
+      const errMsg = err instanceof Error ? err.message : '存量自动文档再识别失败';
       this.reclassifyStatus.running = false;
       this.reclassifyStatus.phase = 'failed';
       this.reclassifyStatus.currentTitle = '';
       this.reclassifyStatus.lastFinishedAt = new Date().toISOString();
-      this.reclassifyStatus.lastError =
-        err instanceof Error ? err.message : '存量自动文档再识别失败';
-      this.reclassifyStatus.eligible = await this.computeReclassifyEligibleSummary().catch(
-        () => this.reclassifyStatus.eligible
-      );
+      this.reclassifyStatus.lastError = errMsg;
+      const refreshed = await this.computeReclassifyEligibleSummary().catch(() => ({
+        eligible: this.reclassifyStatus.eligible,
+        persistedFailed: this.reclassifyStatus.failedDocs
+      }));
+      this.reclassifyStatus.eligible = refreshed.eligible;
+      this.reclassifyStatus.failedDocs = refreshed.persistedFailed;
     }
   }
 

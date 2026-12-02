@@ -1,5 +1,6 @@
 import { encrypt, getSignature } from '@wecom/crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { docClassifierRuntime } from './ai/doc-folder-classifier.js';
 import {
   extractRerankItems,
   resolveDashScopeMultimodalEmbeddingEndpoint,
@@ -1812,7 +1813,12 @@ describe('@companion/server end-to-end flows', () => {
   });
 
   it('screens pulled Feishu docs for business relevance: classifies matching docs, archives unrelated docs, and keeps manually organized docs untouched', async () => {
-    const rt = await createCompanionServer({ config: makeTestConfig(), enableScheduler: false });
+    const rt = await createCompanionServer({
+      config: makeTestConfig({
+        llm: { baseUrl: 'https://mock-llm.local/v1', apiKey: 'test-key', model: 'mock-model' }
+      }),
+      enableScheduler: false
+    });
     runtimes.push(rt);
 
     const createFolder = async (name: string, parentId?: string) => {
@@ -1830,6 +1836,45 @@ describe('@companion/server end-to-end flows', () => {
     const capcutFolder = await createFolder('CapCut', aiParent.id);
     const faqFolder = await createFolder('06-报备回填与结算FAQ');
     const customFolder = await createFolder('手动归档专区');
+
+    // Mock LLM classification responses deterministically based on doc titles inside the prompt
+    const llmSpy = vi
+      .spyOn(docClassifierRuntime, 'generateClassificationText')
+      .mockImplementation(async (_cfg, prompt) => {
+        const docsMatch = prompt.match(/【待筛选文档列表】\n([\s\S]*?)\n\n【输出 JSON 格式】/);
+        const items = JSON.parse(docsMatch?.[1] ?? '[]') as Array<{
+          docId: string;
+          title: string;
+        }>;
+        const assignments = items.map(item => {
+          if (item.title.includes('CapCut')) {
+            return {
+              docId: item.docId,
+              decision: 'classify',
+              folderId: capcutFolder.id,
+              confidence: 0.96,
+              reason: 'CapCut 海外拉新推广教程'
+            };
+          }
+          if (item.title.includes('FAQ')) {
+            return {
+              docId: item.docId,
+              decision: 'classify',
+              folderId: faqFolder.id,
+              confidence: 0.95,
+              reason: '报备回填与结算 FAQ 答疑'
+            };
+          }
+          return {
+            docId: item.docId,
+            decision: 'archive',
+            folderId: null,
+            confidence: 0.97,
+            reason: '日常聚餐非业务文档，自动归档'
+          };
+        });
+        return JSON.stringify({ assignments });
+      });
 
     // 2. Pre-existing doc that the user already placed into a custom folder (must NOT be moved!)
     await rt.db.query(
@@ -1980,13 +2025,19 @@ describe('@companion/server end-to-end flows', () => {
       // Non-business doc (周五聚餐点菜清单) is automatically archived instead of polluting active docs
       expect(byToken.get('tok_misc_new')?.archived).toBe(true);
     } finally {
+      llmSpy.mockRestore();
       discoverSpy.mockRestore();
       fetchSpy.mockRestore();
     }
   });
 
-  it('re-identifies untouched auto-synced stock docs while strictly protecting manually imported, moved, edited, and archived docs', async () => {
-    const rt = await createCompanionServer({ config: makeTestConfig(), enableScheduler: false });
+  it('re-identifies untouched auto-synced stock docs while strictly protecting manual docs and supporting 1-click retry on LLM failures', async () => {
+    const rt = await createCompanionServer({
+      config: makeTestConfig({
+        llm: { baseUrl: 'https://mock-llm.local/v1', apiKey: 'test-key', model: 'mock-model' }
+      }),
+      enableScheduler: false
+    });
     runtimes.push(rt);
 
     const createFolder = async (name: string, parentId?: string) => {
@@ -2003,6 +2054,50 @@ describe('@companion/server end-to-end flows', () => {
     const capcutFolder = await createFolder('CapCut', aiParent.id);
     const faqFolder = await createFolder('06-报备回填与结算FAQ');
     const customFolder = await createFolder('手动专区');
+    let xhsFolderId: string | null = null;
+    let failDocIds = new Set<string>(['doc_stock_junk']);
+
+    const llmSpy = vi
+      .spyOn(docClassifierRuntime, 'generateClassificationText')
+      .mockImplementation(async (_cfg, prompt) => {
+        const docsMatch = prompt.match(/【待筛选文档列表】\n([\s\S]*?)\n\n【输出 JSON 格式】/);
+        const items = JSON.parse(docsMatch?.[1] ?? '[]') as Array<{
+          docId: string;
+          title: string;
+        }>;
+        // Simulate LLM outage for any batch containing a doc in failDocIds
+        if (items.some(i => failDocIds.has(i.docId))) {
+          throw Object.assign(new Error('Upstream Gateway Timeout'), { statusCode: 504 });
+        }
+        const assignments = items.map(item => {
+          if (item.title.includes('CapCut')) {
+            return {
+              docId: item.docId,
+              decision: 'classify',
+              folderId: capcutFolder.id,
+              confidence: 0.96,
+              reason: 'CapCut 实操教程'
+            };
+          }
+          if (item.title.includes('小红书') && xhsFolderId) {
+            return {
+              docId: item.docId,
+              decision: 'classify',
+              folderId: xhsFolderId,
+              confidence: 0.95,
+              reason: '小红书起号养号教程'
+            };
+          }
+          return {
+            docId: item.docId,
+            decision: 'archive',
+            folderId: null,
+            confidence: 0.96,
+            reason: '非对外业务或暂无匹配目录，自动归档'
+          };
+        });
+        return JSON.stringify({ assignments });
+      });
 
     // 1. Manually imported doc via API (even with non-business title -> MUST NOT be archived or moved)
     const manualCreateRes = await rt.app.inject({
@@ -2128,139 +2223,192 @@ describe('@companion/server end-to-end flows', () => {
       folderId: null
     });
 
-    // Check pre-run eligible preview counts
-    const preStatusRes = await rt.app.inject({
-      method: 'GET',
-      url: '/api/knowledge/docs/reclassify/status'
-    });
-    expect(preStatusRes.statusCode).toBe(200);
-    const preEligible = (
-      preStatusRes.json() as {
-        status: {
-          eligible: {
-            eligibleActiveCount: number;
-            eligibleAutoArchivedCount: number;
-            skippedManualImportCount: number;
-            skippedManuallyModifiedCount: number;
-            hasTargetFolders: boolean;
+    try {
+      // Check pre-run eligible preview counts
+      const preStatusRes = await rt.app.inject({
+        method: 'GET',
+        url: '/api/knowledge/docs/reclassify/status'
+      });
+      expect(preStatusRes.statusCode).toBe(200);
+      const preEligible = (
+        preStatusRes.json() as {
+          status: {
+            eligible: {
+              eligibleActiveCount: number;
+              eligibleAutoArchivedCount: number;
+              skippedManualImportCount: number;
+              skippedManuallyModifiedCount: number;
+              failedCount: number;
+              hasTargetFolders: boolean;
+              llmConfigured: boolean;
+            };
           };
+        }
+      ).status.eligible;
+      expect(preEligible).toEqual({
+        eligibleActiveCount: 3, // doc_stock_capcut, doc_stock_junk, doc_stock_xhs
+        eligibleAutoArchivedCount: 0,
+        skippedManualImportCount: 1, // manualDoc
+        skippedManuallyModifiedCount: 3, // moved, edited, manually archived
+        failedCount: 0,
+        hasTargetFolders: true,
+        llmConfigured: true
+      });
+
+      const waitReclassifyDone = async () => {
+        let st: {
+          running: boolean;
+          mode: string;
+          phase: string;
+          totalCount: number;
+          movedCount: number;
+          restoredCount: number;
+          keptCount: number;
+          archivedCount: number;
+          failedCount: number;
+          failedDocs: Array<{ docId: string; title: string; error: string }>;
+          skippedProtectedCount: number;
+          lastError: string;
+        } = {
+          running: true,
+          mode: 'all_auto',
+          phase: 'scanning',
+          totalCount: 0,
+          movedCount: 0,
+          restoredCount: 0,
+          keptCount: 0,
+          archivedCount: 0,
+          failedCount: 0,
+          failedDocs: [],
+          skippedProtectedCount: 0,
+          lastError: ''
         };
-      }
-    ).status.eligible;
-    expect(preEligible).toEqual({
-      eligibleActiveCount: 3, // doc_stock_capcut, doc_stock_junk, doc_stock_xhs
-      eligibleAutoArchivedCount: 0,
-      skippedManualImportCount: 1, // manualDoc
-      skippedManuallyModifiedCount: 3, // moved, edited, manually archived
-      hasTargetFolders: true
-    });
-
-    const waitReclassifyDone = async () => {
-      let st: {
-        running: boolean;
-        phase: string;
-        totalCount: number;
-        movedCount: number;
-        restoredCount: number;
-        keptCount: number;
-        archivedCount: number;
-        skippedProtectedCount: number;
-      } = {
-        running: true,
-        phase: 'scanning',
-        totalCount: 0,
-        movedCount: 0,
-        restoredCount: 0,
-        keptCount: 0,
-        archivedCount: 0,
-        skippedProtectedCount: 0
+        for (let i = 0; i < 120; i += 1) {
+          const res = await rt.app.inject({
+            method: 'GET',
+            url: '/api/knowledge/docs/reclassify/status'
+          });
+          st = (res.json() as { status: typeof st }).status;
+          if (!st.running) break;
+          await new Promise(resolve => setTimeout(resolve, 40));
+        }
+        return st;
       };
-      for (let i = 0; i < 60; i += 1) {
-        const res = await rt.app.inject({
-          method: 'GET',
-          url: '/api/knowledge/docs/reclassify/status'
-        });
-        st = (res.json() as { status: typeof st }).status;
-        if (!st.running) break;
-        await new Promise(resolve => setTimeout(resolve, 30));
-      }
-      return st;
-    };
 
-    // Pass 1: Re-identify active untouched auto-synced stock docs
-    const start1 = await rt.app.inject({
-      method: 'POST',
-      url: '/api/knowledge/docs/reclassify/start',
-      payload: { includeAutoArchived: false }
-    });
-    expect(start1.statusCode).toBe(202);
-    const pass1 = await waitReclassifyDone();
-    expect(pass1.phase).toBe('completed');
-    expect(pass1.totalCount).toBe(3);
-    expect(pass1.movedCount).toBe(1); // doc_stock_capcut -> capcutFolder
-    expect(pass1.archivedCount).toBe(2); // doc_stock_junk + doc_stock_xhs
-    expect(pass1.skippedProtectedCount).toBe(4); // 1 manual import + 3 manually modified
+      // Pass 1: Re-identify active untouched auto-synced stock docs while LLM fails on batch containing doc_stock_junk
+      const start1 = await rt.app.inject({
+        method: 'POST',
+        url: '/api/knowledge/docs/reclassify/start',
+        payload: { includeAutoArchived: false }
+      });
+      expect(start1.statusCode).toBe(202);
+      const pass1 = await waitReclassifyDone();
+      expect(pass1.running).toBe(false);
+      expect(pass1.totalCount).toBe(3);
+      expect(pass1.skippedProtectedCount).toBe(4); // 1 manual import + 3 manually modified
+      expect(pass1.failedCount).toBeGreaterThanOrEqual(1);
+      expect(pass1.failedDocs.some(d => d.docId === 'doc_stock_junk')).toBe(true);
+      expect(pass1.lastError).toContain('HTTP 504');
 
-    const docsAfter1Res = await rt.app.inject({ method: 'GET', url: '/api/knowledge/docs' });
-    const docsAfter1 = new Map(
-      (
-        docsAfter1Res.json() as {
-          docs: Array<{
-            id: string;
-            folderId: string | null;
-            archived: boolean;
-            manuallyModified: boolean;
-          }>;
-        }
-      ).docs.map(d => [d.id, d])
-    );
+      // Failed doc MUST stay untouched in its original folder (ZERO heuristic fallback!)
+      const docsAfter1Res = await rt.app.inject({ method: 'GET', url: '/api/knowledge/docs' });
+      const docsAfter1 = new Map(
+        (
+          docsAfter1Res.json() as {
+            docs: Array<{
+              id: string;
+              folderId: string | null;
+              archived: boolean;
+              manuallyModified: boolean;
+            }>;
+          }
+        ).docs.map(d => [d.id, d])
+      );
+      expect(docsAfter1.get('doc_stock_junk')?.folderId).toBe(faqFolder.id);
+      expect(docsAfter1.get('doc_stock_junk')?.archived).toBe(false);
 
-    // Protected docs untouched
-    expect(docsAfter1.get(manualDoc.id)?.folderId).toBe(customFolder.id);
-    expect(docsAfter1.get(manualDoc.id)?.archived).toBe(false);
-    expect(docsAfter1.get('doc_auto_moved')?.folderId).toBe(customFolder.id);
-    expect(docsAfter1.get('doc_auto_moved')?.archived).toBe(false);
-    expect(docsAfter1.get('doc_auto_edited')?.folderId).toBe(faqFolder.id);
-    expect(docsAfter1.get('doc_auto_edited')?.archived).toBe(false);
-    expect(docsAfter1.get('doc_auto_manual_arch')?.archived).toBe(true);
+      // Pass 1.5: LLM recovers -> 1-click retry ONLY the failed docs (onlyFailed: true)
+      failDocIds = new Set();
+      const retryStart = await rt.app.inject({
+        method: 'POST',
+        url: '/api/knowledge/docs/reclassify/start',
+        payload: { onlyFailed: true }
+      });
+      expect(retryStart.statusCode).toBe(202);
+      const retryRes = await waitReclassifyDone();
+      expect(retryRes.mode).toBe('retry_failed');
+      expect(retryRes.phase).toBe('completed');
+      expect(retryRes.totalCount).toBe(pass1.failedDocs.length);
+      expect(retryRes.failedCount).toBe(0);
+      expect(retryRes.failedDocs).toEqual([]);
 
-    // Auto stock docs reclassified / auto-archived while remaining manuallyModified = false
-    expect(docsAfter1.get('doc_stock_capcut')?.folderId).toBe(capcutFolder.id);
-    expect(docsAfter1.get('doc_stock_capcut')?.archived).toBe(false);
-    expect(docsAfter1.get('doc_stock_capcut')?.manuallyModified).toBe(false);
-    expect(docsAfter1.get('doc_stock_junk')?.archived).toBe(true);
-    expect(docsAfter1.get('doc_stock_junk')?.manuallyModified).toBe(false);
-    expect(docsAfter1.get('doc_stock_xhs')?.archived).toBe(true);
-    expect(docsAfter1.get('doc_stock_xhs')?.manuallyModified).toBe(false);
+      const docsAfterRetryRes = await rt.app.inject({ method: 'GET', url: '/api/knowledge/docs' });
+      const docsAfterRetry = new Map(
+        (
+          docsAfterRetryRes.json() as {
+            docs: Array<{
+              id: string;
+              folderId: string | null;
+              archived: boolean;
+              manuallyModified: boolean;
+              classificationReason: string;
+            }>;
+          }
+        ).docs.map(d => [d.id, d])
+      );
 
-    // Pass 2: User adds a new 小红书 folder and runs re-identification with includeAutoArchived: true
-    const xhsFolder = await createFolder('05-小红书起号养号');
-    const start2 = await rt.app.inject({
-      method: 'POST',
-      url: '/api/knowledge/docs/reclassify/start',
-      payload: { includeAutoArchived: true }
-    });
-    expect(start2.statusCode).toBe(202);
-    const pass2 = await waitReclassifyDone();
-    expect(pass2.phase).toBe('completed');
-    expect(pass2.totalCount).toBe(3); // doc_stock_capcut (kept) + doc_stock_junk (kept archived) + doc_stock_xhs (restored!)
-    expect(pass2.restoredCount).toBe(1);
-    expect(pass2.keptCount).toBe(2);
-    expect(pass2.archivedCount).toBe(0);
-    expect(pass2.skippedProtectedCount).toBe(4);
+      // Protected docs untouched
+      expect(docsAfterRetry.get(manualDoc.id)?.folderId).toBe(customFolder.id);
+      expect(docsAfterRetry.get(manualDoc.id)?.archived).toBe(false);
+      expect(docsAfterRetry.get('doc_auto_moved')?.folderId).toBe(customFolder.id);
+      expect(docsAfterRetry.get('doc_auto_moved')?.archived).toBe(false);
+      expect(docsAfterRetry.get('doc_auto_edited')?.folderId).toBe(faqFolder.id);
+      expect(docsAfterRetry.get('doc_auto_edited')?.archived).toBe(false);
+      expect(docsAfterRetry.get('doc_auto_manual_arch')?.archived).toBe(true);
 
-    const docsAfter2Res = await rt.app.inject({ method: 'GET', url: '/api/knowledge/docs' });
-    const docsAfter2 = new Map(
-      (
-        docsAfter2Res.json() as {
-          docs: Array<{ id: string; folderId: string | null; archived: boolean }>;
-        }
-      ).docs.map(d => [d.id, d])
-    );
-    expect(docsAfter2.get('doc_stock_xhs')?.archived).toBe(false);
-    expect(docsAfter2.get('doc_stock_xhs')?.folderId).toBe(xhsFolder.id);
-    expect(docsAfter2.get('doc_stock_junk')?.archived).toBe(true);
-    // Manually archived CapCut doc MUST STILL remain archived!
-    expect(docsAfter2.get('doc_auto_manual_arch')?.archived).toBe(true);
+      // Auto stock docs now cleanly classified / auto-archived with reasons recorded
+      expect(docsAfterRetry.get('doc_stock_capcut')?.folderId).toBe(capcutFolder.id);
+      expect(docsAfterRetry.get('doc_stock_capcut')?.archived).toBe(false);
+      expect(docsAfterRetry.get('doc_stock_capcut')?.manuallyModified).toBe(false);
+      expect(docsAfterRetry.get('doc_stock_capcut')?.classificationReason).toContain('CapCut');
+      expect(docsAfterRetry.get('doc_stock_junk')?.archived).toBe(true);
+      expect(docsAfterRetry.get('doc_stock_junk')?.manuallyModified).toBe(false);
+      expect(docsAfterRetry.get('doc_stock_xhs')?.archived).toBe(true);
+      expect(docsAfterRetry.get('doc_stock_xhs')?.manuallyModified).toBe(false);
+
+      // Pass 2: User adds a new 小红书 folder and runs re-identification with includeAutoArchived: true
+      const xhsFolder = await createFolder('05-小红书起号养号');
+      xhsFolderId = xhsFolder.id;
+      const start2 = await rt.app.inject({
+        method: 'POST',
+        url: '/api/knowledge/docs/reclassify/start',
+        payload: { includeAutoArchived: true }
+      });
+      expect(start2.statusCode).toBe(202);
+      const pass2 = await waitReclassifyDone();
+      expect(pass2.phase).toBe('completed');
+      expect(pass2.totalCount).toBe(3); // doc_stock_capcut (kept) + doc_stock_junk (kept archived) + doc_stock_xhs (restored!)
+      expect(pass2.restoredCount).toBe(1);
+      expect(pass2.keptCount).toBe(2);
+      expect(pass2.archivedCount).toBe(0);
+      expect(pass2.failedCount).toBe(0);
+      expect(pass2.skippedProtectedCount).toBe(4);
+
+      const docsAfter2Res = await rt.app.inject({ method: 'GET', url: '/api/knowledge/docs' });
+      const docsAfter2 = new Map(
+        (
+          docsAfter2Res.json() as {
+            docs: Array<{ id: string; folderId: string | null; archived: boolean }>;
+          }
+        ).docs.map(d => [d.id, d])
+      );
+      expect(docsAfter2.get('doc_stock_xhs')?.archived).toBe(false);
+      expect(docsAfter2.get('doc_stock_xhs')?.folderId).toBe(xhsFolder.id);
+      expect(docsAfter2.get('doc_stock_junk')?.archived).toBe(true);
+      // Manually archived CapCut doc MUST STILL remain archived!
+      expect(docsAfter2.get('doc_auto_manual_arch')?.archived).toBe(true);
+    } finally {
+      llmSpy.mockRestore();
+    }
   });
 });

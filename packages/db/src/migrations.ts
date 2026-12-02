@@ -388,6 +388,16 @@ const MIGRATIONS: readonly MigrationDef[] = [
           ON knowledge_docs (origin, manually_modified, archived);
       `;
     }
+  },
+  {
+    version: 10,
+    name: 'knowledge_docs_classification_reason',
+    buildSql() {
+      return `
+        ALTER TABLE knowledge_docs
+          ADD COLUMN IF NOT EXISTS classification_reason TEXT NOT NULL DEFAULT '';
+      `;
+    }
   }
 ];
 
