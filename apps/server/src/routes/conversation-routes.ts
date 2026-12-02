@@ -23,6 +23,7 @@ import type { EmbeddingAndRerankClient } from '../ai/embedding-rerank.js';
 import type { FeishuSyncClient } from '../channels/feishu-sync-client.js';
 import type { WeComKfClient } from '../channels/wecom-kf-client.js';
 import type { CompanionOrchestrator } from '../services/companion-orchestrator.js';
+import type { MediaStore } from '../services/media-store.js';
 
 export function registerConversationRoutes(
   app: FastifyInstance,
@@ -37,6 +38,7 @@ export function registerConversationRoutes(
     wecomClient: WeComKfClient;
     feishuClient: FeishuSyncClient;
     orchestrator: CompanionOrchestrator;
+    mediaStore?: MediaStore;
     getLlmModel: () => string;
   }
 ): void {
@@ -261,32 +263,136 @@ export function registerConversationRoutes(
     return { ok: true };
   });
 
-  // SSE streaming endpoint for `assistant-ui` + `@ai-sdk/react` useChat (supports text + images)
+  const normalizeMediaAttachment = async (
+    raw: {
+      kind?: unknown;
+      url?: unknown;
+      mediaType?: unknown;
+      filename?: unknown;
+      posterUrl?: unknown;
+      durationSec?: unknown;
+      sizeBytes?: unknown;
+    },
+    index: number
+  ): Promise<MessageAttachment | null> => {
+    const url = typeof raw.url === 'string' ? raw.url.trim() : '';
+    if (
+      !url ||
+      (!url.startsWith('/api/media/') &&
+        !url.startsWith('data:image/') &&
+        !url.startsWith('data:video/') &&
+        !/^https?:\/\//i.test(url))
+    ) {
+      return null;
+    }
+
+    const posterUrl =
+      typeof raw.posterUrl === 'string' &&
+      (raw.posterUrl.startsWith('/api/media/') ||
+        raw.posterUrl.startsWith('data:image/') ||
+        /^https?:\/\//i.test(raw.posterUrl))
+        ? raw.posterUrl
+        : undefined;
+    const durationSec =
+      typeof raw.durationSec === 'number' &&
+      Number.isFinite(raw.durationSec) &&
+      raw.durationSec >= 0
+        ? raw.durationSec
+        : undefined;
+
+    // 1. Persist inline data URLs onto local disk MediaStore so DB remains compact
+    if (url.startsWith('data:') && deps.mediaStore) {
+      try {
+        const saved = await deps.mediaStore.saveFromDataUrl({
+          dataUrl: url,
+          filename: typeof raw.filename === 'string' ? raw.filename : undefined,
+          mediaType: typeof raw.mediaType === 'string' ? raw.mediaType : undefined
+        });
+        return deps.mediaStore.toAttachment(saved, { posterUrl, durationSec });
+      } catch {
+        // Fall through to inline validation
+      }
+    }
+
+    // 2. Enrich already-uploaded local `/api/media/:id` (or full-origin `/api/media/:id`) URLs
+    if (deps.mediaStore) {
+      const stored = await deps.mediaStore.resolveLocalUrl(url);
+      if (stored) {
+        return deps.mediaStore.toAttachment(stored, {
+          filename:
+            typeof raw.filename === 'string' && raw.filename.trim()
+              ? raw.filename.trim().slice(0, 120)
+              : stored.filename,
+          posterUrl,
+          durationSec
+        });
+      }
+    }
+
+    const rawMime = typeof raw.mediaType === 'string' ? raw.mediaType.trim().toLowerCase() : '';
+    const dataMime = url.match(/^data:((?:image|video)\/[a-zA-Z0-9.+-]+);/)?.[1]?.toLowerCase() ?? '';
+    const rawName = typeof raw.filename === 'string' ? raw.filename.trim().slice(0, 120) : '';
+    const looksLikeVideo =
+      raw.kind === 'video' ||
+      rawMime.startsWith('video/') ||
+      dataMime.startsWith('video/') ||
+      /\.(mp4|mov|webm|m4v|mkv|avi)(?:$|\?)/i.test(rawName || url);
+
+    const kind: 'image' | 'video' = looksLikeVideo ? 'video' : 'image';
+    const mediaType =
+      rawMime.startsWith(`${kind}/`)
+        ? rawMime
+        : dataMime.startsWith(`${kind}/`)
+          ? dataMime
+          : kind === 'video'
+            ? 'video/mp4'
+            : 'image/jpeg';
+    const filename =
+      rawName || (kind === 'video' ? `video-${index + 1}.mp4` : `screenshot-${index + 1}.jpg`);
+    const sizeBytes =
+      typeof raw.sizeBytes === 'number' && Number.isFinite(raw.sizeBytes) && raw.sizeBytes >= 0
+        ? Math.floor(raw.sizeBytes)
+        : undefined;
+
+    return {
+      kind,
+      url,
+      mediaType,
+      filename,
+      ...(posterUrl ? { posterUrl } : {}),
+      ...(durationSec !== undefined ? { durationSec } : {}),
+      ...(sizeBytes !== undefined ? { sizeBytes } : {})
+    };
+  };
+
+  // SSE streaming endpoint for `assistant-ui` + `@ai-sdk/react` useChat (supports text + images + videos)
   app.post('/api/simulator/stream', async (request, reply) => {
     const body = (request.body ?? {}) as Record<string, unknown>;
 
-    const extractLatestUserTurn = (): { content: string; attachments: MessageAttachment[] } => {
+    const extractLatestUserTurn = async (): Promise<{
+      content: string;
+      attachments: MessageAttachment[];
+    }> => {
       const attachments: MessageAttachment[] = [];
 
-      const pushImageIfValid = (raw: { url?: unknown; mediaType?: unknown; filename?: unknown }) => {
+      const pushMediaIfValid = async (raw: {
+        kind?: unknown;
+        url?: unknown;
+        mediaType?: unknown;
+        filename?: unknown;
+        posterUrl?: unknown;
+        durationSec?: unknown;
+        sizeBytes?: unknown;
+      }) => {
         if (attachments.length >= 6) return;
-        const url = typeof raw.url === 'string' ? raw.url.trim() : '';
-        if (!url || (!url.startsWith('data:image/') && !/^https?:\/\//i.test(url))) return;
-        const mediaType =
-          typeof raw.mediaType === 'string' && raw.mediaType.startsWith('image/')
-            ? raw.mediaType
-            : url.match(/^data:(image\/[a-zA-Z0-9.+-]+);/)?.[1] ?? 'image/jpeg';
-        const filename =
-          typeof raw.filename === 'string' && raw.filename.trim()
-            ? raw.filename.trim().slice(0, 120)
-            : `screenshot-${attachments.length + 1}.jpg`;
-        attachments.push({ kind: 'image', url, mediaType, filename });
+        const normalized = await normalizeMediaAttachment(raw, attachments.length);
+        if (normalized) attachments.push(normalized);
       };
 
       if (Array.isArray(body.attachments)) {
         for (const item of body.attachments) {
           const parsed = MessageAttachmentSchema.safeParse(item);
-          if (parsed.success) pushImageIfValid(parsed.data);
+          if (parsed.success) await pushMediaIfValid(parsed.data);
         }
       }
 
@@ -313,15 +419,23 @@ export function registerConversationRoutes(
             if (part.type === 'text' && typeof part.text === 'string' && part.text.trim()) {
               textParts.push(part.text.trim());
             } else if (part.type === 'file') {
-              pushImageIfValid({
-                url: part.url,
-                mediaType: part.mediaType,
+              await pushMediaIfValid({
+                url: part.url ?? part.data,
+                mediaType: part.mediaType ?? part.mimeType,
                 filename: part.filename
               });
             } else if (part.type === 'image') {
-              pushImageIfValid({
+              await pushMediaIfValid({
+                kind: 'image',
                 url: part.image ?? part.url,
                 mediaType: part.mediaType,
+                filename: part.filename
+              });
+            } else if (part.type === 'video') {
+              await pushMediaIfValid({
+                kind: 'video',
+                url: part.video ?? part.url ?? part.data,
+                mediaType: part.mediaType ?? part.mimeType,
                 filename: part.filename
               });
             }
@@ -335,9 +449,11 @@ export function registerConversationRoutes(
       return { content: '', attachments };
     };
 
-    const { content, attachments } = extractLatestUserTurn();
+    const { content, attachments } = await extractLatestUserTurn();
     if (!content && attachments.length === 0) {
-      return reply.code(400).send({ error: 'VALIDATION_ERROR', message: '请输入消息内容或上传图片' });
+      return reply
+        .code(400)
+        .send({ error: 'VALIDATION_ERROR', message: '请输入消息内容或上传图片/视频' });
     }
 
     const externalUserId =
@@ -394,15 +510,21 @@ export function registerConversationRoutes(
       });
     }
 
+    const normalizedAttachments: MessageAttachment[] = [];
+    for (let i = 0; i < parsed.data.attachments.length; i += 1) {
+      const normalized = await normalizeMediaAttachment(parsed.data.attachments[i]!, i);
+      if (normalized) normalizedAttachments.push(normalized);
+    }
+
     const result = await deps.orchestrator.processCustomerMessageBatch({
       openKfId: 'sim_kf_default',
       externalUserId: parsed.data.externalUserId,
       nickname: parsed.data.nickname,
       tier: parsed.data.tier,
       allowedScopes: parsed.data.allowedScopes,
-      messages: [{ content: parsed.data.content, attachments: parsed.data.attachments }],
+      messages: [{ content: parsed.data.content, attachments: normalizedAttachments }],
       combinedContent: parsed.data.content,
-      attachments: parsed.data.attachments,
+      attachments: normalizedAttachments,
       deliverViaWeCom: false
     });
 

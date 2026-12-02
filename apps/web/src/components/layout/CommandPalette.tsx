@@ -86,7 +86,7 @@ export function CommandPalette({
               {[
                 { label: '陪跑调试台（AI 对话模拟）', path: '/simulator', icon: Sparkles },
                 { label: '会话与人工接管', path: '/conversations', icon: MessageSquareMore },
-                { label: 'Q&A 脱敏审核', path: '/qa', icon: ShieldCheck },
+                { label: 'AI 自治 Q&A（全自动知识管家）', path: '/qa', icon: ShieldCheck },
                 { label: '飞书知识库（资源管理器）', path: '/knowledge', icon: BookOpen },
                 { label: '学员档案与主动跟进', path: '/clients', icon: Users },
                 { label: '陪跑营激活码', path: '/plans', icon: KeyRound },
@@ -116,7 +116,7 @@ export function CommandPalette({
                   <Command.Item
                     key={doc.id}
                     value={`${doc.title} ${doc.tags.join(' ')}`}
-                    onSelect={() => go(`/knowledge?doc=${encodeURIComponent(doc.id)}`)}
+                    onSelect={() => go(`/knowledge/docs/${encodeURIComponent(doc.id)}`)}
                     className="flex cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-[var(--text-primary)] aria-selected:bg-[var(--brand-soft)] aria-selected:text-[var(--brand)]"
                   >
                     <span className="flex min-w-0 items-center gap-2">

@@ -18,14 +18,22 @@ import type {
   CreateSimulatorTesterInput,
   FeishuAuthStatus,
   FeishuBulkDocSyncStatus,
+  FeishuChatBackfillInput,
+  FeishuChatBackfillStatus,
+  FeishuChatGroupItem,
   FeishuQrAuthSession,
+  FeishuQrScopePreset,
   FollowupJob,
+  IngestQaTranscriptInput,
   KnowledgeChunkHit,
   KnowledgeDoc,
   KnowledgeFolder,
   KnowledgeSource,
   KnowledgeTag,
   OpsActionRecord,
+  QaAutopilotConfig,
+  QaCurationEvent,
+  QaCurationRunResult,
   QaEntry,
   QaHit,
   QaStatus,
@@ -42,11 +50,24 @@ import type {
   UpdateFeishuAutoSyncInput,
   UpdateKnowledgeDocInput,
   UpdateKnowledgeFolderInput,
+  UpdateKnowledgeSourceInput,
   UpdateKnowledgeTagInput,
+  UpdateQaAutopilotConfigInput,
   UpdateQaInput,
   UpdateRuntimeSettingsInput,
   VersionInfo
 } from '@companion/protocol';
+
+export interface QaAutopilotStats {
+  approvedCount: number;
+  draftCount: number;
+  archivedCount: number;
+  autoManagedCount: number;
+  temporaryCount: number;
+  highRiskCount: number;
+  recentAutoActions7d: number;
+  totalEventsCount: number;
+}
 
 export class ApiError extends Error {
   constructor(
@@ -124,12 +145,28 @@ export const companionApi = {
     const data = await req<{ status: FeishuAuthStatus }>('/api/feishu/auth/status');
     return data.status;
   },
-  async startFeishuQrAuth(): Promise<FeishuQrAuthSession> {
+  async startFeishuQrAuth(
+    scopePreset: FeishuQrScopePreset = 'docs_and_groups'
+  ): Promise<FeishuQrAuthSession> {
     const data = await req<{ session: FeishuQrAuthSession }>('/api/feishu/auth/qr/start', {
       method: 'POST',
-      body: '{}'
+      body: JSON.stringify({ scopePreset })
     });
     return data.session;
+  },
+  async switchFeishuAccount(accountId: string): Promise<FeishuAuthStatus> {
+    const data = await req<{ status: FeishuAuthStatus }>('/api/feishu/auth/accounts/switch', {
+      method: 'POST',
+      body: JSON.stringify({ accountId })
+    });
+    return data.status;
+  },
+  async removeFeishuAccount(accountId: string): Promise<FeishuAuthStatus> {
+    const data = await req<{ status: FeishuAuthStatus }>(
+      `/api/feishu/auth/accounts/${encodeURIComponent(accountId)}`,
+      { method: 'DELETE' }
+    );
+    return data.status;
   },
   async pollFeishuQrAuth(sessionId: string): Promise<FeishuQrAuthSession> {
     const data = await req<{ session: FeishuQrAuthSession }>(
@@ -249,8 +286,28 @@ export const companionApi = {
     });
     return data.source;
   },
+  async updateSource(id: string, patch: UpdateKnowledgeSourceInput): Promise<KnowledgeSource> {
+    const data = await req<{ source: KnowledgeSource }>(
+      `/api/knowledge/sources/${encodeURIComponent(id)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(patch)
+      }
+    );
+    return data.source;
+  },
+  async listFeishuChats(query = ''): Promise<FeishuChatGroupItem[]> {
+    const qs = query.trim() ? `?q=${encodeURIComponent(query.trim())}` : '';
+    const data = await req<{ chats: FeishuChatGroupItem[] }>(`/api/knowledge/feishu/chats${qs}`);
+    return data.chats;
+  },
   syncSource(id: string): Promise<{
-    result: { syncedDocs: number; draftedQas: number; error?: string };
+    result: {
+      syncedDocs: number;
+      draftedQas: number;
+      curation?: QaCurationRunResult;
+      error?: string;
+    };
     source: KnowledgeSource | null;
   }> {
     return req(`/api/knowledge/sources/${encodeURIComponent(id)}/sync`, {
@@ -309,7 +366,73 @@ export const companionApi = {
     });
   },
 
-  // Q&A Review
+  // Q&A Autopilot & Library
+  getQaAutopilot(): Promise<{ config: QaAutopilotConfig; stats: QaAutopilotStats }> {
+    return req('/api/knowledge/qa/autopilot');
+  },
+  async updateQaAutopilot(patch: UpdateQaAutopilotConfigInput): Promise<QaAutopilotConfig> {
+    const data = await req<{ config: QaAutopilotConfig }>('/api/knowledge/qa/autopilot', {
+      method: 'PUT',
+      body: JSON.stringify(patch)
+    });
+    return data.config;
+  },
+  async listQaEvents(limit = 80): Promise<QaCurationEvent[]> {
+    const data = await req<{ events: QaCurationEvent[] }>(
+      `/api/knowledge/qa/events?limit=${encodeURIComponent(String(limit))}`
+    );
+    return data.events;
+  },
+  rollbackQaEvent(eventId: string): Promise<{
+    event: QaCurationEvent;
+    rollbackEvent: QaCurationEvent;
+    revertedQa: QaEntry | null;
+    restoredQa: QaEntry | null;
+  }> {
+    return req(`/api/knowledge/qa/events/${encodeURIComponent(eventId)}/rollback`, {
+      method: 'POST',
+      body: '{}'
+    });
+  },
+  async ingestQaTranscript(input: IngestQaTranscriptInput): Promise<QaCurationRunResult> {
+    const data = await req<{ result: QaCurationRunResult }>(
+      '/api/knowledge/qa/ingest-transcript',
+      {
+        method: 'POST',
+        body: JSON.stringify(input)
+      }
+    );
+    return data.result;
+  },
+  async syncQaFeishuChatsNow(): Promise<QaCurationRunResult> {
+    const data = await req<{ result: QaCurationRunResult }>('/api/knowledge/qa/sync-chats', {
+      method: 'POST',
+      body: '{}'
+    });
+    return data.result;
+  },
+  async startFeishuChatBackfill(
+    sourceId: string,
+    input: Partial<FeishuChatBackfillInput>
+  ): Promise<FeishuChatBackfillStatus> {
+    const data = await req<{ status: FeishuChatBackfillStatus }>(
+      `/api/knowledge/sources/${encodeURIComponent(sourceId)}/backfill`,
+      {
+        method: 'POST',
+        body: JSON.stringify(input)
+      }
+    );
+    return data.status;
+  },
+  async getFeishuChatBackfillStatus(): Promise<FeishuChatBackfillStatus> {
+    const data = await req<{ status: FeishuChatBackfillStatus }>(
+      '/api/knowledge/qa/backfill/status'
+    );
+    return data.status;
+  },
+  cancelFeishuChatBackfill(): Promise<{ ok: boolean }> {
+    return req('/api/knowledge/qa/backfill/cancel', { method: 'POST', body: '{}' });
+  },
   async listQa(status?: QaStatus, query = ''): Promise<QaEntry[]> {
     const qs = new URLSearchParams();
     if (status) qs.set('status', status);

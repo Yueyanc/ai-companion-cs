@@ -7,11 +7,11 @@ import {
   BookOpen,
   ChevronRight,
   FilePlus2,
+  FolderInput,
   FolderPlus,
   HardDrive,
   LayoutGrid,
   List,
-  PanelRight,
   RefreshCw,
   Search,
   Sparkles,
@@ -20,7 +20,7 @@ import {
   X
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { useSearchParams } from 'react-router';
+import { useLocation, useNavigate, useSearchParams } from 'react-router';
 import { ConfirmDialog } from '../../components/ui/alert-dialog';
 import { Button } from '../../components/ui/button';
 import {
@@ -42,6 +42,7 @@ import {
   useUpdateTagMutation
 } from '../../hooks/use-knowledge-queries';
 import { cn } from '../../lib/utils';
+import { DocEditModal } from './DocEditModal';
 import { ExplorerContent, type SortKey, type ViewMode } from './ExplorerContent';
 import {
   CreateDocModal,
@@ -50,9 +51,9 @@ import {
   SearchTesterModal,
   TagManagerModal
 } from './ExplorerModals';
-import { ExplorerPreviewPane } from './ExplorerPreviewPane';
 import { ExplorerSidebar, type DragPayload, type NavLocation } from './ExplorerSidebar';
 import { FeishuAuthBar } from './FeishuAuthBar';
+import { FolderPickerDialog } from './FolderPicker';
 
 type PendingConfirm =
   | { kind: 'folder'; folder: KnowledgeFolder }
@@ -63,6 +64,8 @@ type PendingConfirm =
 
 export function KnowledgeView() {
   const [searchParams, setSearchParams] = useSearchParams();
+  const routerLocation = useLocation();
+  const navigate = useNavigate();
   const invalidateKnowledge = useInvalidateKnowledge();
 
   // Cached TanStack Query data
@@ -95,14 +98,20 @@ export function KnowledgeView() {
     return { kind: 'root' };
   }, [searchParams]);
 
-  const selectedDocId = searchParams.get('doc');
-  const { data: previewDoc = null, isLoading: loadingPreview } = useDocDetailQuery(selectedDocId);
+  const legacyDocParam = searchParams.get('doc');
+  useEffect(() => {
+    if (legacyDocParam) {
+      navigate(`/knowledge/docs/${encodeURIComponent(legacyDocParam)}`, { replace: true });
+    }
+  }, [legacyDocParam, navigate]);
+
+  const [editingDocId, setEditingDocId] = useState<string | null>(null);
+  const { data: editingDoc = null, isLoading: loadingEditingDoc } = useDocDetailQuery(editingDocId);
 
   const [history, setHistory] = useState<NavLocation[]>([]);
   const [expandedFolderIds, setExpandedFolderIds] = useState<Set<string>>(() => new Set());
   const [searchQuery, setSearchQuery] = useState('');
   const [viewMode, setViewMode] = useState<ViewMode>('details');
-  const [showPreview, setShowPreview] = useState(true);
   const [sortKey, setSortKey] = useState<SortKey>('updatedAt');
   const [sortAsc, setSortAsc] = useState(false);
   const [checkedDocIds, setCheckedDocIds] = useState<Set<string>>(() => new Set());
@@ -123,6 +132,19 @@ export function KnowledgeView() {
   const [createDocOpen, setCreateDocOpen] = useState(false);
   const [sourcesModalOpen, setSourcesModalOpen] = useState(false);
   const [searchTesterOpen, setSearchTesterOpen] = useState(false);
+  const [batchMovePickerOpen, setBatchMovePickerOpen] = useState(false);
+
+  const handleQuickCreateFolder = useCallback(
+    async (data: { name: string; parentId: string | null }) => {
+      const created = await createFolderMut.mutateAsync(data);
+      if (data.parentId) {
+        setExpandedFolderIds(prev => new Set(prev).add(data.parentId!));
+      }
+      await invalidateKnowledge();
+      return created;
+    },
+    [createFolderMut, invalidateKnowledge]
+  );
 
   // Derived maps
   const folderById = useMemo(() => new Map(folders.map(f => [f.id, f])), [folders]);
@@ -186,22 +208,16 @@ export function KnowledgeView() {
     [getFolderBreadcrumb]
   );
 
-  // Auto-open preview pane if URL has ?doc=... (e.g. from ⌘K jump!)
-  useEffect(() => {
-    if (selectedDocId) setShowPreview(true);
-  }, [selectedDocId]);
-
   const applyLocationToUrl = useCallback(
-    (next: NavLocation, keepDoc = false) => {
+    (next: NavLocation) => {
       const params = new URLSearchParams();
       if (next.kind === 'folder') params.set('folder', next.folderId);
       else if (next.kind === 'tag') params.set('tag', next.tagName);
       else if (next.kind === 'archived') params.set('view', 'archived');
       else if (next.kind === 'all') params.set('view', 'all');
-      if (keepDoc && selectedDocId) params.set('doc', selectedDocId);
       setSearchParams(params);
     },
-    [selectedDocId, setSearchParams]
+    [setSearchParams]
   );
 
   const navigateTo = useCallback(
@@ -217,23 +233,18 @@ export function KnowledgeView() {
           return copy;
         });
       }
-      applyLocationToUrl(next, false);
+      applyLocationToUrl(next);
     },
     [location, getFolderBreadcrumb, applyLocationToUrl]
   );
 
-  const selectDoc = useCallback(
-    (docId: string | null) => {
-      const next = new URLSearchParams(searchParams);
-      if (docId) {
-        next.set('doc', docId);
-        setShowPreview(true);
-      } else {
-        next.delete('doc');
-      }
-      setSearchParams(next, { replace: true });
+  const openDocReader = useCallback(
+    (docId: string) => {
+      navigate(`/knowledge/docs/${encodeURIComponent(docId)}`, {
+        state: { from: `${routerLocation.pathname}${routerLocation.search}` }
+      });
     },
-    [searchParams, setSearchParams]
+    [navigate, routerLocation.pathname, routerLocation.search]
   );
 
   function handleBack() {
@@ -241,7 +252,7 @@ export function KnowledgeView() {
     const prev = history[history.length - 1]!;
     setHistory(h => h.slice(0, -1));
     setCheckedDocIds(new Set());
-    applyLocationToUrl(prev, false);
+    applyLocationToUrl(prev);
   }
 
   function handleUp() {
@@ -345,12 +356,12 @@ export function KnowledgeView() {
       }
     } else if (action.kind === 'doc') {
       await deleteDocMut.mutateAsync(action.doc.id);
-      if (selectedDocId === action.doc.id) selectDoc(null);
+      if (editingDocId === action.doc.id) setEditingDocId(null);
     } else if (action.kind === 'batchDocs') {
       for (const id of action.docIds) {
         await deleteDocMut.mutateAsync(id);
       }
-      if (selectedDocId && action.docIds.includes(selectedDocId)) selectDoc(null);
+      if (editingDocId && action.docIds.includes(editingDocId)) setEditingDocId(null);
       setCheckedDocIds(new Set());
     }
   }
@@ -447,15 +458,6 @@ export function KnowledgeView() {
                 <LayoutGrid className="h-3.5 w-3.5" />
               </button>
             </div>
-
-            <Button
-              variant={showPreview ? 'soft' : 'secondary'}
-              size="xs"
-              onClick={() => setShowPreview(p => !p)}
-            >
-              <PanelRight className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">预览</span>
-            </Button>
           </div>
         </div>
 
@@ -577,29 +579,14 @@ export function KnowledgeView() {
               </button>
             </div>
             <div className="flex flex-wrap items-center gap-2">
-              <select
-                defaultValue=""
-                onChange={e => {
-                  const val = e.target.value;
-                  if (val === '') return;
-                  void batchUpdateMut
-                    .mutateAsync({
-                      docIds: [...checkedDocIds],
-                      folderId: val === '__root__' ? null : val
-                    })
-                    .then(() => setCheckedDocIds(new Set()));
-                  e.target.value = '';
-                }}
-                className="h-7 rounded-lg border border-[var(--border-strong)] bg-[var(--surface-card)] px-2 text-[11px]"
+              <Button
+                variant="secondary"
+                size="xs"
+                onClick={() => setBatchMovePickerOpen(true)}
               >
-                <option value="">移动到文件夹…</option>
-                <option value="__root__">根目录（顶层）</option>
-                {folders.map(f => (
-                  <option key={f.id} value={f.id}>
-                    {folderPathLabel(f.id)}
-                  </option>
-                ))}
-              </select>
+                <FolderInput className="h-3.5 w-3.5 text-amber-500" />
+                移动到文件夹…
+              </Button>
 
               {tags.length > 0 ? (
                 <select
@@ -662,7 +649,7 @@ export function KnowledgeView() {
           </div>
         ) : null}
 
-        {/* 3. Main 3-Pane Explorer Body */}
+        {/* 3. Main 2-Pane Explorer Body */}
         <div className="flex min-h-0 flex-1 overflow-hidden">
           <ExplorerSidebar
             location={location}
@@ -740,7 +727,7 @@ export function KnowledgeView() {
               visibleDocs={visibleDocs}
               recursiveDocCounts={recursiveDocCounts}
               tagByName={tagByName}
-              selectedDocId={selectedDocId}
+              selectedDocId={editingDocId}
               checkedDocIds={checkedDocIds}
               dropTargetId={dropTargetId}
               folderPathLabel={folderPathLabel}
@@ -765,7 +752,8 @@ export function KnowledgeView() {
                 setCheckedDocIds(allChecked ? new Set() : new Set(visibleDocs.map(d => d.id)));
               }}
               onOpenFolder={folderId => navigateTo({ kind: 'folder', folderId })}
-              onSelectDoc={docId => selectDoc(docId)}
+              onSelectDoc={docId => openDocReader(docId)}
+              onEditDoc={doc => setEditingDocId(doc.id)}
               onSelectTag={tagName => navigateTo({ kind: 'tag', tagName })}
               onDragStart={setDragItem}
               onDragEnd={() => {
@@ -799,23 +787,6 @@ export function KnowledgeView() {
               onRequestDeleteDoc={doc => setConfirmState({ kind: 'doc', doc })}
             />
           </div>
-
-          {showPreview ? (
-            <div className="hidden w-80 shrink-0 border-l border-[var(--border-subtle)] xl:w-[420px] lg:block">
-              <ExplorerPreviewPane
-                doc={previewDoc}
-                loadingDoc={loadingPreview}
-                folders={folders}
-                tags={tags}
-                folderPathLabel={folderPathLabel}
-                onUpdateDoc={async (id, patch) => {
-                  await updateDocMut.mutateAsync({ id, patch });
-                }}
-                onRequestDeleteDoc={doc => setConfirmState({ kind: 'doc', doc })}
-                onClose={() => setShowPreview(false)}
-              />
-            </div>
-          ) : null}
         </div>
 
         {/* 4. Status Bar */}
@@ -882,6 +853,7 @@ export function KnowledgeView() {
         onCreated={async () => {
           await invalidateKnowledge();
         }}
+        onCreateFolder={handleQuickCreateFolder}
       />
 
       <FeishuSourcesModal
@@ -894,12 +866,45 @@ export function KnowledgeView() {
         onChanged={async () => {
           await invalidateKnowledge();
         }}
+        onCreateFolder={handleQuickCreateFolder}
       />
 
       <SearchTesterModal
         open={searchTesterOpen}
         tags={tags}
         onClose={() => setSearchTesterOpen(false)}
+      />
+
+      <DocEditModal
+        open={Boolean(editingDocId)}
+        doc={editingDoc}
+        loadingDoc={loadingEditingDoc}
+        folders={folders}
+        tags={tags}
+        folderPathLabel={folderPathLabel}
+        onClose={() => setEditingDocId(null)}
+        onUpdateDoc={async (id, patch) => {
+          await updateDocMut.mutateAsync({ id, patch });
+        }}
+        onCreateFolder={handleQuickCreateFolder}
+        onRequestDeleteDoc={doc => setConfirmState({ kind: 'doc', doc })}
+      />
+
+      <FolderPickerDialog
+        open={batchMovePickerOpen}
+        value={activeFolderId}
+        folders={folders}
+        title={`移动 ${checkedDocIds.size} 篇文档到文件夹`}
+        confirmLabel="移动到此处"
+        onClose={() => setBatchMovePickerOpen(false)}
+        onConfirm={async targetFolderId => {
+          await batchUpdateMut.mutateAsync({
+            docIds: [...checkedDocIds],
+            folderId: targetFolderId
+          });
+          setCheckedDocIds(new Set());
+        }}
+        onCreateFolder={handleQuickCreateFolder}
       />
 
       {/* Accessible ConfirmDialog (ZERO window.confirm!) */}

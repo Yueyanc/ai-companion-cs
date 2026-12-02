@@ -27,7 +27,13 @@ import type {
   KnowledgeRepository
 } from '@companion/db';
 import { z } from 'zod';
+import type { MediaStore } from '../services/media-store.js';
 import type { EmbeddingAndRerankClient } from './embedding-rerank.js';
+import {
+  createMultimodalOpenAICompatible,
+  encodeVideoPlaceholder,
+  type MultimodalVideoPayload
+} from './multimodal-provider.js';
 import {
   createPlainTextUIMessageTransform,
   stripMarkdownToPlainText
@@ -114,7 +120,8 @@ export class CompanionAgent {
       brandName: '绘唐 / 漫像工坊',
       customSystemPrompt: '',
       extraHandoffKeywords: ''
-    }
+    },
+    private readonly mediaStore?: MediaStore
   ) {}
 
   private parseExtraHandoffKeywords(): string[] {
@@ -192,10 +199,16 @@ export class CompanionAgent {
     }
 
     const activeMemories = await this.clientRepo.listActiveMemories(client.id, 25);
-    const provider = createOpenAICompatible({
+    const { history, videoMap } = await this.buildHistoryMessages(
+      params.recentMessages,
+      userMessage,
+      attachments
+    );
+    const provider = createMultimodalOpenAICompatible({
       name: 'companion-llm',
       baseURL: this.llmCfg.baseUrl,
-      apiKey: this.llmCfg.apiKey
+      apiKey: this.llmCfg.apiKey,
+      videoMap
     });
     const model = wrapLanguageModel({
       model: provider(this.llmCfg.model),
@@ -203,7 +216,6 @@ export class CompanionAgent {
     });
 
     const systemPrompt = this.buildSystemPrompt(client, activeMemories);
-    const history = this.buildHistoryMessages(params.recentMessages, userMessage, attachments);
     const tools = this.buildAgentTools({
       client,
       conversation,
@@ -348,12 +360,18 @@ export class CompanionAgent {
           return;
         }
 
-        // 3. Real LLM multi-step SSE streaming (supports native reasoning_content + <think> tags + vision)
+        // 3. Real LLM multi-step SSE streaming (supports native reasoning_content + <think> tags + image/video multimodal)
         const activeMemories = await this.clientRepo.listActiveMemories(client.id, 25);
-        const provider = createOpenAICompatible({
+        const { history, videoMap } = await this.buildHistoryMessages(
+          params.recentMessages,
+          userMessage,
+          attachments
+        );
+        const provider = createMultimodalOpenAICompatible({
           name: 'companion-llm',
           baseURL: this.llmCfg.baseUrl,
-          apiKey: this.llmCfg.apiKey
+          apiKey: this.llmCfg.apiKey,
+          videoMap
         });
         const model = wrapLanguageModel({
           model: provider(this.llmCfg.model),
@@ -361,7 +379,6 @@ export class CompanionAgent {
         });
 
         const systemPrompt = this.buildSystemPrompt(client, activeMemories);
-        const history = this.buildHistoryMessages(params.recentMessages, userMessage, attachments);
         const tools = this.buildAgentTools({
           client,
           conversation,
@@ -467,49 +484,101 @@ export class CompanionAgent {
     });
   }
 
-  private buildHistoryMessages(
+  private async buildHistoryMessages(
     recentMessages: ConversationMessage[],
     userMessage: string,
     currentAttachments: MessageAttachment[] = []
-  ): ModelMessage[] {
+  ): Promise<{ history: ModelMessage[]; videoMap: Map<string, MultimodalVideoPayload> }> {
     const filtered = recentMessages
       .filter(m => m.role === 'customer' || m.role === 'assistant' || m.role === 'human_agent')
       .slice(-12);
 
-    // Keep full vision payloads for the latest 3 customer messages containing images to save bandwidth
-    const imageMsgIndices = filtered
+    // Keep full image/video payloads for the latest 3 customer messages containing media to save bandwidth
+    const mediaMsgIndices = filtered
       .map((m, idx) => (m.role === 'customer' && m.attachments.length > 0 ? idx : -1))
       .filter(idx => idx >= 0);
-    const keepFullImageSet = new Set(imageMsgIndices.slice(-3));
+    const keepFullMediaSet = new Set(mediaMsgIndices.slice(-3));
+    const videoMap = new Map<string, MultimodalVideoPayload>();
+    let videoCounter = 0;
 
-    const toUserModelMessage = (text: string, imgs: MessageAttachment[], includeFull: boolean): ModelMessage => {
-      if (imgs.length === 0) {
+    const toUserModelMessage = async (
+      text: string,
+      atts: MessageAttachment[],
+      includeFull: boolean
+    ): Promise<ModelMessage> => {
+      if (atts.length === 0) {
         return { role: 'user', content: text };
       }
       if (!includeFull) {
-        const marker = imgs.map(i => `[历史截图: ${i.filename}]`).join(' ');
+        const marker = atts
+          .map(a => `[${a.kind === 'video' ? '历史视频' : '历史截图'}: ${a.filename}]`)
+          .join(' ');
         return { role: 'user', content: [marker, text].filter(Boolean).join('\n') };
       }
-      const effectiveText = text.trim() || '请帮我看一下这张截图，指出问题并给出下一步操作建议';
-      return {
-        role: 'user',
-        content: [
-          { type: 'text', text: effectiveText },
-          ...imgs.map(img => ({
-            type: 'image' as const,
-            image: img.url,
-            mediaType: img.mediaType
-          }))
-        ]
-      };
+
+      const hasVideo = atts.some(a => a.kind === 'video');
+      const effectiveText =
+        text.trim() ||
+        (hasVideo
+          ? '请帮我看一下这段视频/画面，指出问题并给出下一步操作建议'
+          : '请帮我看一下这张截图，指出问题并给出下一步操作建议');
+
+      const parts: Array<
+        { type: 'text'; text: string } | { type: 'image'; image: string; mediaType?: string }
+      > = [{ type: 'text', text: effectiveText }];
+
+      for (const att of atts) {
+        const prepared = this.mediaStore
+          ? await this.mediaStore.prepareForMultimodalLlm(att).catch(() => null)
+          : att.url.startsWith('data:') || /^https?:\/\//i.test(att.url)
+            ? {
+                kind: att.kind,
+                dataUrl: att.url,
+                mediaType: att.mediaType,
+                filename: att.filename,
+                keyframeDataUrls: []
+              }
+            : null;
+
+        if (!prepared) {
+          parts.push({
+            type: 'text',
+            text: `[${att.kind === 'video' ? '视频附件' : '图片附件'}: ${att.filename}]`
+          });
+          continue;
+        }
+
+        if (prepared.kind === 'video') {
+          videoCounter += 1;
+          const vidId = `turn_vid_${videoCounter}`;
+          videoMap.set(vidId, {
+            dataUrl: prepared.dataUrl,
+            mediaType: prepared.mediaType,
+            filename: prepared.filename,
+            keyframeDataUrls: prepared.keyframeDataUrls
+          });
+          parts.push({ type: 'text', text: encodeVideoPlaceholder(vidId) });
+        } else {
+          parts.push({
+            type: 'image',
+            image: prepared.dataUrl,
+            mediaType: prepared.mediaType
+          });
+        }
+      }
+
+      return { role: 'user', content: parts };
     };
 
-    const history: ModelMessage[] = filtered.map((m, idx) => {
+    const history: ModelMessage[] = [];
+    for (let idx = 0; idx < filtered.length; idx += 1) {
+      const m = filtered[idx]!;
       if (m.role === 'customer') {
-        return toUserModelMessage(m.content, m.attachments, keepFullImageSet.has(idx));
+        history.push(await toUserModelMessage(m.content, m.attachments, keepFullMediaSet.has(idx)));
+      } else {
+        history.push({ role: 'assistant', content: m.content });
       }
-      return { role: 'assistant', content: m.content };
-    });
+    }
 
     const lastRaw = filtered[filtered.length - 1];
     const alreadyMatchesLatest =
@@ -519,9 +588,9 @@ export class CompanionAgent {
       lastRaw.attachments.length === currentAttachments.length;
 
     if (!alreadyMatchesLatest) {
-      history.push(toUserModelMessage(userMessage, currentAttachments, true));
+      history.push(await toUserModelMessage(userMessage, currentAttachments, true));
     }
-    return history;
+    return { history, videoMap };
   }
 
   private buildAgentTools(ctx: {
@@ -942,8 +1011,16 @@ export class CompanionAgent {
     }
 
     if (!userMessage.trim() && attachments.length > 0) {
+      const hasVideo = attachments.some(a => a.kind === 'video');
+      const hasImage = attachments.some(a => a.kind !== 'video');
+      const mediaDesc =
+        hasVideo && hasImage
+          ? `${attachments.length} 个图片/视频附件`
+          : hasVideo
+            ? `${attachments.length} 段视频`
+            : `${attachments.length} 张图片`;
       return {
-        replyText: `已收到你发的 ${attachments.length} 张图片，但当前未配置支持看图的大模型 Key，配好 LLM 后就能直接识图排查问题啦。`,
+        replyText: `已收到你发的${mediaDesc}，但当前未配置多模态大模型 Key，配好 LLM 后就能直接看图/看视频排查问题啦。`,
         handedOff: false,
         handoffReason: null,
         toolTraces,

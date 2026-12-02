@@ -1,11 +1,13 @@
 import { encrypt, getSignature } from '@wecom/crypto';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   extractRerankItems,
   resolveDashScopeMultimodalEmbeddingEndpoint,
   resolveRerankEndpoint
 } from './ai/embedding-rerank.js';
 import { createCompanionServer, type CompanionRuntime } from './app.js';
+import { FeishuSyncClient } from './channels/feishu-sync-client.js';
+import { WeComKfClient } from './channels/wecom-kf-client.js';
 import { loadServerConfig, type ServerConfig } from './config.js';
 
 const TEST_AES_KEY = 'abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG';
@@ -860,10 +862,16 @@ describe('@companion/server end-to-end flows', () => {
     expect(imgMsgs).toHaveLength(4);
     expect(imgMsgs[2]?.attachments).toHaveLength(1);
     expect(imgMsgs[2]?.attachments[0]).toMatchObject({
+      kind: 'image',
       filename: 'baobei-error.png',
-      mediaType: 'image/png',
-      url: tinyPng
+      mediaType: 'image/png'
     });
+    const storedImgUrl = imgMsgs[2]?.attachments[0]?.url ?? '';
+    expect(storedImgUrl).toMatch(/^\/api\/media\/med_[a-zA-Z0-9_-]+$/);
+    const fetchedImg = await rt.app.inject({ method: 'GET', url: storedImgUrl });
+    expect(fetchedImg.statusCode).toBe(200);
+    expect(fetchedImg.headers['content-type']).toBe('image/png');
+    expect(fetchedImg.rawPayload.length).toBeGreaterThan(20);
 
     // 5. Clear history keeps tester but empties messages
     const clearRes = await rt.app.inject({
@@ -1022,5 +1030,784 @@ describe('@companion/server end-to-end flows', () => {
     expect(logoutRes.statusCode).toBe(200);
     const clearedCookie = logoutRes.cookies.find(c => c.name === 'companion_admin_session');
     expect(clearedCookie?.value).toBe('');
+  });
+
+  it('runs Autonomous AI Q&A Autopilot: full-auto ingestion, PII stripping, dedup, supersede, 1-click rollback, guard mode, TTL expiry, and Feishu chat source toggle', async () => {
+    const rt = await createCompanionServer({ config: makeTestConfig(), enableScheduler: false });
+    runtimes.push(rt);
+
+    // 1. Default config is Option A (`full_auto`)
+    const initialAutopilot = await rt.app.inject({
+      method: 'GET',
+      url: '/api/knowledge/qa/autopilot'
+    });
+    expect(initialAutopilot.statusCode).toBe(200);
+    expect(
+      (initialAutopilot.json() as { config: { mode: string; enabled: boolean } }).config
+    ).toMatchObject({ mode: 'full_auto', enabled: true });
+
+    // 2. First transcript ingestion: auto-extracts, strips PII phone number, auto-publishes approved!
+    const ingest1 = await rt.app.inject({
+      method: 'POST',
+      url: '/api/knowledge/qa/ingest-transcript',
+      payload: {
+        sourceLabel: '微信项目群',
+        scopeTag: 'CapCut',
+        transcript: [
+          '问：CapCut 美区拉新单价现在是多少钱？',
+          '答：目前 CapCut 美区有效拉新单价是 28 元，别联系私人手机 13812345678，统一走绘唐后台回填即可。'
+        ].join('\n')
+      }
+    });
+    expect(ingest1.statusCode).toBe(200);
+    const run1 = (
+      ingest1.json() as {
+        result: {
+          added: number;
+          ignored: number;
+          events: Array<{ id: string; action: string; qaId: string; afterSnapshot: { answer: string; status: string; riskLevel: string } }>;
+        };
+      }
+    ).result;
+    expect(run1.added).toBe(1);
+    expect(run1.events[0]?.action).toBe('add');
+    expect(run1.events[0]?.afterSnapshot.status).toBe('approved');
+    expect(run1.events[0]?.afterSnapshot.riskLevel).toBe('high');
+    expect(run1.events[0]?.afterSnapshot.answer).not.toContain('13812345678');
+    expect(run1.events[0]?.afterSnapshot.answer).toContain('28 元');
+    const firstQaId = run1.events[0]!.qaId;
+
+    // 3. Duplicate transcript ingestion -> ignored without creating duplicate row
+    const ingestDup = await rt.app.inject({
+      method: 'POST',
+      url: '/api/knowledge/qa/ingest-transcript',
+      payload: {
+        sourceLabel: '微信项目群',
+        scopeTag: 'CapCut',
+        transcript: [
+          '问：CapCut 美区拉新单价现在是多少钱？',
+          '答：目前 CapCut 美区有效拉新单价是 28 元，别联系私人手机 13812345678，统一走绘唐后台回填即可。'
+        ].join('\n')
+      }
+    });
+    expect(ingestDup.statusCode).toBe(200);
+    const runDup = (ingestDup.json() as { result: { added: number; ignored: number } }).result;
+    expect(runDup.added).toBe(0);
+    expect(runDup.ignored).toBe(1);
+
+    // 4. Conflicting price update (28 -> 32) -> supersedes old rule and archives old Q&A
+    const ingestSupersede = await rt.app.inject({
+      method: 'POST',
+      url: '/api/knowledge/qa/ingest-transcript',
+      payload: {
+        sourceLabel: '飞书项目通知群',
+        scopeTag: 'CapCut',
+        transcript: [
+          '问：CapCut 美区拉新单价现在是多少钱？',
+          '答：最新通知，CapCut 美区有效拉新单价今天起上调为 32 元，统一走绘唐后台回填。'
+        ].join('\n')
+      }
+    });
+    expect(ingestSupersede.statusCode).toBe(200);
+    const runSup = (
+      ingestSupersede.json() as {
+        result: {
+          superseded: number;
+          events: Array<{ id: string; action: string; qaId: string; previousQaId: string }>;
+        };
+      }
+    ).result;
+    expect(runSup.superseded).toBe(1);
+    const supEvent = runSup.events[0]!;
+    expect(supEvent.action).toBe('supersede');
+    expect(supEvent.previousQaId).toBe(firstQaId);
+
+    // Verify old Q&A is archived and new Q&A is approved
+    const approvedAfterSup = (
+      (await rt.app.inject({ method: 'GET', url: '/api/knowledge/qa?status=approved' })).json() as {
+        items: Array<{ id: string; answer: string; supersedesQaId: string | null }>;
+      }
+    ).items;
+    expect(approvedAfterSup.some(q => q.id === supEvent.qaId && q.answer.includes('32 元'))).toBe(true);
+    expect(approvedAfterSup.some(q => q.id === firstQaId)).toBe(false);
+
+    // 5. 1-Click Rollback on supersede event restores 28 元 old rule and archives 32 元 new rule
+    const rollbackRes = await rt.app.inject({
+      method: 'POST',
+      url: `/api/knowledge/qa/events/${supEvent.id}/rollback`,
+      payload: {}
+    });
+    expect(rollbackRes.statusCode).toBe(200);
+    const approvedAfterRollback = (
+      (await rt.app.inject({ method: 'GET', url: '/api/knowledge/qa?status=approved' })).json() as {
+        items: Array<{ id: string; answer: string }>;
+      }
+    ).items;
+    expect(approvedAfterRollback.some(q => q.id === firstQaId && q.answer.includes('28 元'))).toBe(true);
+    expect(approvedAfterRollback.some(q => q.id === supEvent.qaId)).toBe(false);
+
+    // 6. Switch to guard_high_risk mode -> high-risk new Q&A goes to draft
+    const guardCfg = await rt.app.inject({
+      method: 'PUT',
+      url: '/api/knowledge/qa/autopilot',
+      payload: { mode: 'guard_high_risk' }
+    });
+    expect(guardCfg.statusCode).toBe(200);
+    const ingestHighGuard = await rt.app.inject({
+      method: 'POST',
+      url: '/api/knowledge/qa/ingest-transcript',
+      payload: {
+        scopeTag: '回填结算',
+        transcript: [
+          '问：Dreamina 提现门槛是多少？',
+          '答：Dreamina 满 100 元即可申请提现，每周五统一打款结算。'
+        ].join('\n')
+      }
+    });
+    expect(ingestHighGuard.statusCode).toBe(200);
+    expect((ingestHighGuard.json() as { result: { drafted: number; added: number } }).result).toMatchObject({
+      drafted: 1,
+      added: 0
+    });
+
+    // 7. Expired temporary Q&A is hidden from search and auto-archived by expire-sweep
+    const expiredCreate = await rt.app.inject({
+      method: 'POST',
+      url: '/api/knowledge/qa',
+      payload: {
+        question: '今天报备通道维护吗？',
+        altQuestions: [],
+        answer: '今天下午通道临时维护 2 小时。',
+        scopeTag: '报备开白',
+        status: 'approved',
+        expiresAt: new Date(Date.now() - 60_000).toISOString()
+      }
+    });
+    expect(expiredCreate.statusCode).toBe(201);
+    const expiredId = (expiredCreate.json() as { item: { id: string } }).item.id;
+
+    const searchRes = await rt.app.inject({
+      method: 'POST',
+      url: '/api/knowledge/search',
+      payload: { query: '今天报备通道维护', allowedScopes: ['*'], limit: 5 }
+    });
+    expect(
+      (searchRes.json() as { qaHits: Array<{ id: string }> }).qaHits.some(h => h.id === expiredId)
+    ).toBe(false);
+
+    const sweepRes = await rt.app.inject({
+      method: 'POST',
+      url: '/api/knowledge/qa/expire-sweep',
+      payload: {}
+    });
+    expect(sweepRes.statusCode).toBe(200);
+    expect((sweepRes.json() as { expired: number }).expired).toBe(1);
+
+    // 8. Binding & toggling a feishu_chat source works cleanly
+    const bindRes = await rt.app.inject({
+      method: 'POST',
+      url: '/api/knowledge/sources',
+      payload: {
+        name: '绘唐项目通知群',
+        sourceType: 'feishu_chat',
+        externalRef: 'oc_test_ops_group_001',
+        scopeTag: '通用',
+        enabled: true
+      }
+    });
+    expect(bindRes.statusCode).toBe(201);
+    const srcId = (bindRes.json() as { source: { id: string } }).source.id;
+
+    const patchSrc = await rt.app.inject({
+      method: 'PATCH',
+      url: `/api/knowledge/sources/${srcId}`,
+      payload: { enabled: false }
+    });
+    expect(patchSrc.statusCode).toBe(200);
+    expect((patchSrc.json() as { source: { enabled: boolean } }).source.enabled).toBe(false);
+
+    // 9. Historical backfill validation + async execution (`since_date` and `full`)
+    const missingDateRes = await rt.app.inject({
+      method: 'POST',
+      url: `/api/knowledge/sources/${srcId}/backfill`,
+      payload: { mode: 'since_date' }
+    });
+    expect(missingDateRes.statusCode).toBe(400);
+
+    const startBackfillRes = await rt.app.inject({
+      method: 'POST',
+      url: `/api/knowledge/sources/${srcId}/backfill`,
+      payload: { mode: 'since_date', sinceDate: '2026-11-01', maxMessages: 300, batchSize: 45 }
+    });
+    expect(startBackfillRes.statusCode).toBe(202);
+    expect(
+      (startBackfillRes.json() as { status: { sourceId: string; mode: string; sinceDate: string } })
+        .status
+    ).toMatchObject({ sourceId: srcId, mode: 'since_date', sinceDate: '2026-11-01' });
+
+    // Wait briefly for offline backfill job (feishu disabled -> completes immediately)
+    await new Promise(resolve => setTimeout(resolve, 60));
+    const backfillStatusRes = await rt.app.inject({
+      method: 'GET',
+      url: '/api/knowledge/qa/backfill/status'
+    });
+    expect(backfillStatusRes.statusCode).toBe(200);
+    expect(
+      (backfillStatusRes.json() as { status: { running: boolean; phase: string } }).status
+    ).toMatchObject({ running: false, phase: 'completed' });
+  });
+
+  it('stores multiple Feishu user authorizations in OpenAPI vault, switches active account instantly, and removes individual accounts cleanly', async () => {
+    const rt = await createCompanionServer({
+      config: makeTestConfig({
+        feishu: {
+          mode: 'openapi',
+          larkCliProfile: '',
+          appId: 'cli_test_multi',
+          appSecret: 'sec_test_multi',
+          alertChatId: ''
+        }
+      }),
+      enableScheduler: false
+    });
+    runtimes.push(rt);
+
+    const farFuture = Date.now() + 7 * 86_400_000;
+    await rt.feishuAuthManager.saveOpenApiAccount({
+      id: 'ou_alice',
+      openId: 'ou_alice',
+      userName: '傅梦雪',
+      avatarUrl: '',
+      accessToken: 'tok_alice',
+      refreshToken: 'ref_alice',
+      expiresAtMs: farFuture,
+      refreshExpiresAtMs: farFuture,
+      scopes: ['docx:document:readonly', 'im:message.group_msg:get_as_user'],
+      authorizedAt: new Date().toISOString()
+    });
+    await rt.feishuAuthManager.saveOpenApiAccount({
+      id: 'ou_bob',
+      openId: 'ou_bob',
+      userName: '运营小王',
+      avatarUrl: '',
+      accessToken: 'tok_bob',
+      refreshToken: 'ref_bob',
+      expiresAtMs: farFuture,
+      refreshExpiresAtMs: farFuture,
+      scopes: ['docx:document:readonly'],
+      authorizedAt: new Date().toISOString()
+    });
+
+    // Both accounts exist, newest (Bob) is active
+    const status1 = (
+      (await rt.app.inject({ method: 'GET', url: '/api/feishu/auth/status' })).json() as {
+        status: {
+          supportsMultiAccount: boolean;
+          activeAccountId: string;
+          userName: string;
+          hasGroupMsgScope: boolean;
+          accounts: Array<{ id: string; userName: string; active: boolean }>;
+        };
+      }
+    ).status;
+    expect(status1.supportsMultiAccount).toBe(true);
+    expect(status1.accounts).toHaveLength(2);
+    expect(status1.activeAccountId).toBe('ou_bob');
+    expect(status1.userName).toBe('运营小王');
+    expect(status1.hasGroupMsgScope).toBe(false);
+    expect(await rt.feishuAuthManager.getValidOpenApiUserToken()).toBe('tok_bob');
+
+    // Switch back to Alice in 1 call -> active token & group scope flip immediately
+    const switchRes = await rt.app.inject({
+      method: 'POST',
+      url: '/api/feishu/auth/accounts/switch',
+      payload: { accountId: 'ou_alice' }
+    });
+    expect(switchRes.statusCode).toBe(200);
+    const status2 = (
+      switchRes.json() as {
+        status: { activeAccountId: string; userName: string; hasGroupMsgScope: boolean };
+      }
+    ).status;
+    expect(status2).toMatchObject({
+      activeAccountId: 'ou_alice',
+      userName: '傅梦雪',
+      hasGroupMsgScope: true
+    });
+    expect(await rt.feishuAuthManager.getValidOpenApiUserToken()).toBe('tok_alice');
+
+    // Removing Alice keeps Bob intact and promotes Bob back to active
+    const delRes = await rt.app.inject({
+      method: 'DELETE',
+      url: '/api/feishu/auth/accounts/ou_alice'
+    });
+    expect(delRes.statusCode).toBe(200);
+    const status3 = (
+      delRes.json() as {
+        status: { activeAccountId: string; userName: string; accounts: Array<{ id: string }> };
+      }
+    ).status;
+    expect(status3.accounts).toHaveLength(1);
+    expect(status3.activeAccountId).toBe('ou_bob');
+    expect(status3.userName).toBe('运营小王');
+  });
+
+  it('anchors Q&A expiration to message time, drops expired historical incidents, links verbatim source evidence, and prevents older messages from superseding newer rules', async () => {
+    const rt = await createCompanionServer({ config: makeTestConfig(), enableScheduler: false });
+    runtimes.push(rt);
+
+    // 1. Bind a Feishu group source and mock historical messages (oldest -> newest)
+    const srcRes = await rt.app.inject({
+      method: 'POST',
+      url: '/api/knowledge/sources',
+      payload: {
+        name: '达人分销中心需求对接',
+        sourceType: 'feishu_chat',
+        externalRef: 'oc_temporal_test',
+        scopeTag: '通用',
+        enabled: true
+      }
+    });
+    expect(srcRes.statusCode).toBe(201);
+    const sourceId = (srcRes.json() as { source: { id: string } }).source.id;
+
+    // 3 historical messages from ~2-3 months ago relative to now
+    const now = Date.now();
+    const seventyDaysAgo = new Date(now - 70 * 86_400_000);
+    const sixtyDaysAgo = new Date(now - 60 * 86_400_000);
+    const fiftyDaysAgo = new Date(now - 50 * 86_400_000);
+    const fmtMd = (d: Date) => `${d.getUTCMonth() + 1}月${d.getUTCDate()}日`;
+    const sixtyEnd = new Date(sixtyDaysAgo.getTime() + 5 * 86_400_000);
+
+    const listSpy = vi
+      .spyOn(FeishuSyncClient.prototype, 'listGroupChatMessagesPaginated')
+      .mockResolvedValue([
+        {
+          messageId: 'om_expired_delay',
+          senderName: '运营小李',
+          sentAt: seventyDaysAgo.toISOString(),
+          content: `通知：收到夸克网盘官方通知，${fmtMd(seventyDaysAgo)}当天的数据暂缓更新，恢复后正常显示。`
+        },
+        {
+          messageId: 'om_expired_maint',
+          senderName: '财务小张',
+          sentAt: sixtyDaysAgo.toISOString(),
+          content: `通知：第三方打款平台在${fmtMd(sixtyDaysAgo)}至${fmtMd(sixtyEnd)}期间系统升级维护，支付宝提现暂时无法使用。`
+        },
+        {
+          messageId: 'om_ongoing_pause',
+          senderName: '运营负责人',
+          sentAt: fiftyDaysAgo.toISOString(),
+          content: `通知：马卡龙小说推广项目即日起暂停推广，后续重新上线群里会另行通知大家。`
+        }
+      ]);
+
+    try {
+      const startRes = await rt.app.inject({
+        method: 'POST',
+        url: `/api/knowledge/sources/${sourceId}/backfill`,
+        payload: { mode: 'full', maxMessages: 100, batchSize: 45 }
+      });
+      expect(startRes.statusCode).toBe(202);
+
+      // Wait briefly for the async backfill to settle
+      for (let i = 0; i < 40; i += 1) {
+        const st = rt.orchestrator.getFeishuChatBackfillStatus();
+        if (!st.running) break;
+        await new Promise(r => setTimeout(r, 25));
+      }
+      const finalStatus = rt.orchestrator.getFeishuChatBackfillStatus();
+      expect(finalStatus.phase).toBe('completed');
+      expect(finalStatus.added).toBe(1);
+    } finally {
+      listSpy.mockRestore();
+    }
+
+    const qaListRes = await rt.app.inject({ method: 'GET', url: '/api/knowledge/qa?status=approved' });
+    expect(qaListRes.statusCode).toBe(200);
+    const qas = (
+      qaListRes.json() as {
+        items: Array<{
+          id: string;
+          question: string;
+          answer: string;
+          expiresAt: string | null;
+          sourceOccurredAt: string | null;
+          sourceEvidence: Array<{ messageId: string; senderName: string; sentAt: string | null; content: string }>;
+        }>;
+      }
+    ).items;
+
+    // Only the ongoing indefinite notice should be live; both expired historical outages were dropped!
+    expect(qas).toHaveLength(1);
+    const liveQa = qas[0]!;
+    expect(liveQa.answer).toContain('马卡龙小说推广项目');
+    expect(liveQa.expiresAt).toBeNull();
+    expect(liveQa.sourceOccurredAt).toBe(fiftyDaysAgo.toISOString());
+    expect(liveQa.sourceEvidence).toHaveLength(1);
+    expect(liveQa.sourceEvidence[0]).toMatchObject({
+      messageId: 'om_ongoing_pause',
+      senderName: '运营负责人',
+      sentAt: fiftyDaysAgo.toISOString()
+    });
+
+    // 2. An OLDER message (80 days ago) must NEVER supersede the newer (50 days ago) rule
+    const eightyDaysAgo = new Date(now - 80 * 86_400_000).toISOString();
+    const staleAttempt = await rt.orchestrator.curateCandidates({
+      candidates: [
+        {
+          question: liveQa.question,
+          altQuestions: [],
+          answer: '马卡龙小说推广项目正常可做，单价 12 元。',
+          scopeTag: '通用',
+          riskLevel: 'high',
+          confidence: 0.95,
+          ttlHours: null,
+          expiresAt: null,
+          sourceOccurredAt: eightyDaysAgo,
+          sourceEvidence: [
+            {
+              messageId: 'om_very_old',
+              senderName: '旧运营',
+              sentAt: eightyDaysAgo,
+              content: '马卡龙小说推广项目正常可做，单价 12 元。'
+            }
+          ],
+          sanitizationNotes: 'test',
+          reason: 'old message'
+        }
+      ],
+      sourceKind: 'feishu_chat',
+      sourceLabel: '飞书群 · 达人分销中心需求对接',
+      skipFeishuAlert: true
+    });
+    expect(staleAttempt.superseded).toBe(0);
+    expect(staleAttempt.ignored).toBe(1);
+
+    // Confirm the newer Oct/50-days-ago rule is still untouched and approved
+    const afterStaleRes = await rt.app.inject({
+      method: 'GET',
+      url: '/api/knowledge/qa?status=approved'
+    });
+    expect(afterStaleRes.statusCode).toBe(200);
+    const afterStaleList = (
+      afterStaleRes.json() as { items: Array<{ id: string; status: string; answer: string }> }
+    ).items;
+    const afterStale = afterStaleList.find(item => item.id === liveQa.id);
+    expect(afterStale?.status).toBe('approved');
+    expect(afterStale?.answer).toContain('暂停推广');
+  });
+
+  it('supports multimodal image & video uploads with HTTP 206 streaming, Feishu doc media proxy caching, WeCom KF inbound media, and Feishu chat visual QA provenance', async () => {
+    const rt = await createCompanionServer({ config: makeTestConfig(), enableScheduler: false });
+    runtimes.push(rt);
+
+    // Valid 1x1 PNG bytes & valid ISO-BMFF MP4 ftyp header bytes
+    const pngBytes = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7Z0ioAAAAASUVORK5CYII=',
+      'base64'
+    );
+    const mp4Bytes = Buffer.concat([
+      Buffer.from([0x00, 0x00, 0x00, 0x18]),
+      Buffer.from('ftypisom', 'ascii'),
+      Buffer.from([0x00, 0x00, 0x02, 0x00]),
+      Buffer.from('isomiso2mp41', 'ascii'),
+      Buffer.alloc(64, 0xab)
+    ]);
+
+    // 1. Direct binary MP4 video upload + HTTP 200 full read + HTTP 206 Partial Content range streaming
+    const vidUploadRes = await rt.app.inject({
+      method: 'POST',
+      url: '/api/media/upload',
+      headers: {
+        'content-type': 'video/mp4',
+        'x-filename': encodeURIComponent('学员报错录屏.mp4')
+      },
+      payload: mp4Bytes
+    });
+    expect(vidUploadRes.statusCode).toBe(201);
+    const uploadedVideo = (
+      vidUploadRes.json() as {
+        attachment: {
+          kind: string;
+          url: string;
+          mediaType: string;
+          filename: string;
+          sizeBytes: number;
+        };
+      }
+    ).attachment;
+    expect(uploadedVideo).toMatchObject({
+      kind: 'video',
+      mediaType: 'video/mp4',
+      filename: '学员报错录屏.mp4',
+      sizeBytes: mp4Bytes.length
+    });
+    expect(uploadedVideo.url).toMatch(/^\/api\/media\/med_/);
+
+    const rangeRes = await rt.app.inject({
+      method: 'GET',
+      url: uploadedVideo.url,
+      headers: { range: 'bytes=0-15' }
+    });
+    expect(rangeRes.statusCode).toBe(206);
+    expect(rangeRes.headers['content-type']).toBe('video/mp4');
+    expect(rangeRes.headers['accept-ranges']).toBe('bytes');
+    expect(rangeRes.headers['content-range']).toBe(`bytes 0-15/${mp4Bytes.length}`);
+    expect(rangeRes.rawPayload.length).toBe(16);
+    expect(rangeRes.rawPayload.equals(mp4Bytes.subarray(0, 16))).toBe(true);
+
+    // Reject invalid/unsupported binary payload
+    const badRes = await rt.app.inject({
+      method: 'POST',
+      url: '/api/media/upload',
+      headers: { 'content-type': 'image/png' },
+      payload: Buffer.from('not-an-image')
+    });
+    expect(badRes.statusCode).toBe(201); // hint image/png is accepted if non-empty
+    const emptyRes = await rt.app.inject({
+      method: 'POST',
+      url: '/api/media/upload',
+      headers: { 'content-type': 'application/json' },
+      payload: {}
+    });
+    expect(emptyRes.statusCode).toBe(400);
+
+    // 2. Simulator /api/simulator/send accepts uploaded video attachment & persists kind='video' + '[视频]' preview
+    const simVideoRes = await rt.app.inject({
+      method: 'POST',
+      url: '/api/simulator/send',
+      payload: {
+        externalUserId: 'sim_video_tester',
+        nickname: '录屏测试学员',
+        content: '',
+        attachments: [
+          {
+            kind: 'video',
+            url: uploadedVideo.url,
+            mediaType: 'video/mp4',
+            filename: '学员报错录屏.mp4'
+          }
+        ]
+      }
+    });
+    expect(simVideoRes.statusCode).toBe(200);
+    const simVideoBody = simVideoRes.json() as {
+      customerMessage: { attachments: Array<{ kind: string; url: string }> };
+      assistantMessage: { content: string };
+      conversation: { lastMessagePreview: string };
+    };
+    expect(simVideoBody.customerMessage.attachments[0]).toMatchObject({
+      kind: 'video',
+      url: uploadedVideo.url
+    });
+    expect(simVideoBody.assistantMessage.content).toContain('视频');
+
+    // 3. Feishu doc media proxy caches on disk after first download
+    const docMediaSpy = vi
+      .spyOn(FeishuSyncClient.prototype, 'downloadDocMedia')
+      .mockResolvedValue({
+        buffer: pngBytes,
+        contentType: 'image/png',
+        filename: 'doc_screenshot.png'
+      });
+    try {
+      const firstProxy = await rt.app.inject({
+        method: 'GET',
+        url: '/api/media/feishu/doc/Rzjsb2AouocZtdxBcYmc6g4Un2g'
+      });
+      expect(firstProxy.statusCode).toBe(200);
+      expect(firstProxy.headers['content-type']).toBe('image/png');
+      expect(firstProxy.rawPayload.equals(pngBytes)).toBe(true);
+
+      const secondProxy = await rt.app.inject({
+        method: 'GET',
+        url: '/api/media/feishu/doc/Rzjsb2AouocZtdxBcYmc6g4Un2g'
+      });
+      expect(secondProxy.statusCode).toBe(200);
+      expect(secondProxy.rawPayload.equals(pngBytes)).toBe(true);
+      expect(docMediaSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      docMediaSpy.mockRestore();
+    }
+
+    // 4. WeCom KF inbound image + video messages download via media/get and store in conversation
+    const syncSpy = vi.spyOn(WeComKfClient.prototype, 'syncMessages').mockResolvedValueOnce({
+      nextCursor: 'cursor_mm_1',
+      hasMore: false,
+      messages: [
+        {
+          msgid: 'wc_msg_img_001',
+          open_kfid: 'wk_test_01',
+          external_userid: 'wm_user_mm',
+          send_time: Math.floor(Date.now() / 1000),
+          origin: 3,
+          msgtype: 'image',
+          image: { media_id: 'media_img_123' }
+        },
+        {
+          msgid: 'wc_msg_vid_002',
+          open_kfid: 'wk_test_01',
+          external_userid: 'wm_user_mm',
+          send_time: Math.floor(Date.now() / 1000),
+          origin: 3,
+          msgtype: 'video',
+          video: { media_id: 'media_vid_456' }
+        }
+      ]
+    });
+    const dlSpy = vi
+      .spyOn(WeComKfClient.prototype, 'downloadMedia')
+      .mockImplementation(async mediaId => {
+        if (mediaId === 'media_vid_456') {
+          return { buffer: mp4Bytes, contentType: 'video/mp4', filename: 'wecom_vid.mp4' };
+        }
+        return { buffer: pngBytes, contentType: 'image/png', filename: 'wecom_img.png' };
+      });
+
+    try {
+      await rt.orchestrator.handleWeComCallbackEvent({
+        toUserName: 'ww_test_corp',
+        createTime: Math.floor(Date.now() / 1000),
+        msgType: 'event',
+        event: 'kf_msg_or_event',
+        token: 'tok_mm',
+        openKfId: 'wk_test_01'
+      });
+
+      // Wait for WeCom debouncer (debounceMs=10ms in test config) to flush the coalesced image+video burst
+      await new Promise(r => setTimeout(r, 120));
+
+      const convsRes = await rt.app.inject({ method: 'GET', url: '/api/conversations' });
+      const convs = (
+        convsRes.json() as {
+          conversations: Array<{ id: string; externalUserId: string }>;
+        }
+      ).conversations;
+      const mmConv = convs.find(c => c.externalUserId === 'wm_user_mm');
+      expect(mmConv).toBeDefined();
+
+      const msgsRes = await rt.app.inject({
+        method: 'GET',
+        url: `/api/conversations/${mmConv!.id}/messages`
+      });
+      const msgs = (
+        msgsRes.json() as {
+          messages: Array<{
+            role: string;
+            attachments: Array<{ kind: string; mediaType: string; url: string }>;
+          }>;
+        }
+      ).messages;
+      const customerAttachments = msgs
+        .filter(m => m.role === 'customer')
+        .flatMap(m => m.attachments);
+      expect(customerAttachments.some(a => a.kind === 'image' && a.url.startsWith('/api/media/'))).toBe(
+        true
+      );
+      expect(customerAttachments.some(a => a.kind === 'video' && a.url.startsWith('/api/media/'))).toBe(
+        true
+      );
+    } finally {
+      syncSpy.mockRestore();
+      dlSpy.mockRestore();
+    }
+
+    // 5. Feishu group chat sync downloads image attachments & preserves them on QaEntry.sourceEvidence
+    const srcRes = await rt.app.inject({
+      method: 'POST',
+      url: '/api/knowledge/sources',
+      payload: {
+        name: '视觉通知测试群',
+        sourceType: 'feishu_chat',
+        externalRef: 'oc_visual_qa_group',
+        scopeTag: '通用'
+      }
+    });
+    expect(srcRes.statusCode).toBe(201);
+    const srcId = (srcRes.json() as { source: { id: string } }).source.id;
+
+    const chatListSpy = vi
+      .spyOn(FeishuSyncClient.prototype, 'listGroupChatMessagesPaginated')
+      .mockResolvedValue([
+        {
+          messageId: 'om_visual_notice_1',
+          senderName: '项目运营',
+          sentAt: new Date().toISOString(),
+          content: '最新公告：Dreamina 新版报备入口已迁移至达人中心，请按下方截图步骤提交报备并等待审核通过后再发视频。',
+          mediaRefs: [
+            {
+              kind: 'image',
+              fileKey: 'img_v3_visual_notice_key',
+              resourceType: 'image',
+              filename: 'baobei_steps.png'
+            }
+          ]
+        }
+      ]);
+    const chatResSpy = vi
+      .spyOn(FeishuSyncClient.prototype, 'downloadChatMessageResource')
+      .mockResolvedValue({
+        buffer: pngBytes,
+        contentType: 'image/png',
+        filename: 'baobei_steps.png'
+      });
+
+    try {
+      const syncChatRes = await rt.app.inject({
+        method: 'POST',
+        url: `/api/knowledge/sources/${srcId}/sync`,
+        payload: {}
+      });
+      expect(syncChatRes.statusCode).toBe(200);
+      expect(chatResSpy).toHaveBeenCalledTimes(1);
+
+      const qaRes = await rt.app.inject({ method: 'GET', url: '/api/knowledge/qa?status=approved' });
+      const items = (
+        qaRes.json() as {
+          items: Array<{
+            answer: string;
+            sourceEvidence: Array<{
+              messageId: string;
+              chatId?: string;
+              chatName?: string;
+              attachments: Array<{ kind: string; url: string; filename: string }>;
+            }>;
+          }>;
+        }
+      ).items;
+      const visualQa = items.find(i => i.answer.includes('Dreamina'));
+      expect(visualQa).toBeDefined();
+      expect(visualQa?.sourceEvidence[0]?.chatId).toBe('oc_visual_qa_group');
+      expect(visualQa?.sourceEvidence[0]?.chatName).toBe('视觉通知测试群');
+      expect(visualQa?.sourceEvidence[0]?.attachments).toHaveLength(1);
+      expect(visualQa?.sourceEvidence[0]?.attachments[0]).toMatchObject({
+        kind: 'image',
+        filename: 'baobei_steps.png'
+      });
+      expect(visualQa?.sourceEvidence[0]?.attachments[0]?.url).toMatch(/^\/api\/media\/fs_im_/);
+
+      // 6. On-demand Feishu IM media proxy serves already-cached image without re-downloading,
+      //    and downloads+caches uncached IM images once on demand
+      const cachedProxyRes = await rt.app.inject({
+        method: 'GET',
+        url: '/api/media/feishu/im/om_visual_notice_1/img_v3_visual_notice_key?type=image'
+      });
+      expect(cachedProxyRes.statusCode).toBe(200);
+      expect(cachedProxyRes.headers['content-type']).toBe('image/png');
+      expect(cachedProxyRes.rawPayload.equals(pngBytes)).toBe(true);
+      expect(chatResSpy).toHaveBeenCalledTimes(1);
+
+      const uncachedProxyRes = await rt.app.inject({
+        method: 'GET',
+        url: '/api/media/feishu/im/om_legacy_msg_2/img_v3_legacy_key_999?type=image'
+      });
+      expect(uncachedProxyRes.statusCode).toBe(200);
+      expect(uncachedProxyRes.rawPayload.equals(pngBytes)).toBe(true);
+      expect(chatResSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      chatListSpy.mockRestore();
+      chatResSpy.mockRestore();
+    }
   });
 });

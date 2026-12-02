@@ -19,6 +19,7 @@ import type {
   QaHit,
   QaRiskLevel,
   QaSnapshot,
+  QaSourceEvidence,
   QaStatus,
   UpdateKnowledgeFolderInput,
   UpdateKnowledgeSourceInput,
@@ -180,6 +181,8 @@ interface QaRow {
   expires_at: string | Date | null;
   supersedes_qa_id: string | null;
   curated_reason: string;
+  source_occurred_at: string | Date | null;
+  source_evidence_json: string;
   created_at: string | Date;
   updated_at: string | Date;
 }
@@ -206,9 +209,57 @@ function parseQaSnapshot(raw: string | null | undefined): QaSnapshot | null {
   try {
     const parsed = JSON.parse(raw) as QaSnapshot;
     if (!parsed || typeof parsed !== 'object' || !parsed.id) return null;
-    return parsed;
+    return {
+      ...parsed,
+      sourceOccurredAt: parsed.sourceOccurredAt ?? null,
+      sourceEvidence: Array.isArray(parsed.sourceEvidence) ? parsed.sourceEvidence : []
+    };
   } catch {
     return null;
+  }
+}
+
+function parseSourceEvidence(raw: string | null | undefined): QaSourceEvidence[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    const out: QaSourceEvidence[] = [];
+    for (const item of parsed) {
+      if (!item || typeof item !== 'object') continue;
+      const obj = item as Record<string, unknown>;
+      const content = String(obj.content ?? '').trim();
+      const rawAtts = Array.isArray(obj.attachments) ? obj.attachments : [];
+      const attachments = rawAtts
+        .filter((a): a is Record<string, unknown> => Boolean(a && typeof a === 'object'))
+        .map(a => ({
+          kind: (a.kind === 'video' ? 'video' : 'image') as 'image' | 'video',
+          url: String(a.url ?? '').trim(),
+          mediaType: String(a.mediaType ?? (a.kind === 'video' ? 'video/mp4' : 'image/jpeg')),
+          filename: String(a.filename ?? 'attachment'),
+          posterUrl: typeof a.posterUrl === 'string' ? a.posterUrl : undefined,
+          durationSec: typeof a.durationSec === 'number' ? a.durationSec : undefined,
+          sizeBytes: typeof a.sizeBytes === 'number' ? a.sizeBytes : undefined
+        }))
+        .filter(a => a.url.length > 0);
+      if (!content && attachments.length === 0) continue;
+      const chatId =
+        typeof obj.chatId === 'string' && obj.chatId.trim() ? obj.chatId.trim() : undefined;
+      const chatName =
+        typeof obj.chatName === 'string' && obj.chatName.trim() ? obj.chatName.trim() : undefined;
+      out.push({
+        messageId: String(obj.messageId ?? '').trim(),
+        senderName: String(obj.senderName ?? '').trim(),
+        sentAt: typeof obj.sentAt === 'string' && obj.sentAt.trim() ? obj.sentAt.trim() : null,
+        content,
+        ...(chatId ? { chatId } : {}),
+        ...(chatName ? { chatName } : {}),
+        attachments
+      });
+    }
+    return out;
+  } catch {
+    return [];
   }
 }
 
@@ -431,6 +482,8 @@ export class KnowledgeRepository {
       expiresAt: toIsoOrNull(row.expires_at),
       supersedesQaId: row.supersedes_qa_id ?? null,
       curatedReason: row.curated_reason ?? '',
+      sourceOccurredAt: toIsoOrNull(row.source_occurred_at),
+      sourceEvidence: parseSourceEvidence(row.source_evidence_json),
       createdAt: toIso(row.created_at),
       updatedAt: toIso(row.updated_at)
     };
@@ -1346,8 +1399,9 @@ export class KnowledgeRepository {
          id, question, alt_questions_json, answer, scope_tag, status,
          source_feishu_ref, source_label, sanitization_notes,
          risk_level, confidence, auto_managed, expires_at, supersedes_qa_id, curated_reason,
+         source_occurred_at, source_evidence_json,
          embedding
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16::vector)`,
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18::vector)`,
       [
         id,
         input.question,
@@ -1364,6 +1418,8 @@ export class KnowledgeRepository {
         input.expiresAt ?? null,
         input.supersedesQaId ?? null,
         input.curatedReason ?? '',
+        input.sourceOccurredAt ?? null,
+        JSON.stringify(input.sourceEvidence ?? []),
         formatVectorLiteral(embedding)
       ]
     );
@@ -1403,7 +1459,7 @@ export class KnowledgeRepository {
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
     params.push(limit);
     const res = await this.db.query<QaRow>(
-      `SELECT * FROM qa_entries ${where} ORDER BY updated_at DESC LIMIT $${params.length}`,
+      `SELECT * FROM qa_entries ${where} ORDER BY COALESCE(source_occurred_at, updated_at) DESC, updated_at DESC LIMIT $${params.length}`,
       params
     );
     return res.rows.map(r => this.mapQa(r));
@@ -1415,6 +1471,10 @@ export class KnowledgeRepository {
 
     const nextExpiresAt =
       patch.expiresAt !== undefined ? patch.expiresAt : existing.expiresAt;
+    const nextSourceOccurredAt =
+      patch.sourceOccurredAt !== undefined ? patch.sourceOccurredAt : existing.sourceOccurredAt;
+    const nextSourceEvidence =
+      patch.sourceEvidence !== undefined ? patch.sourceEvidence : existing.sourceEvidence;
 
     if (newEmbedding) {
       await this.db.query(
@@ -1423,7 +1483,8 @@ export class KnowledgeRepository {
              scope_tag = $5, status = $6,
              risk_level = $7, confidence = $8, auto_managed = $9,
              expires_at = $10, curated_reason = $11, sanitization_notes = $12,
-             embedding = $13::vector, updated_at = NOW()
+             source_occurred_at = $13, source_evidence_json = $14,
+             embedding = $15::vector, updated_at = NOW()
          WHERE id = $1`,
         [
           id,
@@ -1438,6 +1499,8 @@ export class KnowledgeRepository {
           nextExpiresAt,
           patch.curatedReason ?? existing.curatedReason,
           patch.sanitizationNotes ?? existing.sanitizationNotes,
+          nextSourceOccurredAt,
+          JSON.stringify(nextSourceEvidence),
           formatVectorLiteral(newEmbedding)
         ]
       );
@@ -1448,6 +1511,7 @@ export class KnowledgeRepository {
              scope_tag = $5, status = $6,
              risk_level = $7, confidence = $8, auto_managed = $9,
              expires_at = $10, curated_reason = $11, sanitization_notes = $12,
+             source_occurred_at = $13, source_evidence_json = $14,
              updated_at = NOW()
          WHERE id = $1`,
         [
@@ -1462,7 +1526,9 @@ export class KnowledgeRepository {
           patch.autoManaged !== undefined ? patch.autoManaged : existing.autoManaged,
           nextExpiresAt,
           patch.curatedReason ?? existing.curatedReason,
-          patch.sanitizationNotes ?? existing.sanitizationNotes
+          patch.sanitizationNotes ?? existing.sanitizationNotes,
+          nextSourceOccurredAt,
+          JSON.stringify(nextSourceEvidence)
         ]
       );
     }
@@ -1749,6 +1815,11 @@ export class KnowledgeRepository {
       'UPDATE qa_curation_events SET notified_feishu = TRUE WHERE id = ANY($1::text[])',
       [ids]
     );
+  }
+
+  async clearCurationEvents(): Promise<number> {
+    const res = await this.db.query('DELETE FROM qa_curation_events');
+    return res.rowCount;
   }
 
   async getCounts(): Promise<{ docs: number; chunks: number; approvedQa: number; draftQa: number }> {

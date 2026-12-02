@@ -26,6 +26,7 @@ import { queryKeys } from '../../lib/query-client';
 import { useTheme, type ThemePreference } from '../../lib/theme';
 import { cn } from '../../lib/utils';
 import { CommandPalette } from './CommandPalette';
+import { FeishuTopBarAuth } from './FeishuTopBarAuth';
 
 interface AppShellProps {
   authRequired: boolean;
@@ -44,8 +45,8 @@ const ROUTE_META: Record<string, { title: string; subtitle: string }> = {
     subtitle: '实时处理漏单/结算/申诉等转人工对话，并将优质回复一键沉淀为 Q&A'
   },
   '/qa': {
-    title: 'Q&A 脱敏审核',
-    subtitle: '飞书实战群提炼的草稿需审核通过后才对外部学员可见'
+    title: 'AI 自治 Q&A',
+    subtitle: '自动沉淀、去重更新与一键回滚'
   },
   '/knowledge': {
     title: '飞书知识库',
@@ -61,7 +62,7 @@ const ROUTE_META: Record<string, { title: string; subtitle: string }> = {
   },
   '/settings': {
     title: '系统设置',
-    subtitle: '集中配置大模型 API 密钥、语义向量与重排、飞书告警、企业微信客服凭据及 AI 陪跑人设'
+    subtitle: '模型、通道与系统偏好'
   }
 };
 
@@ -83,7 +84,9 @@ export function AppShell({
   const [collapsed, setCollapsed] = useState(false);
   const [cmdOpen, setCmdOpen] = useState(false);
 
-  const meta = ROUTE_META[location.pathname] ?? ROUTE_META['/knowledge']!;
+  const meta = location.pathname.startsWith('/knowledge/docs/')
+    ? { title: '文档阅读', subtitle: '只读预览模式' }
+    : (ROUTE_META[location.pathname] ?? ROUTE_META['/knowledge']!);
 
   const navItems = [
     {
@@ -107,10 +110,12 @@ export function AppShell({
     },
     {
       to: '/qa',
-      label: 'Q&A 脱敏审核',
+      label: 'AI 自治 Q&A',
       icon: ShieldCheck,
-      badge: stats?.counts.draftQa,
-      badgeClass: 'bg-amber-500 text-white'
+      badge: stats?.counts.draftQa ? stats.counts.draftQa : stats?.counts.approvedQa,
+      badgeClass: stats?.counts.draftQa
+        ? 'bg-amber-500 text-white'
+        : 'bg-[var(--surface-hover)] text-[var(--text-secondary)]'
     },
     {
       to: '/clients',
@@ -264,7 +269,7 @@ export function AppShell({
       {/* Main Content Shell */}
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
         {/* Clean Minimal Top Header */}
-        <header className="flex h-14 shrink-0 items-center justify-between gap-3 border-b border-[var(--border-subtle)] bg-[var(--surface-card)]/85 px-4 backdrop-blur-md sm:px-6">
+        <header className="relative z-30 flex h-14 shrink-0 items-center justify-between gap-3 border-b border-[var(--border-subtle)] bg-[var(--surface-card)]/85 px-4 backdrop-blur-md sm:px-6">
           <div className="min-w-0">
             <h1 className="truncate text-sm font-semibold text-[var(--text-primary)]">
               {meta.title}
@@ -275,6 +280,8 @@ export function AppShell({
           </div>
 
           <div className="flex shrink-0 items-center gap-2">
+            <FeishuTopBarAuth />
+
             <button
               type="button"
               onClick={() => setCmdOpen(true)}

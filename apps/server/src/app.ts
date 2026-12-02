@@ -24,10 +24,12 @@ import { registerAuthRoutes } from './routes/auth-routes.js';
 import { registerClientRoutes } from './routes/client-routes.js';
 import { registerConversationRoutes } from './routes/conversation-routes.js';
 import { registerKnowledgeRoutes } from './routes/knowledge-routes.js';
+import { registerMediaRoutes } from './routes/media-routes.js';
 import { registerSettingsRoutes } from './routes/settings-routes.js';
 import { registerSystemRoutes } from './routes/system-routes.js';
 import { registerWeComKfRoutes } from './routes/wecom-kf-routes.js';
 import { CompanionOrchestrator } from './services/companion-orchestrator.js';
+import { MediaStore } from './services/media-store.js';
 import { SettingsManager } from './services/settings-manager.js';
 import { VersionService } from './system/version-service.js';
 
@@ -36,6 +38,8 @@ export interface CompanionRuntime {
   db: CompanionDatabase;
   orchestrator: CompanionOrchestrator;
   wecomClient: WeComKfClient;
+  feishuAuthManager: FeishuAuthManager;
+  mediaStore: MediaStore;
   close(): Promise<void>;
 }
 
@@ -71,6 +75,7 @@ export async function createCompanionServer(
   feishuClient.setUserTokenProvider(() => feishuAuthManager.getValidOpenApiUserToken());
   const qaDistiller = new QaDistiller(config.llm);
   const wecomClient = new WeComKfClient(config.wecom);
+  const mediaStore = new MediaStore(config.databaseUrl);
 
   let agent!: CompanionAgent;
   const orchestrator = new CompanionOrchestrator(
@@ -83,7 +88,8 @@ export async function createCompanionServer(
     qaDistiller,
     wecomClient,
     () => agent,
-    () => config.wecom.defaultOpenKfId
+    () => config.wecom.defaultOpenKfId,
+    mediaStore
   );
 
   agent = new CompanionAgent(
@@ -94,7 +100,8 @@ export async function createCompanionServer(
     followupRepo,
     embedder,
     orchestrator,
-    config.agent
+    config.agent,
+    mediaStore
   );
 
   const debouncer = new WeComMessageDebouncer(config.wecom.debounceMs, async batch => {
@@ -103,6 +110,7 @@ export async function createCompanionServer(
       externalUserId: batch.externalUserId,
       messages: batch.messages,
       combinedContent: batch.combinedContent,
+      attachments: batch.attachments,
       deliverViaWeCom: true
     });
   });
@@ -134,7 +142,7 @@ export async function createCompanionServer(
 
   const app = Fastify({
     logger: options.logger ?? false,
-    bodyLimit: 20 * 1024 * 1024
+    bodyLimit: 64 * 1024 * 1024
   });
   await app.register(fastifyCookie);
 
@@ -168,6 +176,7 @@ export async function createCompanionServer(
   registerSettingsRoutes(app, { settingsManager, orchestrator });
   registerWeComKfRoutes(app, { wecomClient, orchestrator });
   registerKnowledgeRoutes(app, { knowledgeRepo, embedder, orchestrator, feishuAuthManager });
+  registerMediaRoutes(app, { mediaStore, feishuClient });
   registerClientRoutes(app, { clientRepo, followupRepo, orchestrator });
   registerConversationRoutes(app, {
     db,
@@ -180,6 +189,7 @@ export async function createCompanionServer(
     wecomClient,
     feishuClient,
     orchestrator,
+    mediaStore,
     getLlmModel: () => config.llm.model
   });
 
@@ -205,12 +215,15 @@ export async function createCompanionServer(
     db,
     orchestrator,
     wecomClient,
+    feishuAuthManager,
+    mediaStore,
     async close() {
       feishuAuthManager.stopAll();
       debouncer.stop();
       if (scheduler) await scheduler.stop();
       await app.close();
       await db.close();
+      await mediaStore.close();
     }
   };
 }

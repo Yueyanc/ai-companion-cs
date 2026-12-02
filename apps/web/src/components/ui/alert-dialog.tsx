@@ -29,7 +29,7 @@ export function ConfirmDialog({
       {children}
       <AlertDialogPrimitive.Portal>
         <AlertDialogPrimitive.Overlay className="ui-overlay fixed inset-0 z-50 bg-stone-950/35 backdrop-blur-[2px] dark:bg-black/60" />
-        <AlertDialogPrimitive.Content className="ui-dialog fixed left-1/2 top-1/2 z-50 w-[calc(100vw-2rem)] max-w-sm -translate-x-1/2 -translate-y-1/2 rounded-2xl border border-[var(--border-strong)] bg-[var(--surface-card)] p-5 shadow-[var(--shadow-md)] space-y-4 focus:outline-none">
+        <AlertDialogPrimitive.Content className="ui-dialog fixed left-1/2 top-1/2 z-50 w-[calc(100vw-2rem)] max-w-sm max-h-[calc(100dvh-2.5rem)] overflow-y-auto -translate-x-1/2 -translate-y-1/2 rounded-2xl border border-[var(--border-strong)] bg-[var(--surface-card)] p-5 shadow-[var(--shadow-md)] space-y-4 focus:outline-none">
           <div className="space-y-1.5">
             <AlertDialogPrimitive.Title className="text-sm font-semibold text-[var(--text-primary)]">
               {title}

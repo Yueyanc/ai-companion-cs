@@ -8,8 +8,6 @@ import {
   Copy,
   DatabaseBackup,
   ExternalLink,
-  GitBranch,
-  History,
   Loader2,
   RefreshCw,
   RotateCcw,
@@ -20,8 +18,17 @@ import { toast } from 'sonner';
 import { companionApi } from '../../api/client';
 import { ConfirmDialog } from '../../components/ui/alert-dialog';
 import { Button } from '../../components/ui/button';
+import { Skeleton } from '../../components/ui/skeleton';
 import { queryKeys } from '../../lib/query-client';
 import { cn, formatShortDate } from '../../lib/utils';
+import {
+  SETTING_SELECT_CLASS,
+  SettingDisclosure,
+  SettingGroup,
+  SettingRow,
+  SettingsPaneHeader,
+  StatusPill
+} from './SettingsPrimitives';
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -39,6 +46,7 @@ export function VersionManagementCard() {
   const [selectedRollbackVersion, setSelectedRollbackVersion] = useState('');
   const [selectedRestoreBackup, setSelectedRestoreBackup] = useState('');
   const [copiedCmd, setCopiedCmd] = useState(false);
+  const [guideOpen, setGuideOpen] = useState(false);
   const initialVersionRef = useRef<string | null>(null);
 
   const { data: info, isLoading } = useQuery({
@@ -109,7 +117,6 @@ export function VersionManagementCard() {
         }
       } catch {
         if (!cancelled) {
-          // Expected transient 502 / connection reset while Docker swaps container
           setReconnecting(true);
         }
       }
@@ -195,224 +202,191 @@ export function VersionManagementCard() {
   const busy = Boolean(activeOp) || upgradeMutation.isPending || rollbackMutation.isPending;
 
   return (
-    <section
-      id="settings-version"
-      className="scroll-mt-24 rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-card)] shadow-[var(--shadow-xs)]"
-    >
-      {/* Card Header */}
-      <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[var(--border-subtle)] px-5 py-4">
-        <div className="flex items-start gap-3 min-w-0">
-          <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[var(--surface-subtle)] text-[var(--brand)]">
-            <GitBranch className="h-4 w-4" />
-          </div>
-          <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-2">
-              <h2 className="text-[14px] font-semibold text-[var(--text-primary)]">
-                版本管理、一键远程升级与安全回退
-              </h2>
-              {info ? (
-                <span
-                  className={cn(
-                    'inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium',
-                    info.hasUpdate
-                      ? 'bg-[var(--brand-soft)] text-[var(--brand)]'
-                      : 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
-                  )}
-                >
-                  <span
-                    className={cn(
-                      'h-1.5 w-1.5 rounded-full',
-                      info.hasUpdate ? 'bg-[var(--brand)] animate-pulse' : 'bg-emerald-500'
-                    )}
-                  />
-                  {info.hasUpdate ? `有新版本 ${info.latestVersion}` : `${info.currentVersion} · 已最新`}
-                </span>
-              ) : null}
-            </div>
-            <p className="mt-0.5 text-[12px] text-[var(--text-muted)]">
-              对接 GitHub Releases 与 GHCR 不可变版本镜像；升级前自动备份数据库，健康检查失败自动回滚。
-            </p>
-          </div>
-        </div>
-
-        <div className="flex items-center gap-2 shrink-0">
-          <Button
-            variant="secondary"
-            size="sm"
-            disabled={checking || busy}
-            onClick={() => void handleForceCheck()}
-          >
-            {checking ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            ) : (
-              <RefreshCw className="h-3.5 w-3.5" />
-            )}
-            检查更新
-          </Button>
-          {info?.hasUpdate ? (
-            <Button
-              variant="primary"
-              size="sm"
-              disabled={busy || !info.remoteUpdaterEnabled}
-              onClick={() => setUpgradeConfirmOpen(true)}
-            >
-              <ArrowUpCircle className="h-3.5 w-3.5" />
-              一键升级至 {info.latestVersion}
-            </Button>
-          ) : null}
-        </div>
-      </div>
-
-      <div className="space-y-4 p-5">
-        {isLoading || !info ? (
-          <div className="text-xs text-[var(--text-muted)]">正在检测版本状态…</div>
-        ) : (
+    <div className="space-y-6">
+      <SettingsPaneHeader
+        title="版本与更新"
+        help="对接 GitHub Releases 与 GHCR 镜像；升级前自动备份数据库，健康检查失败自动回滚。"
+        badge={
+          info ? (
+            <StatusPill
+              tone={info.hasUpdate ? 'brand' : 'ready'}
+              pulse={info.hasUpdate}
+              label={info.hasUpdate ? `新版本 ${info.latestVersion}` : `${info.currentVersion} · 已最新`}
+            />
+          ) : null
+        }
+        action={
           <>
-            {/* Active Op Banner */}
-            {activeOp ? (
-              <div className="flex items-start gap-2.5 rounded-xl border border-[var(--brand-border)] bg-[var(--brand-soft)] px-3.5 py-3 text-[12px] text-[var(--text-primary)]">
-                <Loader2 className="mt-0.5 h-4 w-4 shrink-0 animate-spin text-[var(--brand)]" />
-                <div className="min-w-0 flex-1 space-y-0.5">
-                  <div className="font-semibold">
-                    {reconnecting
-                      ? '容器正在重启切换，等待新版本健康检查恢复…'
-                      : `正在执行：${
-                          activeOp.action === 'upgrade'
-                            ? `升级至 ${activeOp.targetVersion}`
-                            : activeOp.action === 'rollback'
-                              ? `安全回退至 ${activeOp.targetVersion}`
-                              : '数据库快照备份'
-                        }`}
-                  </div>
-                  <div className="text-[11.5px] text-[var(--text-secondary)]">
-                    {activeOp.message}
-                  </div>
-                </div>
-              </div>
-            ) : null}
-
-            {/* Last Action Result Banner */}
-            {!activeOp && info.lastActionResult ? (
-              <div
-                className={cn(
-                  'flex items-start gap-2 rounded-xl border px-3.5 py-2.5 text-[12px]',
-                  info.lastActionResult.status === 'succeeded'
-                    ? 'border-emerald-500/25 bg-emerald-500/8 text-emerald-800 dark:text-emerald-200'
-                    : info.lastActionResult.status === 'rolled_back'
-                      ? 'border-amber-500/30 bg-amber-500/10 text-amber-800 dark:text-amber-200'
-                      : 'border-rose-500/25 bg-rose-500/8 text-rose-800 dark:text-rose-200'
-                )}
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={checking || busy}
+              onClick={() => void handleForceCheck()}
+            >
+              {checking ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <RefreshCw className="h-3.5 w-3.5" />
+              )}
+              检查更新
+            </Button>
+            {info?.hasUpdate ? (
+              <Button
+                variant="primary"
+                size="sm"
+                disabled={busy || !info.remoteUpdaterEnabled}
+                onClick={() => setUpgradeConfirmOpen(true)}
               >
-                {info.lastActionResult.status === 'succeeded' ? (
-                  <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-500" />
-                ) : (
-                  <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                )}
-                <div className="min-w-0 flex-1">
-                  <div className="font-medium">{info.lastActionResult.message}</div>
-                  {info.lastActionResult.finishedAt ? (
-                    <div className="mt-0.5 text-[11px] opacity-75">
-                      完成时间：{formatShortDate(info.lastActionResult.finishedAt)}
-                      {info.lastActionResult.backupFile
-                        ? ` · 备份快照：${info.lastActionResult.backupFile}`
-                        : ''}
-                    </div>
-                  ) : null}
-                </div>
-              </div>
+                <ArrowUpCircle className="h-3.5 w-3.5" />
+                升级至 {info.latestVersion}
+              </Button>
             ) : null}
+          </>
+        }
+      />
 
-            {/* Warning (e.g. GitHub API rate limit / offline) */}
-            {info.warning ? (
-              <div className="flex items-start gap-2 rounded-xl border border-amber-500/25 bg-amber-500/8 px-3 py-2 text-[11.5px] text-amber-800 dark:text-amber-200">
-                <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-500" />
-                <span>版本检测提示：{info.warning}</span>
-              </div>
-            ) : null}
-
-            {/* Version Summary Grid */}
-            <div className="grid gap-3 sm:grid-cols-3">
-              <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-subtle)]/60 p-3.5">
-                <div className="text-[11px] text-[var(--text-muted)]">当前运行版本</div>
-                <div className="mt-1 flex items-baseline gap-2">
-                  <span className="font-mono text-[15px] font-semibold text-[var(--text-primary)]">
-                    {info.currentVersion}
-                  </span>
-                  <span className="rounded bg-[var(--surface-card)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-muted)]">
-                    {info.buildType === 'release' ? 'Docker 正式版' : '源码运行'}
-                  </span>
+      {isLoading || !info ? (
+        <div className="space-y-3">
+          <Skeleton className="h-10 w-full rounded-lg" />
+          <Skeleton className="h-10 w-full rounded-lg" />
+          <Skeleton className="h-10 w-full rounded-lg" />
+        </div>
+      ) : (
+        <div className="space-y-5">
+          {/* Active Op Banner */}
+          {activeOp ? (
+            <div className="flex items-start gap-2.5 rounded-xl border border-[var(--brand-border)] bg-[var(--brand-soft)] px-3.5 py-3 text-[12px] text-[var(--text-primary)]">
+              <Loader2 className="mt-0.5 h-4 w-4 shrink-0 animate-spin text-[var(--brand)]" />
+              <div className="min-w-0 flex-1 space-y-0.5">
+                <div className="font-semibold">
+                  {reconnecting
+                    ? '容器正在重启切换，等待健康检查恢复…'
+                    : `正在执行：${
+                        activeOp.action === 'upgrade'
+                          ? `升级至 ${activeOp.targetVersion}`
+                          : activeOp.action === 'rollback'
+                            ? `回退至 ${activeOp.targetVersion}`
+                            : '数据库快照备份'
+                      }`}
                 </div>
-                <div className="mt-1 truncate font-mono text-[10.5px] text-[var(--text-muted)]">
-                  commit {info.commitSha.slice(0, 7)}
-                </div>
-              </div>
-
-              <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-subtle)]/60 p-3.5">
-                <div className="text-[11px] text-[var(--text-muted)]">GitHub 最新发布</div>
-                <div className="mt-1 flex items-center gap-2">
-                  <span className="font-mono text-[15px] font-semibold text-[var(--text-primary)]">
-                    {info.latestRelease?.version ?? '暂无 Release'}
-                  </span>
-                  {info.latestRelease?.htmlUrl ? (
-                    <a
-                      href={info.latestRelease.htmlUrl}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="inline-flex items-center gap-0.5 text-[11px] text-[var(--brand)] hover:underline"
-                    >
-                      查看日志
-                      <ExternalLink className="h-3 w-3" />
-                    </a>
-                  ) : null}
-                </div>
-                <div className="mt-1 truncate text-[10.5px] text-[var(--text-muted)]">
-                  仓库：{info.githubRepo}
-                </div>
-              </div>
-
-              <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-subtle)]/60 p-3.5">
-                <div className="text-[11px] text-[var(--text-muted)]">宿主机自动更新器</div>
-                <div className="mt-1 flex items-center gap-1.5 text-[13px] font-semibold text-[var(--text-primary)]">
-                  <span
-                    className={cn(
-                      'h-2 w-2 rounded-full',
-                      info.remoteUpdaterEnabled ? 'bg-emerald-500' : 'bg-amber-400'
-                    )}
-                  />
-                  {info.remoteUpdaterEnabled ? '已就绪（Web 一键升级可用）' : '未启用（仅 CLI 模式）'}
-                </div>
-                <div className="mt-1 text-[10.5px] text-[var(--text-muted)]">
-                  已保存 {info.backups.length} 份数据库快照
-                </div>
+                <div className="text-[11.5px] text-[var(--text-secondary)]">{activeOp.message}</div>
               </div>
             </div>
+          ) : null}
 
-            {/* Release Notes preview when update available */}
-            {info.hasUpdate && info.latestRelease?.body ? (
-              <div className="rounded-xl border border-[var(--brand-border)] bg-[var(--brand-soft)]/50 p-3.5 space-y-1.5">
-                <div className="text-[12px] font-semibold text-[var(--brand)]">
-                  {info.latestRelease.version} 更新内容
-                </div>
-                <pre className="max-h-36 overflow-y-auto whitespace-pre-wrap break-words font-sans text-[12px] leading-relaxed text-[var(--text-secondary)]">
-                  {info.latestRelease.body.slice(0, 1200)}
-                </pre>
-              </div>
-            ) : null}
-
-            {/* Rollback & Backup Controls */}
-            <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-subtle)]/45 p-4 space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <History className="h-4 w-4 text-[var(--text-secondary)]" />
-                  <div>
-                    <div className="text-[12.5px] font-semibold text-[var(--text-primary)]">
-                      安全回退与数据库快照
-                    </div>
-                    <div className="text-[11px] text-[var(--text-muted)]">
-                      支持回退到最近 5 个历史正式版本，并可选恢复对应的数据库备份快照
-                    </div>
+          {/* Last Action Result Banner */}
+          {!activeOp && info.lastActionResult ? (
+            <div
+              className={cn(
+                'flex items-start gap-2 rounded-xl border px-3.5 py-2.5 text-[12px]',
+                info.lastActionResult.status === 'succeeded'
+                  ? 'border-emerald-500/25 bg-emerald-500/8 text-emerald-800 dark:text-emerald-200'
+                  : info.lastActionResult.status === 'rolled_back'
+                    ? 'border-amber-500/30 bg-amber-500/10 text-amber-800 dark:text-amber-200'
+                    : 'border-rose-500/25 bg-rose-500/8 text-rose-800 dark:text-rose-200'
+              )}
+            >
+              {info.lastActionResult.status === 'succeeded' ? (
+                <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-500" />
+              ) : (
+                <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              )}
+              <div className="min-w-0 flex-1">
+                <div className="font-medium">{info.lastActionResult.message}</div>
+                {info.lastActionResult.finishedAt ? (
+                  <div className="mt-0.5 text-[11px] opacity-75">
+                    {formatShortDate(info.lastActionResult.finishedAt)}
+                    {info.lastActionResult.backupFile ? ` · ${info.lastActionResult.backupFile}` : ''}
                   </div>
-                </div>
+                ) : null}
+              </div>
+            </div>
+          ) : null}
+
+          {/* Warning */}
+          {info.warning ? (
+            <div className="flex items-start gap-2 rounded-xl border border-amber-500/25 bg-amber-500/8 px-3 py-2 text-[11.5px] text-amber-800 dark:text-amber-200">
+              <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-500" />
+              <span>{info.warning}</span>
+            </div>
+          ) : null}
+
+          {/* Release Notes (only when update available) */}
+          {info.hasUpdate && info.latestRelease?.body ? (
+            <SettingDisclosure
+              title={`${info.latestRelease.version} 更新内容`}
+              defaultOpen
+            >
+              <pre className="max-h-40 overflow-y-auto whitespace-pre-wrap break-words font-sans text-[12px] leading-relaxed text-[var(--text-secondary)]">
+                {info.latestRelease.body.slice(0, 1200)}
+              </pre>
+            </SettingDisclosure>
+          ) : null}
+
+          {/* Core Version Info Rows */}
+          <SettingGroup title="运行状态">
+            <SettingRow label="当前版本">
+              <div className="flex flex-wrap items-center justify-start gap-2 sm:justify-end">
+                <span className="font-mono text-[13px] font-semibold text-[var(--text-primary)]">
+                  {info.currentVersion}
+                </span>
+                <span className="rounded-md bg-[var(--surface-subtle)] px-1.5 py-0.5 text-[11px] text-[var(--text-muted)]">
+                  {info.buildType === 'release' ? 'Docker 正式版' : '源码运行'}
+                </span>
+                <span className="font-mono text-[11px] text-[var(--text-muted)]">
+                  {info.commitSha.slice(0, 7)}
+                </span>
+              </div>
+            </SettingRow>
+
+            <SettingRow label="最新发布" help={`仓库：${info.githubRepo}`}>
+              <div className="flex flex-wrap items-center justify-start gap-2.5 sm:justify-end">
+                <span className="font-mono text-[13px] font-medium text-[var(--text-primary)]">
+                  {info.latestRelease?.version ?? '暂无 Release'}
+                </span>
+                {info.latestRelease?.htmlUrl ? (
+                  <a
+                    href={info.latestRelease.htmlUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-0.5 text-[12px] text-[var(--brand)] hover:underline"
+                  >
+                    Release
+                    <ExternalLink className="h-3 w-3" />
+                  </a>
+                ) : null}
+              </div>
+            </SettingRow>
+
+            <SettingRow
+              label="远程更新器"
+              help="宿主机安装零轮询 systemd.path 后可在网页端直接触发一键升级与回退，容器无需挂载 Docker Socket。"
+            >
+              <div className="flex flex-wrap items-center justify-start gap-2.5 sm:justify-end">
+                <StatusPill
+                  tone={info.remoteUpdaterEnabled ? 'ready' : 'pending'}
+                  label={info.remoteUpdaterEnabled ? '已就绪' : '仅 CLI 模式'}
+                />
+                {!info.remoteUpdaterEnabled ? (
+                  <button
+                    type="button"
+                    onClick={() => setGuideOpen(o => !o)}
+                    className="text-[12px] font-medium text-[var(--brand)] hover:underline"
+                  >
+                    {guideOpen ? '收起命令' : '如何开启'}
+                  </button>
+                ) : null}
+              </div>
+            </SettingRow>
+
+            <SettingRow
+              label="数据库快照"
+              help="立即在宿主机创建一份数据库备份，可用于回退或灾难恢复。"
+            >
+              <div className="flex items-center justify-start gap-2.5 sm:justify-end">
+                <span className="text-[12px] text-[var(--text-muted)]">
+                  已存 {info.backups.length} 份
+                </span>
                 <Button
                   variant="secondary"
                   size="sm"
@@ -424,56 +398,86 @@ export function VersionManagementCard() {
                   ) : (
                     <DatabaseBackup className="h-3.5 w-3.5" />
                   )}
-                  立即备份数据库
+                  立即备份
                 </Button>
               </div>
+            </SettingRow>
+          </SettingGroup>
 
-              <div className="grid gap-3 sm:grid-cols-[1fr_1fr_auto] sm:items-end">
-                <label className="block space-y-1">
-                  <span className="text-[11.5px] font-medium text-[var(--text-secondary)]">
-                    目标回退版本
-                  </span>
-                  <select
-                    value={selectedRollbackVersion}
-                    onChange={e => setSelectedRollbackVersion(e.target.value)}
-                    disabled={info.rollbackVersions.length === 0 || busy}
-                    className="h-9 w-full rounded-xl border border-[var(--border-strong)] bg-[var(--surface-card)] px-3 text-[12.5px] text-[var(--text-primary)] focus:border-[var(--brand)] focus:outline-none disabled:opacity-50"
-                  >
-                    {info.rollbackVersions.length === 0 ? (
-                      <option value="">暂无更早的历史正式版本</option>
-                    ) : (
-                      info.rollbackVersions.map(rel => (
-                        <option key={rel.version} value={rel.version}>
-                          {rel.version}
-                          {rel.publishedAt ? ` (${rel.publishedAt.slice(0, 10)})` : ''}
-                        </option>
-                      ))
-                    )}
-                  </select>
-                </label>
+          {/* Collapsible Host Setup Guide (hidden by default) */}
+          {!info.remoteUpdaterEnabled && guideOpen ? (
+            <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-canvas)]/70 p-3.5 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 text-[12px] font-medium text-[var(--text-primary)]">
+                  <Terminal className="h-3.5 w-3.5 text-[var(--brand)]" />
+                  在 Linux 服务器部署目录执行
+                </span>
+                <Button variant="ghost" size="xs" onClick={() => void copySetupCmd()}>
+                  {copiedCmd ? (
+                    <Check className="h-3 w-3 text-emerald-500" />
+                  ) : (
+                    <Copy className="h-3 w-3" />
+                  )}
+                  {copiedCmd ? '已复制' : '复制'}
+                </Button>
+              </div>
+              <code className="block rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-card)] px-3 py-2 font-mono text-[12px] text-[var(--text-secondary)]">
+                {setupCmd}
+              </code>
+            </div>
+          ) : null}
 
-                <label className="block space-y-1">
-                  <span className="text-[11.5px] font-medium text-[var(--text-secondary)]">
-                    同时恢复数据库快照（可选）
-                  </span>
-                  <select
-                    value={selectedRestoreBackup}
-                    onChange={e => setSelectedRestoreBackup(e.target.value)}
-                    disabled={busy}
-                    className="h-9 w-full rounded-xl border border-[var(--border-strong)] bg-[var(--surface-card)] px-3 text-[12.5px] text-[var(--text-primary)] focus:border-[var(--brand)] focus:outline-none"
-                  >
-                    <option value="">仅回退程序镜像（保留当前数据库）</option>
-                    {info.backups.map(snap => (
-                      <option key={snap.filename} value={snap.filename}>
-                        {snap.filename} ({formatBytes(snap.sizeBytes)})
+          {/* Collapsible Rollback Panel (hidden by default) */}
+          <SettingDisclosure
+            title="版本回退"
+            help="支持回退到最近 5 个历史正式版本，并可选恢复对应的数据库备份快照。"
+            summary={
+              info.rollbackVersions.length > 0
+                ? `${info.rollbackVersions.length} 个历史版本`
+                : '暂无历史版本'
+            }
+          >
+            <div className="divide-y divide-[var(--border-subtle)]">
+              <SettingRow label="目标版本">
+                <select
+                  value={selectedRollbackVersion}
+                  onChange={e => setSelectedRollbackVersion(e.target.value)}
+                  disabled={info.rollbackVersions.length === 0 || busy}
+                  className={SETTING_SELECT_CLASS}
+                >
+                  {info.rollbackVersions.length === 0 ? (
+                    <option value="">暂无更早的历史正式版本</option>
+                  ) : (
+                    info.rollbackVersions.map(rel => (
+                      <option key={rel.version} value={rel.version}>
+                        {rel.version}
+                        {rel.publishedAt ? ` (${rel.publishedAt.slice(0, 10)})` : ''}
                       </option>
-                    ))}
-                  </select>
-                </label>
+                    ))
+                  )}
+                </select>
+              </SettingRow>
 
+              <SettingRow label="同时恢复快照">
+                <select
+                  value={selectedRestoreBackup}
+                  onChange={e => setSelectedRestoreBackup(e.target.value)}
+                  disabled={busy}
+                  className={SETTING_SELECT_CLASS}
+                >
+                  <option value="">仅回退镜像（保留当前数据）</option>
+                  {info.backups.map(snap => (
+                    <option key={snap.filename} value={snap.filename}>
+                      {snap.filename} ({formatBytes(snap.sizeBytes)})
+                    </option>
+                  ))}
+                </select>
+              </SettingRow>
+
+              <div className="flex justify-end pt-3">
                 <Button
                   variant="danger-soft"
-                  size="md"
+                  size="sm"
                   disabled={
                     busy ||
                     !info.remoteUpdaterEnabled ||
@@ -487,37 +491,9 @@ export function VersionManagementCard() {
                 </Button>
               </div>
             </div>
-
-            {/* Host Updater Setup Guide when not enabled */}
-            {!info.remoteUpdaterEnabled ? (
-              <div className="rounded-xl border border-dashed border-[var(--border-strong)] bg-[var(--surface-canvas)] p-3.5 space-y-2">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-[var(--text-primary)]">
-                    <Terminal className="h-3.5 w-3.5 text-[var(--brand)]" />
-                    在 Linux 服务器启用 Web 一键远程升级 / 回退
-                  </span>
-                  <Button variant="ghost" size="xs" onClick={() => void copySetupCmd()}>
-                    {copiedCmd ? (
-                      <Check className="h-3 w-3 text-emerald-500" />
-                    ) : (
-                      <Copy className="h-3 w-3" />
-                    )}
-                    {copiedCmd ? '已复制' : '复制命令'}
-                  </Button>
-                </div>
-                <code className="block rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-card)] px-3 py-2 font-mono text-[11.5px] text-[var(--text-secondary)]">
-                  {setupCmd}
-                </code>
-                <p className="text-[11px] leading-relaxed text-[var(--text-muted)]">
-                  容器本身零特权运行（不挂载 Docker Socket）。在部署目录执行一次上述命令安装零轮询
-                  systemd.path 监听后，即可直接在网页点击一键升级与回退；也可随时在服务器执行{' '}
-                  <code>./companion-ctl.sh upgrade</code> 或 <code>./companion-ctl.sh rollback</code>。
-                </p>
-              </div>
-            ) : null}
-          </>
-        )}
-      </div>
+          </SettingDisclosure>
+        </div>
+      )}
 
       {/* Confirm Upgrade Modal */}
       <ConfirmDialog
@@ -543,6 +519,6 @@ export function VersionManagementCard() {
         destructive
         onConfirm={() => rollbackMutation.mutate()}
       />
-    </section>
+    </div>
   );
 }

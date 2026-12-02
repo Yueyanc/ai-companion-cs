@@ -1,7 +1,10 @@
 import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { existsSync, readdirSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { delimiter, join } from 'node:path';
+import { readFile, rm } from 'node:fs/promises';
+import { homedir, tmpdir } from 'node:os';
+import { basename, delimiter, join } from 'node:path';
+import type { Readable } from 'node:stream';
 import * as Lark from '@larksuiteoapi/node-sdk';
 
 export interface FeishuSyncConfig {
@@ -22,11 +25,19 @@ export interface FetchedFeishuDocument {
   contentMarkdown: string;
 }
 
+export interface FetchedFeishuMediaRef {
+  kind: 'image' | 'video';
+  fileKey: string;
+  resourceType: 'image' | 'file';
+  filename?: string;
+}
+
 export interface FetchedFeishuChatMessage {
   messageId: string;
   senderName: string;
   content: string;
   sentAt: string;
+  mediaRefs?: FetchedFeishuMediaRef[];
 }
 
 export interface DiscoveredFeishuDocItem {
@@ -115,13 +126,28 @@ export function runLarkCli(
       const stdout = Buffer.concat(out).toString('utf8').trim();
       const stderr = Buffer.concat(err).toString('utf8').trim();
       let json: Record<string, unknown> | null = null;
-      if (stdout) {
+      const parseCandidate = (raw: string): Record<string, unknown> | null => {
+        const trimmed = raw.trim();
+        if (!trimmed) return null;
         try {
-          json = JSON.parse(stdout) as Record<string, unknown>;
+          const parsed = JSON.parse(trimmed);
+          return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null;
         } catch {
-          // Non-JSON
+          const braceIdx = trimmed.indexOf('{');
+          if (braceIdx >= 0) {
+            try {
+              const parsed = JSON.parse(trimmed.slice(braceIdx));
+              return parsed && typeof parsed === 'object'
+                ? (parsed as Record<string, unknown>)
+                : null;
+            } catch {
+              return null;
+            }
+          }
+          return null;
         }
-      }
+      };
+      json = parseCandidate(stdout) ?? parseCandidate(stderr);
       const ok = code === 0 && (!json || json.ok !== false) && (json?.code === undefined || json.code === 0);
       resolve({ ok, stdout, stderr, json });
     });
@@ -141,11 +167,108 @@ function parseFeishuDocRef(rawRef: string): { docToken: string; docType: string;
   return { docType: 'docx', docToken: trimmed, url: '' };
 }
 
-function parseOpenApiMessageText(msgType: string, rawContent: string): string {
+function resolveLarkCliTmpDir(): string {
+  // lark-cli restricts --output to allowed roots (cwd, /tmp, ~/files); on macOS os.tmpdir()
+  // returns /var/folders/... which lark-cli rejects, so prefer /tmp when available.
+  return existsSync('/tmp') ? '/tmp' : tmpdir();
+}
+
+async function readableToBuffer(stream: Readable): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of stream) {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+  }
+  return Buffer.concat(chunks);
+}
+
+function extractCliMediaRefs(msgType: string, content: string): FetchedFeishuMediaRef[] {
+  const refs: FetchedFeishuMediaRef[] = [];
+  const seen = new Set<string>();
+  const pushRef = (ref: FetchedFeishuMediaRef) => {
+    if (!ref.fileKey || seen.has(ref.fileKey)) return;
+    seen.add(ref.fileKey);
+    refs.push(ref);
+  };
+
+  // Markdown image markers emitted by lark-cli: ![Image](img_v3_xxx)
+  for (const m of content.matchAll(/!\[[^\]]*\]\((img_[A-Za-z0-9_-]+)\)/g)) {
+    if (m[1]) pushRef({ kind: 'image', fileKey: m[1], resourceType: 'image' });
+  }
+  // XML image markers: <image key="img_xxx" /> or key="img_xxx"
+  for (const m of content.matchAll(/<image\b[^>]*\bkey="([^"]+)"[^>]*\/?>/gi)) {
+    if (m[1]?.startsWith('img_')) {
+      pushRef({ kind: 'image', fileKey: m[1], resourceType: 'image' });
+    }
+  }
+  // Video / media markers: <video key="file_xxx" .../> or <media key="file_xxx" .../>
+  for (const m of content.matchAll(/<(?:video|media)\b([^>]*)\/?>/gi)) {
+    const attrs = m[1] ?? '';
+    const key = attrs.match(/\b(?:key|file_key|file-key)="([^"]+)"/i)?.[1];
+    const name = attrs.match(/\bname="([^"]+)"/i)?.[1];
+    if (key) {
+      pushRef({ kind: 'video', fileKey: key, resourceType: 'file', filename: name });
+    }
+  }
+  // File tags whose filename is a video or image (e.g. <file key="file_v3_xxx" name="demo.mp4"/>)
+  for (const m of content.matchAll(/<file\b([^>]*)\/?>/gi)) {
+    const attrs = m[1] ?? '';
+    const key = attrs.match(/\b(?:key|file_key|file-key)="([^"]+)"/i)?.[1];
+    const name = attrs.match(/\bname="([^"]+)"/i)?.[1] ?? '';
+    if (!key) continue;
+    if (/\.(mp4|mov|webm|m4v|mkv|avi)$/i.test(name)) {
+      pushRef({ kind: 'video', fileKey: key, resourceType: 'file', filename: name });
+    } else if (/\.(png|jpe?g|webp|gif)$/i.test(name)) {
+      pushRef({ kind: 'image', fileKey: key, resourceType: 'file', filename: name });
+    }
+  }
+
+  // Fallback when msg_type is explicitly image/media/video and key is bare in content
+  const lowerType = msgType.toLowerCase();
+  if (refs.length === 0 && lowerType === 'image') {
+    const key = content.match(/\b(img_[A-Za-z0-9_-]{8,})\b/)?.[1];
+    if (key) pushRef({ kind: 'image', fileKey: key, resourceType: 'image' });
+  }
+  if (refs.length === 0 && (lowerType === 'media' || lowerType === 'video')) {
+    const key = content.match(/\b(file_[A-Za-z0-9_-]{8,})\b/)?.[1];
+    if (key) pushRef({ kind: 'video', fileKey: key, resourceType: 'file' });
+  }
+
+  return refs;
+}
+
+function parseOpenApiMessage(
+  msgType: string,
+  rawContent: string
+): { text: string; mediaRefs: FetchedFeishuMediaRef[] } {
+  const mediaRefs: FetchedFeishuMediaRef[] = [];
+  const lowerType = msgType.toLowerCase();
   try {
     const parsed = JSON.parse(rawContent) as Record<string, unknown>;
-    if (msgType === 'text' && typeof parsed.text === 'string') return parsed.text.trim();
-    if (msgType === 'post') {
+    if (lowerType === 'text' && typeof parsed.text === 'string') {
+      return { text: parsed.text.trim(), mediaRefs };
+    }
+    if (lowerType === 'image' && typeof parsed.image_key === 'string' && parsed.image_key.trim()) {
+      mediaRefs.push({
+        kind: 'image',
+        fileKey: parsed.image_key.trim(),
+        resourceType: 'image'
+      });
+      return { text: '[图片消息]', mediaRefs };
+    }
+    if (
+      (lowerType === 'media' || lowerType === 'video') &&
+      typeof parsed.file_key === 'string' &&
+      parsed.file_key.trim()
+    ) {
+      mediaRefs.push({
+        kind: 'video',
+        fileKey: parsed.file_key.trim(),
+        resourceType: 'file',
+        filename: typeof parsed.file_name === 'string' ? parsed.file_name.trim() : undefined
+      });
+      return { text: '[视频消息]', mediaRefs };
+    }
+    if (lowerType === 'post') {
       const locale =
         (parsed.zh_cn as Record<string, unknown> | undefined) ??
         (parsed.en_us as Record<string, unknown> | undefined) ??
@@ -155,22 +278,55 @@ function parseOpenApiMessageText(msgType: string, rawContent: string): string {
       const rows = Array.isArray(locale.content) ? locale.content : [];
       for (const row of rows) {
         if (!Array.isArray(row)) continue;
-        const line = row
-          .map(node =>
-            node && typeof node === 'object' && typeof (node as Record<string, unknown>).text === 'string'
-              ? String((node as Record<string, unknown>).text)
-              : ''
-          )
-          .join('')
-          .trim();
+        const lineParts: string[] = [];
+        for (const node of row) {
+          if (!node || typeof node !== 'object') continue;
+          const obj = node as Record<string, unknown>;
+          if (typeof obj.text === 'string') {
+            lineParts.push(obj.text);
+          } else if (obj.tag === 'img' && typeof obj.image_key === 'string' && obj.image_key.trim()) {
+            mediaRefs.push({
+              kind: 'image',
+              fileKey: obj.image_key.trim(),
+              resourceType: 'image'
+            });
+          } else if (
+            obj.tag === 'media' &&
+            typeof obj.file_key === 'string' &&
+            obj.file_key.trim()
+          ) {
+            mediaRefs.push({
+              kind: 'video',
+              fileKey: obj.file_key.trim(),
+              resourceType: 'file'
+            });
+          }
+        }
+        const line = lineParts.join('').trim();
         if (line) parts.push(line);
       }
-      return parts.join('\n').trim();
+      return { text: parts.join('\n').trim(), mediaRefs };
     }
-    return '';
+    return { text: '', mediaRefs };
   } catch {
-    return rawContent.trim();
+    return { text: rawContent.trim(), mediaRefs };
   }
+}
+
+function normalizeFeishuTimestamp(raw: unknown): string {
+  if (raw === null || raw === undefined || raw === '') return new Date().toISOString();
+  const str = String(raw).trim();
+  if (/^\d{10}$/.test(str)) {
+    return new Date(Number(str) * 1000).toISOString();
+  }
+  if (/^\d{13}$/.test(str)) {
+    return new Date(Number(str)).toISOString();
+  }
+  const parsed = Date.parse(str);
+  if (Number.isFinite(parsed)) {
+    return new Date(parsed).toISOString();
+  }
+  return new Date().toISOString();
 }
 
 export class FeishuSyncClient {
@@ -754,92 +910,398 @@ export class FeishuSyncClient {
   }
 
   /**
-   * Fetches recent messages from an internal Feishu ops chat for sanitized Q&A distillation.
+   * Fetches messages from a Feishu group chat with full pagination support for both
+   * incremental sync and historical / since-date backfill.
+   * Always returns messages in strict chronological order (oldest -> newest) so newer
+   * rules naturally supersede older ones during AI curation.
+   */
+  async listGroupChatMessagesPaginated(params: {
+    chatId: string;
+    sinceIso?: string | null;
+    untilIso?: string | null;
+    maxMessages?: number;
+    onPage?: (fetchedSoFar: number) => void;
+    shouldAbort?: () => boolean;
+  }): Promise<FetchedFeishuChatMessage[]> {
+    const driver = this.resolveDriver();
+    if (driver === 'disabled') return [];
+
+    const maxMessages = Math.min(Math.max(params.maxMessages ?? 500, 1), 3000);
+    const maxPages = Math.min(Math.ceil(maxMessages / 50) + 1, 65);
+
+    const normalizeBoundary = (raw: string | null | undefined, endOfDay: boolean): string | null => {
+      const trimmed = raw?.trim();
+      if (!trimmed) return null;
+      if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+        return endOfDay ? `${trimmed}T23:59:59+08:00` : `${trimmed}T00:00:00+08:00`;
+      }
+      const parsed = Date.parse(trimmed);
+      if (!Number.isFinite(parsed)) return null;
+      return new Date(parsed).toISOString();
+    };
+
+    const startIso = normalizeBoundary(params.sinceIso, false);
+    const endIso = normalizeBoundary(params.untilIso, true);
+    // With a start boundary, walk forward (asc) from that date;
+    // for unbounded full history, walk backward (desc) up to maxMessages then reverse so we get the latest N messages!
+    const fetchAsc = Boolean(startIso);
+    const seen = new Set<string>();
+    const collected: FetchedFeishuChatMessage[] = [];
+
+    if (driver === 'lark-cli') {
+      const bin = resolveLarkCliBinary()!;
+      let resolvedIdentity: 'user' | 'bot' | null = null;
+      let pageToken: string | null = null;
+
+      for (let page = 0; page < maxPages && collected.length < maxMessages; page += 1) {
+        if (params.shouldAbort?.()) break;
+        const pageSize = Math.min(50, maxMessages - collected.length);
+        const buildArgs = (asIdentity: 'user' | 'bot') => {
+          const args = [
+            'im',
+            '+chat-messages-list',
+            '--chat-id',
+            params.chatId,
+            '--no-reactions',
+            '--order',
+            fetchAsc ? 'asc' : 'desc',
+            '--page-size',
+            String(pageSize),
+            '--as',
+            asIdentity
+          ];
+          if (startIso) args.push('--start', startIso);
+          if (endIso) args.push('--end', endIso);
+          if (pageToken) args.push('--page-token', pageToken);
+          return args;
+        };
+
+        let res;
+        let userErrObj: Record<string, unknown> | undefined;
+        if (resolvedIdentity) {
+          res = await runLarkCli(bin, this.config.larkCliProfile, buildArgs(resolvedIdentity), 30_000);
+        } else {
+          const userRes = await runLarkCli(bin, this.config.larkCliProfile, buildArgs('user'), 30_000);
+          if (userRes.ok) {
+            resolvedIdentity = 'user';
+            res = userRes;
+          } else {
+            userErrObj = userRes.json?.error as Record<string, unknown> | undefined;
+            const botRes = await runLarkCli(bin, this.config.larkCliProfile, buildArgs('bot'), 30_000);
+            if (botRes.ok) {
+              resolvedIdentity = 'bot';
+              res = botRes;
+            } else {
+              res = botRes;
+            }
+          }
+        }
+        if (!res.ok) {
+          if (page === 0) {
+            const botErrObj = res.json?.error as Record<string, unknown> | undefined;
+            const userMissingScope =
+              userErrObj?.subtype === 'missing_scope' ||
+              String(userErrObj?.message ?? '').includes('missing required scope');
+            const botNotInChat =
+              Number(botErrObj?.code) === 230002 ||
+              String(botErrObj?.message ?? '').includes('out of the chat');
+
+            if (userMissingScope && botNotInChat) {
+              throw new Error(
+                '当前飞书账号尚未授予「读取群消息」权限（im:message.group_msg:get_as_user），且飞书机器人不在该群内。请重新扫码补授群消息权限，或先将飞书机器人拉进该群后重试。'
+              );
+            }
+            if (userMissingScope) {
+              const missing = Array.isArray(userErrObj?.missing_scopes)
+                ? userErrObj.missing_scopes.join(', ')
+                : 'im:message.group_msg:get_as_user';
+              throw new Error(`飞书用户身份缺少群消息读取权限（${missing}），请扫码补授权限后重试。`);
+            }
+            if (botNotInChat) {
+              throw new Error('飞书机器人不在该群内，无法以机器人身份读取历史消息，请先将机器人拉入群聊或完成用户扫码授权。');
+            }
+            throw new Error(
+              String(botErrObj?.message || userErrObj?.message || res.stderr || res.stdout || '读取飞书群历史消息失败')
+            );
+          }
+          break;
+        }
+
+        const data = (res.json?.data as Record<string, unknown> | undefined) ?? {};
+        const list = (Array.isArray(data.messages) ? data.messages : []) as Array<
+          Record<string, unknown>
+        >;
+
+        for (const m of list) {
+          if (m.deleted) continue;
+          const rawContent = typeof m.content === 'string' ? m.content.trim() : '';
+          const msgType = String(m.msg_type ?? 'text');
+          const mediaRefs = extractCliMediaRefs(msgType, rawContent);
+          if (!rawContent && mediaRefs.length === 0) continue;
+          const msgId = String(m.message_id ?? '');
+          if (msgId && seen.has(msgId)) continue;
+          if (msgId) seen.add(msgId);
+          const sender = (m.sender as Record<string, unknown> | undefined) ?? {};
+          collected.push({
+            messageId: msgId,
+            senderName: String(sender.name ?? '内部成员'),
+            content: rawContent || (mediaRefs[0]?.kind === 'video' ? '[视频消息]' : '[图片消息]'),
+            sentAt: normalizeFeishuTimestamp(m.create_time),
+            mediaRefs: mediaRefs.length > 0 ? mediaRefs : undefined
+          });
+          if (collected.length >= maxMessages) break;
+        }
+
+        params.onPage?.(collected.length);
+
+        const hasMore = Boolean(data.has_more);
+        const nextToken = typeof data.page_token === 'string' && data.page_token.trim()
+          ? data.page_token.trim()
+          : null;
+        if (!hasMore || !nextToken || list.length === 0) break;
+        pageToken = nextToken;
+      }
+    } else {
+      const client = this.sdkClient!;
+      const userAuth = await this.withOptionalUserToken();
+      let useUserAuth = Boolean(userAuth);
+      let pageToken: string | undefined;
+
+      const startSec = startIso ? Math.floor(Date.parse(startIso) / 1000) : null;
+      const endSec = endIso ? Math.floor(Date.parse(endIso) / 1000) : null;
+
+      for (let page = 0; page < maxPages && collected.length < maxMessages; page += 1) {
+        if (params.shouldAbort?.()) break;
+        const reqParams: {
+          container_id_type: 'chat';
+          container_id: string;
+          sort_type: 'ByCreateTimeAsc' | 'ByCreateTimeDesc';
+          page_size: number;
+          start_time?: string;
+          end_time?: string;
+          page_token?: string;
+        } = {
+          container_id_type: 'chat',
+          container_id: params.chatId,
+          sort_type: fetchAsc ? 'ByCreateTimeAsc' : 'ByCreateTimeDesc',
+          page_size: Math.min(50, maxMessages - collected.length)
+        };
+        if (startSec && Number.isFinite(startSec) && startSec > 0) {
+          reqParams.start_time = String(startSec);
+        }
+        if (endSec && Number.isFinite(endSec) && endSec > 0) {
+          reqParams.end_time = String(endSec);
+        }
+        if (pageToken) reqParams.page_token = pageToken;
+
+        let res = useUserAuth
+          ? await client.im.message.list({ params: reqParams }, userAuth).catch(() => null)
+          : null;
+        if (!res || res.code !== 0) {
+          useUserAuth = false;
+          res = await client.im.message.list({ params: reqParams });
+        }
+        if (res.code !== 0) {
+          if (page === 0) {
+            throw new Error(res.msg || '读取飞书群历史消息失败，请检查群权限');
+          }
+          break;
+        }
+
+        const items = res.data?.items ?? [];
+        for (const m of items) {
+          if (m.deleted || !m.body?.content) continue;
+          const parsedMsg = parseOpenApiMessage(
+            String(m.msg_type ?? 'text'),
+            String(m.body?.content ?? '')
+          );
+          if (!parsedMsg.text && parsedMsg.mediaRefs.length === 0) continue;
+          const msgId = String(m.message_id ?? '');
+          if (msgId && seen.has(msgId)) continue;
+          if (msgId) seen.add(msgId);
+          collected.push({
+            messageId: msgId,
+            senderName: String(m.sender?.id ?? '内部成员'),
+            content:
+              parsedMsg.text ||
+              (parsedMsg.mediaRefs[0]?.kind === 'video' ? '[视频消息]' : '[图片消息]'),
+            sentAt: normalizeFeishuTimestamp(m.create_time),
+            mediaRefs: parsedMsg.mediaRefs.length > 0 ? parsedMsg.mediaRefs : undefined
+          });
+          if (collected.length >= maxMessages) break;
+        }
+
+        params.onPage?.(collected.length);
+
+        const nextToken = res.data?.page_token;
+        if (!res.data?.has_more || !nextToken || items.length === 0) break;
+        pageToken = nextToken;
+      }
+    }
+
+    if (!fetchAsc) collected.reverse();
+    return collected.sort((a, b) => Date.parse(a.sentAt) - Date.parse(b.sentAt));
+  }
+
+  /**
+   * Fetches recent messages from an internal Feishu ops chat for incremental Q&A curation.
    */
   async listGroupChatMessages(
     chatId: string,
     sinceIso?: string | null,
-    limit = 40
+    limit = 50
   ): Promise<FetchedFeishuChatMessage[]> {
+    try {
+      return await this.listGroupChatMessagesPaginated({
+        chatId,
+        sinceIso,
+        maxMessages: limit
+      });
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * Downloads an embedded image, video, or whiteboard thumbnail from a Feishu document.
+   */
+  async downloadDocMedia(
+    token: string,
+    type: 'media' | 'whiteboard' = 'media'
+  ): Promise<{ buffer: Buffer; contentType: string; filename: string }> {
     const driver = this.resolveDriver();
-    if (driver === 'disabled') return [];
+    if (driver === 'disabled') {
+      throw new Error('飞书通道未启用，无法拉取文档素材');
+    }
 
     if (driver === 'lark-cli') {
       const bin = resolveLarkCliBinary()!;
-      const buildArgs = (asIdentity: 'user' | 'bot') => {
-        const args = [
-          'im',
-          '+chat-messages-list',
-          '--chat-id',
-          chatId,
-          '--no-reactions',
-          '--order',
-          'desc',
-          '--page-size',
-          String(Math.min(limit, 50)),
-          '--as',
-          asIdentity
-        ];
-        if (sinceIso) args.push('--start', sinceIso);
-        return args;
-      };
-      let res = await runLarkCli(bin, this.config.larkCliProfile, buildArgs('user'));
+      const tmpBase = join(
+        resolveLarkCliTmpDir(),
+        `feishu_doc_${randomUUID().replace(/-/g, '').slice(0, 12)}`
+      );
+      const args = [
+        'docs',
+        '+media-download',
+        '--token',
+        token,
+        '--type',
+        type,
+        '--output',
+        tmpBase,
+        '--overwrite'
+      ];
+      let res = await runLarkCli(bin, this.config.larkCliProfile, [...args, '--as', 'user'], 45_000);
       if (!res.ok) {
-        res = await runLarkCli(bin, this.config.larkCliProfile, buildArgs('bot'));
+        res = await runLarkCli(bin, this.config.larkCliProfile, [...args, '--as', 'bot'], 45_000);
       }
-      if (!res.ok) return [];
-      const list = ((res.json?.data as { messages?: Array<Record<string, unknown>> } | undefined)
-        ?.messages ?? []) as Array<Record<string, unknown>>;
-      return list
-        .filter(m => !m.deleted && typeof m.content === 'string' && m.content.trim().length > 0)
-        .map(m => {
-          const sender = (m.sender as Record<string, unknown> | undefined) ?? {};
-          return {
-            messageId: String(m.message_id ?? ''),
-            senderName: String(sender.name ?? '内部成员'),
-            content: String(m.content ?? '').trim(),
-            sentAt: String(m.create_time ?? new Date().toISOString())
-          };
-        })
-        .reverse();
+      if (!res.ok) {
+        const errObj = res.json?.error as { message?: string } | undefined;
+        throw new Error(errObj?.message || res.stderr || res.stdout || '下载飞书文档素材失败');
+      }
+      const data = (res.json?.data as Record<string, unknown> | undefined) ?? {};
+      const savedPath = String(data.saved_path ?? '').trim() || tmpBase;
+      try {
+        const buffer = await readFile(savedPath);
+        return {
+          buffer,
+          contentType: String(data.content_type ?? 'application/octet-stream'),
+          filename: basename(savedPath)
+        };
+      } finally {
+        await rm(savedPath, { force: true }).catch(() => {});
+      }
     }
 
     const client = this.sdkClient!;
     const userAuth = await this.withOptionalUserToken();
-    const params: {
-      container_id_type: 'chat';
-      container_id: string;
-      sort_type: 'ByCreateTimeDesc';
-      page_size: number;
-      start_time?: string;
-    } = {
-      container_id_type: 'chat',
-      container_id: chatId,
-      sort_type: 'ByCreateTimeDesc',
-      page_size: Math.min(limit, 50)
+    const res = await client.drive.media.download({ path: { file_token: token } }, userAuth);
+    const buffer = await readableToBuffer(res.getReadableStream());
+    const headers = (res.headers ?? {}) as Record<string, string | undefined>;
+    return {
+      buffer,
+      contentType: headers['content-type'] ?? 'application/octet-stream',
+      filename: `feishu_${token.slice(0, 12)}`
     };
-    if (sinceIso) {
-      const sec = Math.floor(Date.parse(sinceIso) / 1000);
-      if (Number.isFinite(sec) && sec > 0) params.start_time = String(sec);
+  }
+
+  /**
+   * Downloads an image or video resource attached to a Feishu group chat message.
+   */
+  async downloadChatMessageResource(params: {
+    messageId: string;
+    fileKey: string;
+    resourceType: 'image' | 'file';
+  }): Promise<{ buffer: Buffer; contentType: string; filename: string }> {
+    const driver = this.resolveDriver();
+    if (driver === 'disabled') {
+      throw new Error('飞书通道未启用，无法下载群消息媒体');
     }
 
-    let res = await client.im.message.list({ params }, userAuth).catch(() => null);
-    if (!res || res.code !== 0) {
-      res = await client.im.message.list({ params });
+    if (driver === 'lark-cli') {
+      const bin = resolveLarkCliBinary()!;
+      const tmpBase = join(
+        resolveLarkCliTmpDir(),
+        `feishu_im_${randomUUID().replace(/-/g, '').slice(0, 12)}`
+      );
+      const args = [
+        'im',
+        '+messages-resources-download',
+        '--message-id',
+        params.messageId,
+        '--file-key',
+        params.fileKey,
+        '--type',
+        params.resourceType,
+        '--output',
+        tmpBase
+      ];
+      let res = await runLarkCli(bin, this.config.larkCliProfile, [...args, '--as', 'user'], 45_000);
+      if (!res.ok) {
+        res = await runLarkCli(bin, this.config.larkCliProfile, [...args, '--as', 'bot'], 45_000);
+      }
+      if (!res.ok) {
+        const errObj = res.json?.error as { message?: string } | undefined;
+        throw new Error(errObj?.message || res.stderr || res.stdout || '下载飞书群消息资源失败');
+      }
+      const data = (res.json?.data as Record<string, unknown> | undefined) ?? {};
+      const savedPath = String(data.saved_path ?? data.path ?? '').trim() || tmpBase;
+      try {
+        const buffer = await readFile(savedPath);
+        return {
+          buffer,
+          contentType: String(data.content_type ?? 'application/octet-stream'),
+          filename: basename(savedPath)
+        };
+      } finally {
+        await rm(savedPath, { force: true }).catch(() => {});
+      }
     }
-    const items = res.data?.items ?? [];
-    return items
-      .filter(m => !m.deleted && m.body?.content)
-      .map(m => ({
-        messageId: String(m.message_id ?? ''),
-        senderName: String(m.sender?.id ?? '内部成员'),
-        content: parseOpenApiMessageText(String(m.msg_type ?? 'text'), String(m.body?.content ?? '')),
-        sentAt: m.create_time
-          ? new Date(Number(m.create_time)).toISOString()
-          : new Date().toISOString()
-      }))
-      .filter(m => m.content.length > 0)
-      .reverse();
+
+    const client = this.sdkClient!;
+    const userAuth = await this.withOptionalUserToken();
+    let res;
+    try {
+      res = await client.im.messageResource.get(
+        {
+          path: { message_id: params.messageId, file_key: params.fileKey },
+          params: { type: params.resourceType }
+        },
+        userAuth
+      );
+    } catch {
+      res = await client.im.messageResource.get({
+        path: { message_id: params.messageId, file_key: params.fileKey },
+        params: { type: params.resourceType }
+      });
+    }
+    const buffer = await readableToBuffer(res.getReadableStream());
+    const headers = (res.headers ?? {}) as Record<string, string | undefined>;
+    return {
+      buffer,
+      contentType: headers['content-type'] ?? 'application/octet-stream',
+      filename: `${params.fileKey.slice(0, 16)}`
+    };
   }
 
   /**

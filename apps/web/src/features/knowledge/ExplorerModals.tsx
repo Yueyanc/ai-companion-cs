@@ -33,6 +33,7 @@ import {
   DialogHeader,
   DialogTitle
 } from '../../components/ui/dialog';
+import { FolderPickerField } from './FolderPicker';
 import { getTagStyle, TAG_COLOR_OPTIONS } from './tagStyles';
 
 /* ==================== 1. FOLDER CREATE / EDIT MODAL ==================== */
@@ -129,20 +130,17 @@ export function FolderModal({
             <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
               上级目录
             </label>
-            <select
-              value={parentId}
-              onChange={e => setParentId(e.target.value)}
-              className="h-9 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--surface-canvas)] px-2.5 focus:border-[var(--brand)] focus:outline-none"
-            >
-              <option value="">根目录（顶层文件夹）</option>
-              {folders
-                .filter(f => !blockedIds.has(f.id))
-                .map(f => (
-                  <option key={f.id} value={f.id}>
-                    {folderPathLabel(f.id)}
-                  </option>
-                ))}
-            </select>
+            <FolderPickerField
+              value={parentId || null}
+              folders={folders}
+              folderPathLabel={folderPathLabel}
+              disabledFolderIds={blockedIds}
+              rootLabel="根目录（顶层文件夹）"
+              dialogTitle="选择上级目录"
+              confirmLabel="设为上级目录"
+              className="border-[var(--border-strong)]"
+              onChange={nextId => setParentId(nextId ?? '')}
+            />
           </div>
         </div>
 
@@ -370,7 +368,8 @@ export function CreateDocModal({
   tags,
   folderPathLabel,
   onClose,
-  onCreated
+  onCreated,
+  onCreateFolder
 }: {
   open: boolean;
   defaultFolderId: string | null;
@@ -379,6 +378,7 @@ export function CreateDocModal({
   folderPathLabel: (id: string | null) => string;
   onClose: () => void;
   onCreated: () => Promise<void>;
+  onCreateFolder?: (data: { name: string; parentId: string | null }) => Promise<KnowledgeFolder>;
 }) {
   const [title, setTitle] = useState('');
   const [folderId, setFolderId] = useState(defaultFolderId ?? '');
@@ -464,18 +464,15 @@ export function CreateDocModal({
               <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
                 保存到文件夹
               </label>
-              <select
-                value={folderId}
-                onChange={e => setFolderId(e.target.value)}
-                className="h-9 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--surface-canvas)] px-2.5 focus:border-[var(--brand)] focus:outline-none"
-              >
-                <option value="">根目录（顶层）</option>
-                {folders.map(f => (
-                  <option key={f.id} value={f.id}>
-                    {folderPathLabel(f.id)}
-                  </option>
-                ))}
-              </select>
+              <FolderPickerField
+                value={folderId || null}
+                folders={folders}
+                folderPathLabel={folderPathLabel}
+                dialogTitle="选择保存文件夹"
+                className="border-[var(--border-strong)]"
+                onChange={nextId => setFolderId(nextId ?? '')}
+                onCreateFolder={onCreateFolder}
+              />
             </div>
           </div>
 
@@ -564,7 +561,8 @@ export function FeishuSourcesModal({
   tags,
   folderPathLabel,
   onClose,
-  onChanged
+  onChanged,
+  onCreateFolder
 }: {
   open: boolean;
   sources: KnowledgeSource[];
@@ -573,6 +571,7 @@ export function FeishuSourcesModal({
   folderPathLabel: (id: string | null) => string;
   onClose: () => void;
   onChanged: () => Promise<void>;
+  onCreateFolder?: (data: { name: string; parentId: string | null }) => Promise<KnowledgeFolder>;
 }) {
   const [srcName, setSrcName] = useState('');
   const [srcType, setSrcType] = useState<KnowledgeSourceType>('feishu_chat');
@@ -657,18 +656,19 @@ export function FeishuSourcesModal({
             placeholder="群 ID (oc_xxx) 或文档链接"
             className="h-9 rounded-lg border border-[var(--border-strong)] bg-[var(--surface-canvas)] px-2.5 sm:col-span-4"
           />
-          <select
-            value={folderId}
-            onChange={e => setFolderId(e.target.value)}
-            className="h-9 rounded-lg border border-[var(--border-strong)] bg-[var(--surface-canvas)] px-2 sm:col-span-5"
-          >
-            <option value="">归入文件夹：默认「未分类」</option>
-            {folders.map(f => (
-              <option key={f.id} value={f.id}>
-                归入：{folderPathLabel(f.id)}
-              </option>
-            ))}
-          </select>
+          <div className="sm:col-span-5">
+            <FolderPickerField
+              value={folderId || null}
+              folders={folders}
+              folderPathLabel={folderPathLabel}
+              rootLabel="默认「未分类」"
+              prefixLabel="归入："
+              dialogTitle="选择数据源归入文件夹"
+              className="border-[var(--border-strong)]"
+              onChange={nextId => setFolderId(nextId ?? '')}
+              onCreateFolder={onCreateFolder}
+            />
+          </div>
           <select
             value={selectedTag}
             onChange={e => setSelectedTag(e.target.value)}

@@ -19,6 +19,8 @@ export interface WeComSyncedMessage {
   servicer_userid?: string;
   msgtype: string;
   text?: { content?: string; menu_id?: string };
+  image?: { media_id?: string };
+  video?: { media_id?: string };
   event?: {
     event_type?: string;
     open_kfid?: string;
@@ -186,6 +188,39 @@ export class WeComKfClient {
       nextCursor: json.next_cursor ?? params.cursor ?? '',
       hasMore: json.has_more === 1,
       messages: Array.isArray(json.msg_list) ? json.msg_list : []
+    };
+  }
+
+  /**
+   * 1b. `media/get`: Downloads temporary image or video sent by a WeChat customer / servicer.
+   */
+  async downloadMedia(mediaId: string): Promise<{
+    buffer: Buffer;
+    contentType: string;
+    filename: string;
+  }> {
+    const accessToken = await this.getAccessToken();
+    const res = await fetch(
+      `${WECOM_API_BASE}/media/get?access_token=${encodeURIComponent(accessToken)}&media_id=${encodeURIComponent(mediaId)}`
+    );
+    const contentType = res.headers.get('content-type') ?? 'application/octet-stream';
+    if (!res.ok) {
+      throw new Error(`企微临时素材下载失败 (${res.status})`);
+    }
+    if (contentType.includes('application/json') || contentType.includes('text/plain')) {
+      const json = (await res.json().catch(() => ({}))) as { errcode?: number; errmsg?: string };
+      throw new Error(json.errmsg || `企微临时素材下载失败 (${json.errcode ?? res.status})`);
+    }
+    const disposition = res.headers.get('content-disposition') ?? '';
+    const fnMatch = disposition.match(/filename\*?=(?:UTF-8''|")?([^";\r\n]+)/i);
+    const filename = fnMatch?.[1]
+      ? decodeURIComponent(fnMatch[1].replace(/"/g, '').trim())
+      : `wecom_${mediaId.slice(0, 10)}`;
+    const arrayBuf = await res.arrayBuffer();
+    return {
+      buffer: Buffer.from(arrayBuf),
+      contentType,
+      filename
     };
   }
 

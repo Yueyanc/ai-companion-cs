@@ -235,21 +235,41 @@ export function ConversationsView() {
                   >
                     {msg.attachments && msg.attachments.length > 0 ? (
                       <div className="flex flex-wrap gap-1.5">
-                        {msg.attachments.map((att, idx) => (
-                          <a
-                            key={`${msg.id}-att-${idx}`}
-                            href={att.url}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="block overflow-hidden rounded-lg border border-[var(--border-subtle)]"
-                          >
-                            <img
-                              src={att.url}
-                              alt={att.filename}
-                              className="max-h-44 max-w-[220px] object-cover"
-                            />
-                          </a>
-                        ))}
+                        {msg.attachments.map((att, idx) => {
+                          const isVideo =
+                            att.kind === 'video' || att.mediaType?.startsWith('video/');
+                          if (isVideo) {
+                            return (
+                              <div
+                                key={`${msg.id}-att-${idx}`}
+                                className="overflow-hidden rounded-lg border border-[var(--border-subtle)] bg-stone-950"
+                              >
+                                <video
+                                  src={att.url}
+                                  controls
+                                  playsInline
+                                  preload="metadata"
+                                  className="max-h-52 max-w-[260px] bg-black"
+                                />
+                              </div>
+                            );
+                          }
+                          return (
+                            <a
+                              key={`${msg.id}-att-${idx}`}
+                              href={att.url}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="block overflow-hidden rounded-lg border border-[var(--border-subtle)]"
+                            >
+                              <img
+                                src={att.url}
+                                alt={att.filename}
+                                className="max-h-44 max-w-[220px] object-cover"
+                              />
+                            </a>
+                          );
+                        })}
                       </div>
                     ) : null}
                     {msg.content ? <div>{msg.content}</div> : null}

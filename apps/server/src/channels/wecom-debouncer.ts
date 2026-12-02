@@ -1,14 +1,23 @@
+import type { MessageAttachment } from '@companion/protocol';
+
+export interface DebouncedMessageItem {
+  externalMsgId: string;
+  content: string;
+  attachments?: MessageAttachment[];
+}
+
 export interface DebouncedMessageBatch {
   openKfId: string;
   externalUserId: string;
-  messages: Array<{ externalMsgId: string; content: string }>;
+  messages: DebouncedMessageItem[];
   combinedContent: string;
+  attachments: MessageAttachment[];
 }
 
 /**
- * Coalesces rapid burst messages from the same WeChat customer (e.g., 4 short messages
- * sent within 3 seconds) into one coherent Agent turn, preventing robotic spam and saving
- * the WeCom KF 5-message outbound quota.
+ * Coalesces rapid burst messages from the same WeChat customer (e.g., a screenshot or short
+ * screen-recording video followed 1 second later by a text question) into one coherent
+ * multimodal Agent turn, preventing robotic spam and saving the WeCom KF 5-message quota.
  */
 export class WeComMessageDebouncer {
   private readonly buckets = new Map<
@@ -16,7 +25,7 @@ export class WeComMessageDebouncer {
     {
       openKfId: string;
       externalUserId: string;
-      messages: Array<{ externalMsgId: string; content: string }>;
+      messages: DebouncedMessageItem[];
       timer: NodeJS.Timeout;
     }
   >();
@@ -30,12 +39,23 @@ export class WeComMessageDebouncer {
     this.delayMs = Math.max(0, Math.min(15_000, Math.floor(delayMs)));
   }
 
-  enqueue(openKfId: string, externalUserId: string, externalMsgId: string, content: string): void {
+  enqueue(
+    openKfId: string,
+    externalUserId: string,
+    externalMsgId: string,
+    content: string,
+    attachments: MessageAttachment[] = []
+  ): void {
     const key = `${openKfId}:${externalUserId}`;
+    const item: DebouncedMessageItem = {
+      externalMsgId,
+      content,
+      attachments: attachments.length > 0 ? attachments : undefined
+    };
     const existing = this.buckets.get(key);
     if (existing) {
       clearTimeout(existing.timer);
-      existing.messages.push({ externalMsgId, content });
+      existing.messages.push(item);
       existing.timer = setTimeout(() => void this.flush(key), this.delayMs);
       return;
     }
@@ -44,7 +64,7 @@ export class WeComMessageDebouncer {
     this.buckets.set(key, {
       openKfId,
       externalUserId,
-      messages: [{ externalMsgId, content }],
+      messages: [item],
       timer
     });
   }
@@ -58,13 +78,15 @@ export class WeComMessageDebouncer {
       .map(m => m.content.trim())
       .filter(Boolean)
       .join('\n');
-    if (!combinedContent) return;
+    const attachments = entry.messages.flatMap(m => m.attachments ?? []).slice(0, 6);
+    if (!combinedContent && attachments.length === 0) return;
 
     await this.onFlush({
       openKfId: entry.openKfId,
       externalUserId: entry.externalUserId,
       messages: entry.messages,
-      combinedContent
+      combinedContent,
+      attachments
     });
   }
 

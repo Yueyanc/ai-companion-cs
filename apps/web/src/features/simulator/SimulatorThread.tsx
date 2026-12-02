@@ -31,9 +31,12 @@ import {
   ChevronRight,
   Copy,
   FileText,
+  Film,
   ImagePlus,
   KeyRound,
   Loader2,
+  Maximize2,
+  Play,
   RefreshCw,
   Search,
   Sparkles,
@@ -52,23 +55,39 @@ import { Button } from '../../components/ui/button';
 import { Dialog, DialogContent, DialogTitle } from '../../components/ui/dialog';
 import { cn } from '../../lib/utils';
 
-const ImagePreviewContext = createContext<((img: { url: string; name: string }) => void) | null>(
-  null
-);
+type PreviewMediaItem = { kind: 'image' | 'video'; url: string; name: string };
+
+const MediaPreviewContext = createContext<((media: PreviewMediaItem) => void) | null>(null);
+
+const VIDEO_EXT_RE = /\.(mp4|mov|webm|m4v|mkv|avi)(?:$|\?)/i;
+
+function isVideoFileOrMeta(mediaType?: string, filename?: string): boolean {
+  if (mediaType?.toLowerCase().startsWith('video/')) return true;
+  if (filename && VIDEO_EXT_RE.test(filename)) return true;
+  return false;
+}
+
+function toAbsoluteMediaUrl(url: string): string {
+  if (!url) return '';
+  if (url.startsWith('/') && typeof window !== 'undefined') {
+    return new URL(url, window.location.origin).toString();
+  }
+  return url;
+}
 
 function readFileAsDataUrl(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(String(reader.result ?? ''));
-    reader.onerror = () => reject(new Error('读取图片失败'));
+    reader.onerror = () => reject(new Error('读取文件失败'));
     reader.readAsDataURL(file);
   });
 }
 
-async function encodeImageForChat(file: File): Promise<{ dataUrl: string; mediaType: string }> {
+async function compressImageToBlob(file: File): Promise<{ blob: Blob; mediaType: string }> {
   // Keep small files and animated GIFs untouched
   if (file.type === 'image/gif' || file.size <= 450 * 1024) {
-    return { dataUrl: await readFileAsDataUrl(file), mediaType: file.type || 'image/png' };
+    return { blob: file, mediaType: file.type || 'image/png' };
   }
 
   try {
@@ -83,49 +102,127 @@ async function encodeImageForChat(file: File): Promise<{ dataUrl: string; mediaT
     const ctx = canvas.getContext('2d');
     if (!ctx) {
       bitmap.close();
-      return { dataUrl: await readFileAsDataUrl(file), mediaType: file.type || 'image/png' };
+      return { blob: file, mediaType: file.type || 'image/png' };
     }
     ctx.drawImage(bitmap, 0, 0, width, height);
     bitmap.close();
-    const dataUrl = canvas.toDataURL('image/jpeg', 0.86);
-    return { dataUrl, mediaType: 'image/jpeg' };
+    const blob = await new Promise<Blob | null>(resolve =>
+      canvas.toBlob(b => resolve(b), 'image/jpeg', 0.86)
+    );
+    if (!blob) {
+      return { blob: file, mediaType: file.type || 'image/png' };
+    }
+    return { blob, mediaType: 'image/jpeg' };
   } catch {
-    return { dataUrl: await readFileAsDataUrl(file), mediaType: file.type || 'image/png' };
+    return { blob: file, mediaType: file.type || 'image/png' };
   }
 }
 
-class CompressedImageAttachmentAdapter implements AttachmentAdapter {
-  accept = 'image/*';
+async function uploadMediaBinary(
+  blob: Blob,
+  mediaType: string,
+  filename: string
+): Promise<{ url: string; mediaType: string; filename: string; kind: 'image' | 'video' }> {
+  const res = await fetch('/api/media/upload', {
+    method: 'POST',
+    credentials: 'include',
+    headers: {
+      'Content-Type': mediaType || 'application/octet-stream',
+      'x-filename': encodeURIComponent(filename)
+    },
+    body: blob
+  });
+  if (!res.ok) {
+    const errBody = (await res.json().catch(() => null)) as { message?: string } | null;
+    throw new Error(errBody?.message || `媒体上传失败 (${res.status})`);
+  }
+  const data = (await res.json()) as {
+    attachment: { url: string; mediaType: string; filename: string; kind: 'image' | 'video' };
+  };
+  return data.attachment;
+}
+
+class MultimodalMediaAttachmentAdapter implements AttachmentAdapter {
+  accept = 'image/*,video/*';
 
   async add({ file }: { file: File }): Promise<PendingAttachment> {
-    if (!file.type.startsWith('image/')) {
-      toast.error('目前仅支持发送图片（PNG / JPG / WebP / GIF）');
-      throw new Error('仅支持图片格式');
+    const isImage = file.type.startsWith('image/');
+    const isVideo = isVideoFileOrMeta(file.type, file.name);
+    if (!isImage && !isVideo) {
+      toast.error('支持发送图片（PNG/JPG/WebP/GIF）或视频（MP4/MOV/WebM）');
+      throw new Error('不支持的文件格式');
     }
-    if (file.size > 15 * 1024 * 1024) {
+    if (isImage && file.size > 15 * 1024 * 1024) {
       toast.error('单张图片请小于 15MB');
       throw new Error('图片体积过大');
     }
+    if (isVideo && file.size > 50 * 1024 * 1024) {
+      toast.error('单个视频请小于 50MB');
+      throw new Error('视频体积过大');
+    }
     return {
-      id: `img_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-      type: 'image',
-      name: file.name || `screenshot-${Date.now()}.png`,
-      contentType: file.type || 'image/png',
+      id: `${isVideo ? 'vid' : 'img'}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      type: isVideo ? 'file' : 'image',
+      name: file.name || (isVideo ? `video-${Date.now()}.mp4` : `screenshot-${Date.now()}.png`),
+      contentType: file.type || (isVideo ? 'video/mp4' : 'image/png'),
       file,
       status: { type: 'requires-action', reason: 'composer-send' }
     };
   }
 
   async send(attachment: PendingAttachment): Promise<CompleteAttachment> {
-    const { dataUrl, mediaType } = await encodeImageForChat(attachment.file);
-    return {
-      id: attachment.id,
-      type: 'image',
-      name: attachment.name,
-      contentType: mediaType,
-      content: [{ type: 'image', image: dataUrl }],
-      status: { type: 'complete' }
-    };
+    const isVideo = isVideoFileOrMeta(
+      attachment.contentType || attachment.file.type,
+      attachment.name
+    );
+
+    if (isVideo) {
+      const mime = attachment.file.type || attachment.contentType || 'video/mp4';
+      const uploaded = await uploadMediaBinary(attachment.file, mime, attachment.name);
+      const wireUrl = toAbsoluteMediaUrl(uploaded.url);
+      return {
+        id: attachment.id,
+        type: 'file',
+        name: uploaded.filename || attachment.name,
+        contentType: uploaded.mediaType || mime,
+        content: [
+          {
+            type: 'file',
+            data: wireUrl,
+            mimeType: uploaded.mediaType || mime,
+            filename: uploaded.filename || attachment.name
+          }
+        ],
+        status: { type: 'complete' }
+      };
+    }
+
+    const { blob, mediaType } = await compressImageToBlob(attachment.file);
+    try {
+      const uploaded = await uploadMediaBinary(blob, mediaType, attachment.name);
+      const wireUrl = toAbsoluteMediaUrl(uploaded.url);
+      return {
+        id: attachment.id,
+        type: 'image',
+        name: uploaded.filename || attachment.name,
+        contentType: uploaded.mediaType || mediaType,
+        content: [{ type: 'image', image: wireUrl }],
+        status: { type: 'complete' }
+      };
+    } catch {
+      // Fallback to inline data URL for small images if upload fails
+      const dataUrl = await readFileAsDataUrl(
+        blob instanceof File ? blob : new File([blob], attachment.name, { type: mediaType })
+      );
+      return {
+        id: attachment.id,
+        type: 'image',
+        name: attachment.name,
+        contentType: mediaType,
+        content: [{ type: 'image', image: dataUrl }],
+        status: { type: 'complete' }
+      };
+    }
   }
 
   async remove(): Promise<void> {
@@ -133,56 +230,87 @@ class CompressedImageAttachmentAdapter implements AttachmentAdapter {
   }
 }
 
-function useAttachmentImagePreview(): { url: string; name: string } {
-  const name = useAuiState(s => s.attachment.name || '图片');
+function useAttachmentMediaPreview(): { kind: 'image' | 'video'; url: string; name: string } {
+  const name = useAuiState(s => s.attachment.name || '媒体文件');
+  const contentType = useAuiState(s => s.attachment.contentType || '');
   const file = useAuiState(s => s.attachment.file);
-  const directUrl = useAuiState(s => {
+  const directPart = useAuiState(s => {
     const parts = s.attachment.content;
-    if (!parts) return '';
+    if (!parts) return { url: '', mimeType: '' };
     for (const p of parts) {
-      if (p.type === 'image' && typeof p.image === 'string') return p.image;
+      if (p.type === 'image' && typeof p.image === 'string') {
+        return { url: p.image, mimeType: s.attachment.contentType || 'image/jpeg' };
+      }
+      if (p.type === 'file' && typeof p.data === 'string') {
+        return { url: p.data, mimeType: p.mimeType || s.attachment.contentType || '' };
+      }
     }
-    return '';
+    return { url: '', mimeType: '' };
   });
 
   const [blobUrl, setBlobUrl] = useState('');
   useEffect(() => {
-    if (directUrl || !file) {
+    if (directPart.url || !file) {
       setBlobUrl('');
       return;
     }
     const created = URL.createObjectURL(file);
     setBlobUrl(created);
     return () => URL.revokeObjectURL(created);
-  }, [directUrl, file]);
+  }, [directPart.url, file]);
 
-  return { url: directUrl || blobUrl, name };
+  const kind: 'image' | 'video' = isVideoFileOrMeta(
+    directPart.mimeType || contentType || file?.type,
+    name
+  )
+    ? 'video'
+    : 'image';
+
+  return { kind, url: directPart.url || blobUrl, name };
 }
 
-function ComposerImageThumb() {
-  const { url, name } = useAttachmentImagePreview();
-  const openPreview = useContext(ImagePreviewContext);
+function ComposerMediaThumb() {
+  const { kind, url, name } = useAttachmentMediaPreview();
+  const openPreview = useContext(MediaPreviewContext);
 
   return (
     <AttachmentPrimitive.Root className="group relative h-16 w-16 shrink-0 overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--surface-subtle)] shadow-[var(--shadow-xs)]">
       {url ? (
         <button
           type="button"
-          onClick={() => openPreview?.({ url, name })}
+          onClick={() => openPreview?.({ kind, url, name })}
           title={`预览 ${name}`}
-          className="h-full w-full cursor-pointer"
+          className="relative h-full w-full cursor-pointer"
         >
-          <img src={url} alt={name} className="h-full w-full object-cover" />
+          {kind === 'video' ? (
+            <>
+              <video
+                src={url}
+                muted
+                playsInline
+                preload="metadata"
+                className="h-full w-full bg-stone-950 object-cover"
+              />
+              <span className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/25">
+                <span className="inline-flex h-6 w-6 items-center justify-center rounded-full bg-black/65 text-white">
+                  <Play className="h-3 w-3 translate-x-[0.5px] fill-current" />
+                </span>
+              </span>
+            </>
+          ) : (
+            <img src={url} alt={name} className="h-full w-full object-cover" />
+          )}
         </button>
       ) : (
-        <div className="flex h-full w-full items-center justify-center text-[10px] text-[var(--text-muted)]">
-          图片
+        <div className="flex h-full w-full flex-col items-center justify-center gap-0.5 text-[10px] text-[var(--text-muted)]">
+          {kind === 'video' ? <Film className="h-4 w-4" /> : null}
+          <span>{kind === 'video' ? '视频' : '图片'}</span>
         </div>
       )}
       <AttachmentPrimitive.Remove asChild>
         <button
           type="button"
-          title="移除图片"
+          title={kind === 'video' ? '移除视频' : '移除图片'}
           className="pressable absolute right-1 top-1 inline-flex h-5 w-5 items-center justify-center rounded-full bg-stone-900/75 text-white shadow hover:bg-rose-600 cursor-pointer"
         >
           <X className="h-3 w-3" />
@@ -192,16 +320,39 @@ function ComposerImageThumb() {
   );
 }
 
-function MessageImageAttachment() {
-  const { url, name } = useAttachmentImagePreview();
-  const openPreview = useContext(ImagePreviewContext);
+function MessageMediaAttachment() {
+  const { kind, url, name } = useAttachmentMediaPreview();
+  const openPreview = useContext(MediaPreviewContext);
   if (!url) return null;
+
+  if (kind === 'video') {
+    return (
+      <AttachmentPrimitive.Root className="group relative overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-stone-950 shadow-[var(--shadow-xs)]">
+        <video
+          src={url}
+          controls
+          playsInline
+          preload="metadata"
+          className="max-h-60 max-w-[300px] bg-black"
+        />
+        <button
+          type="button"
+          onClick={() => openPreview?.({ kind: 'video', url, name })}
+          title={`全屏播放：${name}`}
+          className="pressable absolute right-2 top-2 inline-flex items-center gap-1 rounded-md bg-stone-950/70 px-1.5 py-0.5 text-[10px] text-white opacity-0 transition-opacity group-hover:opacity-100 cursor-pointer"
+        >
+          <Maximize2 className="h-2.5 w-2.5" />
+          放大
+        </button>
+      </AttachmentPrimitive.Root>
+    );
+  }
 
   return (
     <AttachmentPrimitive.Root className="group relative overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-subtle)] shadow-[var(--shadow-xs)]">
       <button
         type="button"
-        onClick={() => openPreview?.({ url, name })}
+        onClick={() => openPreview?.({ kind: 'image', url, name })}
         title={`查看大图：${name}`}
         className="relative block max-h-56 max-w-[260px] cursor-pointer overflow-hidden"
       >
@@ -272,7 +423,7 @@ function dbMessagesToUiMessages(dbMessages: ConversationMessage[]): UIMessage[] 
         for (const att of m.attachments ?? []) {
           parts.push({
             type: 'file',
-            url: att.url,
+            url: toAbsoluteMediaUrl(att.url),
             mediaType: att.mediaType,
             filename: att.filename
           });
@@ -658,7 +809,13 @@ function UserMessage() {
     <MessagePrimitive.Root className="chat-msg-enter group flex flex-col items-end gap-1.5 py-1.5">
       {hasAttachments ? (
         <div className="flex max-w-[82%] flex-wrap justify-end gap-1.5">
-          <MessagePrimitive.Attachments components={{ Image: MessageImageAttachment }} />
+          <MessagePrimitive.Attachments
+            components={{
+              Image: MessageMediaAttachment,
+              File: MessageMediaAttachment,
+              Attachment: MessageMediaAttachment
+            }}
+          />
         </div>
       ) : null}
 
@@ -808,7 +965,13 @@ function ComposerAttachmentStrip() {
   if (count === 0) return null;
   return (
     <div className="flex flex-wrap gap-2 px-1 pb-2">
-      <ComposerPrimitive.Attachments components={{ Image: ComposerImageThumb }} />
+      <ComposerPrimitive.Attachments
+        components={{
+          Image: ComposerMediaThumb,
+          File: ComposerMediaThumb,
+          Attachment: ComposerMediaThumb
+        }}
+      />
     </div>
   );
 }
@@ -833,7 +996,7 @@ export function SimulatorThread({
   const clientRef = useRef(client);
   clientRef.current = client;
 
-  const [previewImage, setPreviewImage] = useState<{ url: string; name: string } | null>(null);
+  const [previewMedia, setPreviewMedia] = useState<PreviewMediaItem | null>(null);
 
   const initialUiMessages = useMemo(
     () => dbMessagesToUiMessages(initialMessages),
@@ -842,7 +1005,7 @@ export function SimulatorThread({
     []
   );
 
-  const imageAdapter = useMemo(() => new CompressedImageAttachmentAdapter(), []);
+  const mediaAdapter = useMemo(() => new MultimodalMediaAttachmentAdapter(), []);
 
   const transport = useMemo(
     () =>
@@ -873,11 +1036,11 @@ export function SimulatorThread({
 
   const runtime = useAISDKRuntime(chat, {
     joinStrategy: 'none',
-    adapters: { attachments: imageAdapter }
+    adapters: { attachments: mediaAdapter }
   });
 
   return (
-    <ImagePreviewContext.Provider value={setPreviewImage}>
+    <MediaPreviewContext.Provider value={setPreviewMedia}>
       <AssistantRuntimeProvider runtime={runtime}>
         <ComposerPrimitive.AttachmentDropzone className="group/drop flex h-full min-h-0 flex-col bg-[var(--surface-card)] transition-colors data-[dragging=true]:bg-[var(--brand-soft)]/25 data-[dragging=true]:ring-2 data-[dragging=true]:ring-inset data-[dragging=true]:ring-[var(--brand)]">
           <ThreadPrimitive.Root className="flex h-full min-h-0 flex-col">
@@ -893,11 +1056,11 @@ export function SimulatorThread({
                   </span>
                   <span className="hidden items-center gap-1 rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10px] font-medium text-emerald-700 sm:inline-flex dark:text-emerald-300">
                     <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
-                    SSE · 支持发图
+                    SSE · 支持图/视频
                   </span>
                 </div>
                 <p className="mt-0.5 truncate text-[11px] text-[var(--text-muted)]">
-                  支持选图、Ctrl+V 粘贴截图或直接拖拽图片，实时测试 AI 看图排查与知识库陪跑
+                  支持选图/视频、Ctrl+V 粘贴截图或拖拽录屏，实时测试多模态 AI 排查与知识库陪跑
                 </p>
               </div>
 
@@ -934,7 +1097,7 @@ export function SimulatorThread({
                         以「{client.nickname}」身份开始实时 SSE 陪跑调试
                       </p>
                       <p className="max-w-md text-xs text-[var(--text-muted)]">
-                        70 篇绘唐 · 漫像工坊拉新教程已就绪；可直接发文字，或粘贴/拖拽报备与报错截图测试 AI 看图诊断
+                        绘唐 · 漫像工坊拉新教程与 Q&A 已就绪；可直接发文字，或粘贴/拖拽报错截图与操作录屏视频测试多模态 AI 诊断
                       </p>
                     </div>
                     <div className="flex flex-wrap justify-center gap-2 pt-1 max-w-xl">
@@ -967,7 +1130,7 @@ export function SimulatorThread({
               <div className="pointer-events-none absolute inset-3 hidden items-center justify-center rounded-2xl border-2 border-dashed border-[var(--brand)] bg-[var(--surface-card)]/90 backdrop-blur-xs group-data-[dragging=true]/drop:flex">
                 <div className="flex flex-col items-center gap-1.5 text-[var(--brand)]">
                   <ImagePlus className="h-7 w-7" />
-                  <span className="text-xs font-semibold">松开即可添加截图到对话</span>
+                  <span className="text-xs font-semibold">松开即可添加图片或视频到对话</span>
                 </div>
               </div>
 
@@ -992,7 +1155,7 @@ export function SimulatorThread({
                   <ComposerPrimitive.AddAttachment asChild>
                     <button
                       type="button"
-                      title="发送图片（也可直接 Ctrl+V 粘贴或拖拽截图）"
+                      title="发送图片或视频（也可直接 Ctrl+V 粘贴截图或拖拽文件）"
                       className="pressable inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-xl text-[var(--text-secondary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--brand)] cursor-pointer"
                     >
                       <ImagePlus className="h-4 w-4" />
@@ -1003,7 +1166,7 @@ export function SimulatorThread({
                     rows={1}
                     autoFocus
                     addAttachmentOnPaste
-                    placeholder={`以「${client.nickname}」身份提问，或直接 Ctrl+V 粘贴截图…`}
+                    placeholder={`以「${client.nickname}」身份提问，或粘贴/拖拽截图与视频…`}
                     className="max-h-36 min-h-[36px] flex-1 resize-none bg-transparent px-1.5 py-1.5 text-[13px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
                   />
 
@@ -1038,23 +1201,33 @@ export function SimulatorThread({
         </ComposerPrimitive.AttachmentDropzone>
       </AssistantRuntimeProvider>
 
-      {/* Full-size Image Lightbox */}
-      <Dialog open={Boolean(previewImage)} onOpenChange={open => !open && setPreviewImage(null)}>
+      {/* Full-size Image & Video Lightbox */}
+      <Dialog open={Boolean(previewMedia)} onOpenChange={open => !open && setPreviewMedia(null)}>
         <DialogContent className="max-w-3xl p-3">
           <DialogTitle className="truncate pr-8 text-xs font-medium text-[var(--text-secondary)]">
-            {previewImage?.name ?? '图片预览'}
+            {previewMedia?.name ?? (previewMedia?.kind === 'video' ? '视频播放' : '图片预览')}
           </DialogTitle>
-          {previewImage ? (
+          {previewMedia ? (
             <div className="mt-2 flex max-h-[78vh] items-center justify-center overflow-auto rounded-xl bg-[var(--surface-canvas)] p-2">
-              <img
-                src={previewImage.url}
-                alt={previewImage.name}
-                className="max-h-[74vh] max-w-full rounded-lg object-contain"
-              />
+              {previewMedia.kind === 'video' ? (
+                <video
+                  src={previewMedia.url}
+                  controls
+                  autoPlay
+                  playsInline
+                  className="max-h-[74vh] max-w-full rounded-lg bg-black"
+                />
+              ) : (
+                <img
+                  src={previewMedia.url}
+                  alt={previewMedia.name}
+                  className="max-h-[74vh] max-w-full rounded-lg object-contain"
+                />
+              )}
             </div>
           ) : null}
         </DialogContent>
       </Dialog>
-    </ImagePreviewContext.Provider>
+    </MediaPreviewContext.Provider>
   );
 }

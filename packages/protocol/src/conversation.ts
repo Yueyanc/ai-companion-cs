@@ -20,11 +20,17 @@ export const CitationRefSchema = z.object({
 });
 export type CitationRef = z.infer<typeof CitationRefSchema>;
 
+export const MessageAttachmentKindSchema = z.enum(['image', 'video']);
+export type MessageAttachmentKind = z.infer<typeof MessageAttachmentKindSchema>;
+
 export const MessageAttachmentSchema = z.object({
-  kind: z.literal('image').default('image'),
+  kind: MessageAttachmentKindSchema.default('image'),
   url: z.string().min(1),
   mediaType: z.string().default('image/jpeg'),
-  filename: z.string().default('image.jpg')
+  filename: z.string().default('attachment'),
+  posterUrl: z.string().optional(),
+  durationSec: z.number().nonnegative().optional(),
+  sizeBytes: z.number().int().nonnegative().optional()
 });
 export type MessageAttachment = z.infer<typeof MessageAttachmentSchema>;
 
@@ -71,7 +77,7 @@ export const SimulatorSendInputSchema = z
     attachments: z.array(MessageAttachmentSchema).max(6).default([])
   })
   .refine(d => d.content.length > 0 || d.attachments.length > 0, {
-    message: '请输入客户消息或上传图片'
+    message: '请输入客户消息或上传图片/视频'
   });
 export type SimulatorSendInput = z.infer<typeof SimulatorSendInputSchema>;
 

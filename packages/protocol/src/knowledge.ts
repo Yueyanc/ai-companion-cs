@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { MessageAttachmentSchema } from './conversation.js';
 
 export const KnowledgeSourceTypeSchema = z.enum([
   'feishu_wiki',
@@ -172,6 +173,17 @@ export type QaStatus = z.infer<typeof QaStatusSchema>;
 export const QaRiskLevelSchema = z.enum(['low', 'medium', 'high']);
 export type QaRiskLevel = z.infer<typeof QaRiskLevelSchema>;
 
+export const QaSourceEvidenceSchema = z.object({
+  messageId: z.string().default(''),
+  senderName: z.string().default(''),
+  sentAt: z.string().nullable().default(null),
+  content: z.string(),
+  chatId: z.string().optional(),
+  chatName: z.string().optional(),
+  attachments: z.array(MessageAttachmentSchema).default([])
+});
+export type QaSourceEvidence = z.infer<typeof QaSourceEvidenceSchema>;
+
 export const QaEntrySchema = z.object({
   id: z.string(),
   question: z.string(),
@@ -188,6 +200,8 @@ export const QaEntrySchema = z.object({
   expiresAt: z.string().nullable().default(null),
   supersedesQaId: z.string().nullable().default(null),
   curatedReason: z.string().default(''),
+  sourceOccurredAt: z.string().nullable().default(null),
+  sourceEvidence: z.array(QaSourceEvidenceSchema).default([]),
   createdAt: z.string(),
   updatedAt: z.string()
 });
@@ -207,7 +221,9 @@ export const CreateQaInputSchema = z.object({
   autoManaged: z.boolean().optional(),
   expiresAt: z.string().nullable().optional(),
   supersedesQaId: z.string().nullable().optional(),
-  curatedReason: z.string().max(500).optional()
+  curatedReason: z.string().max(500).optional(),
+  sourceOccurredAt: z.string().nullable().optional(),
+  sourceEvidence: z.array(QaSourceEvidenceSchema).max(20).optional()
 });
 export type CreateQaInput = z.infer<typeof CreateQaInputSchema>;
 
@@ -222,7 +238,9 @@ export const UpdateQaInputSchema = z.object({
   autoManaged: z.boolean().optional(),
   expiresAt: z.string().nullable().optional(),
   curatedReason: z.string().max(500).optional(),
-  sanitizationNotes: z.string().max(500).optional()
+  sanitizationNotes: z.string().max(500).optional(),
+  sourceOccurredAt: z.string().nullable().optional(),
+  sourceEvidence: z.array(QaSourceEvidenceSchema).max(20).optional()
 });
 export type UpdateQaInput = z.infer<typeof UpdateQaInputSchema>;
 
@@ -278,7 +296,9 @@ export const QaSnapshotSchema = z.object({
   expiresAt: z.string().nullable().default(null),
   supersedesQaId: z.string().nullable().default(null),
   curatedReason: z.string().default(''),
-  sanitizationNotes: z.string().default('')
+  sanitizationNotes: z.string().default(''),
+  sourceOccurredAt: z.string().nullable().default(null),
+  sourceEvidence: z.array(QaSourceEvidenceSchema).default([])
 });
 export type QaSnapshot = z.infer<typeof QaSnapshotSchema>;
 
@@ -331,6 +351,41 @@ export const FeishuChatGroupItemSchema = z.object({
 });
 export type FeishuChatGroupItem = z.infer<typeof FeishuChatGroupItemSchema>;
 
+export const FeishuChatBackfillModeSchema = z.enum(['since_date', 'full']);
+export type FeishuChatBackfillMode = z.infer<typeof FeishuChatBackfillModeSchema>;
+
+export const FeishuChatBackfillInputSchema = z.object({
+  mode: FeishuChatBackfillModeSchema.default('since_date'),
+  sinceDate: z.string().trim().max(64).optional(),
+  untilDate: z.string().trim().max(64).optional(),
+  maxMessages: z.number().int().min(20).max(3000).default(500),
+  batchSize: z.number().int().min(15).max(80).default(45)
+});
+export type FeishuChatBackfillInput = z.infer<typeof FeishuChatBackfillInputSchema>;
+
+export const FeishuChatBackfillStatusSchema = z.object({
+  running: z.boolean(),
+  sourceId: z.string().nullable().default(null),
+  sourceName: z.string().default(''),
+  mode: FeishuChatBackfillModeSchema.default('since_date'),
+  sinceDate: z.string().nullable().default(null),
+  phase: z.enum(['idle', 'fetching', 'curating', 'completed', 'failed', 'cancelled']).default('idle'),
+  fetchedMessages: z.number().int().min(0).default(0),
+  totalBatches: z.number().int().min(0).default(0),
+  processedBatches: z.number().int().min(0).default(0),
+  added: z.number().int().min(0).default(0),
+  updated: z.number().int().min(0).default(0),
+  superseded: z.number().int().min(0).default(0),
+  drafted: z.number().int().min(0).default(0),
+  ignored: z.number().int().min(0).default(0),
+  notifiedFeishu: z.boolean().default(false),
+  startedAt: z.string().nullable().default(null),
+  finishedAt: z.string().nullable().default(null),
+  lastError: z.string().default(''),
+  summary: z.string().default('')
+});
+export type FeishuChatBackfillStatus = z.infer<typeof FeishuChatBackfillStatusSchema>;
+
 export const QaHitSchema = z.object({
   id: z.string(),
   question: z.string(),
@@ -347,6 +402,36 @@ export const HybridSearchInputSchema = z.object({
 });
 export type HybridSearchInput = z.infer<typeof HybridSearchInputSchema>;
 
+export const FeishuQrScopePresetSchema = z.enum(['docs_and_groups', 'docs_only', 'groups_only']);
+export type FeishuQrScopePreset = z.infer<typeof FeishuQrScopePresetSchema>;
+
+export const StartFeishuQrAuthInputSchema = z.object({
+  scopePreset: FeishuQrScopePresetSchema.optional().default('docs_and_groups')
+});
+export type StartFeishuQrAuthInput = z.infer<typeof StartFeishuQrAuthInputSchema>;
+
+export const SwitchFeishuAccountInputSchema = z.object({
+  accountId: z.string().trim().min(1, '请选择要切换的飞书账号').max(120)
+});
+export type SwitchFeishuAccountInput = z.infer<typeof SwitchFeishuAccountInputSchema>;
+
+export const FeishuAccountSummarySchema = z.object({
+  id: z.string(),
+  driver: z.enum(['openapi', 'lark-cli']),
+  openId: z.string().default(''),
+  userName: z.string().default(''),
+  avatarUrl: z.string().default(''),
+  profile: z.string().default(''),
+  active: z.boolean().default(false),
+  valid: z.boolean().default(true),
+  hasDocsScopes: z.boolean().default(false),
+  hasGroupMsgScope: z.boolean().default(false),
+  scopesCount: z.number().int().min(0).default(0),
+  expiresAt: z.string().nullable().default(null),
+  authorizedAt: z.string().nullable().default(null)
+});
+export type FeishuAccountSummary = z.infer<typeof FeishuAccountSummarySchema>;
+
 export const FeishuAuthStatusSchema = z.object({
   driver: z.enum(['openapi', 'lark-cli', 'disabled']),
   connected: z.boolean(),
@@ -356,6 +441,10 @@ export const FeishuAuthStatusSchema = z.object({
   grantedScopes: z.array(z.string()).default([]),
   hasDocsScopes: z.boolean().default(false),
   hasImScopes: z.boolean().default(false),
+  hasGroupMsgScope: z.boolean().default(false),
+  activeAccountId: z.string().nullable().default(null),
+  supportsMultiAccount: z.boolean().default(false),
+  accounts: z.array(FeishuAccountSummarySchema).default([]),
   error: z.string().default('')
 });
 export type FeishuAuthStatus = z.infer<typeof FeishuAuthStatusSchema>;

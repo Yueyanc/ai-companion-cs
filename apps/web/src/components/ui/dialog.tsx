@@ -9,16 +9,25 @@ export const DialogClose = DialogPrimitive.Close;
 
 export function DialogContent({
   className,
+  overlayClassName,
   children,
   hideClose = false,
   ...props
-}: ComponentPropsWithoutRef<typeof DialogPrimitive.Content> & { hideClose?: boolean }) {
+}: ComponentPropsWithoutRef<typeof DialogPrimitive.Content> & {
+  hideClose?: boolean;
+  overlayClassName?: string;
+}) {
   return (
     <DialogPrimitive.Portal>
-      <DialogPrimitive.Overlay className="ui-overlay fixed inset-0 z-50 bg-stone-950/35 backdrop-blur-[2px] dark:bg-black/60" />
+      <DialogPrimitive.Overlay
+        className={cn(
+          'ui-overlay fixed inset-0 z-50 bg-stone-950/35 backdrop-blur-[2px] dark:bg-black/60',
+          overlayClassName
+        )}
+      />
       <DialogPrimitive.Content
         className={cn(
-          'ui-dialog fixed left-1/2 top-1/2 z-50 w-[calc(100vw-2rem)] max-w-lg -translate-x-1/2 -translate-y-1/2 rounded-2xl border border-[var(--border-strong)] bg-[var(--surface-card)] p-5 shadow-[var(--shadow-md)] focus:outline-none',
+          'ui-dialog fixed left-1/2 top-1/2 z-50 w-[calc(100vw-2rem)] max-w-lg max-h-[calc(100dvh-2.5rem)] overflow-y-auto -translate-x-1/2 -translate-y-1/2 rounded-2xl border border-[var(--border-strong)] bg-[var(--surface-card)] p-5 shadow-[var(--shadow-md)] focus:outline-none',
           className
         )}
         {...props}

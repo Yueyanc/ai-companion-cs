@@ -15,6 +15,8 @@ import {
   type CreateManualDocInput,
   type CreateQaInput,
   type FeishuBulkDocSyncStatus,
+  type FeishuChatBackfillInput,
+  type FeishuChatBackfillStatus,
   type FeishuChatGroupItem,
   type IngestQaTranscriptInput,
   type KnowledgeDoc,
@@ -25,6 +27,7 @@ import {
   type QaCurationSourceKind,
   type QaEntry,
   type QaSnapshot,
+  type QaSourceEvidence,
   type ReembedDocsResult,
   type UpdateKnowledgeDocInput,
   type UpdateQaAutopilotConfigInput,
@@ -32,10 +35,24 @@ import {
 } from '@companion/protocol';
 import type { AgentTurnOutput, CompanionAgent, HandoffNotifier } from '../ai/companion-agent.js';
 import type { EmbeddingAndRerankClient } from '../ai/embedding-rerank.js';
-import type { FeishuSyncClient } from '../channels/feishu-sync-client.js';
-import type { ExtractedQaCandidate, QaDistiller } from '../channels/qa-distiller.js';
+import type {
+  FeishuSyncClient,
+  FetchedFeishuChatMessage
+} from '../channels/feishu-sync-client.js';
+import {
+  computeAnchoredExpiresAt,
+  isTimestampExpired,
+  type ExtractedQaCandidate,
+  type QaDistiller,
+  type SourceChatMessage
+} from '../channels/qa-distiller.js';
 import type { WeComMessageDebouncer } from '../channels/wecom-debouncer.js';
-import type { WeComCallbackEvent, WeComKfClient } from '../channels/wecom-kf-client.js';
+import type {
+  WeComCallbackEvent,
+  WeComKfClient,
+  WeComSyncedMessage
+} from '../channels/wecom-kf-client.js';
+import type { MediaStore } from './media-store.js';
 
 export interface ProcessTurnResult {
   client: Client;
@@ -63,8 +80,48 @@ function toQaSnapshot(entry: QaEntry): QaSnapshot {
     expiresAt: entry.expiresAt,
     supersedesQaId: entry.supersedesQaId,
     curatedReason: entry.curatedReason,
-    sanitizationNotes: entry.sanitizationNotes
+    sanitizationNotes: entry.sanitizationNotes,
+    sourceOccurredAt: entry.sourceOccurredAt,
+    sourceEvidence: entry.sourceEvidence
   };
+}
+
+function pickNewerIso(a: string | null | undefined, b: string | null | undefined): string | null {
+  const msA = a ? Date.parse(a) : NaN;
+  const msB = b ? Date.parse(b) : NaN;
+  if (Number.isFinite(msA) && Number.isFinite(msB)) {
+    return msB >= msA ? new Date(msB).toISOString() : new Date(msA).toISOString();
+  }
+  if (Number.isFinite(msB)) return new Date(msB).toISOString();
+  if (Number.isFinite(msA)) return new Date(msA).toISOString();
+  return null;
+}
+
+function mergeSourceEvidence(
+  existing: QaSourceEvidence[],
+  incoming: QaSourceEvidence[]
+): QaSourceEvidence[] {
+  const seen = new Set<string>();
+  const combined: QaSourceEvidence[] = [];
+  for (const item of [...existing, ...incoming]) {
+    if (!item.content.trim()) continue;
+    const key = item.messageId
+      ? `id:${item.messageId}`
+      : `txt:${item.sentAt ?? ''}|${item.content.slice(0, 120)}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    combined.push(item);
+  }
+  combined.sort((a, b) => {
+    const msA = a.sentAt ? Date.parse(a.sentAt) : 0;
+    const msB = b.sentAt ? Date.parse(b.sentAt) : 0;
+    return (Number.isFinite(msA) ? msA : 0) - (Number.isFinite(msB) ? msB : 0);
+  });
+  return combined.slice(-12);
+}
+
+function sanitizeMediaIdSegment(raw: string): string {
+  return raw.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 40);
 }
 
 function buildRunSummary(counts: {
@@ -102,6 +159,28 @@ export class CompanionOrchestrator implements HandoffNotifier {
     defaultFolderId: null,
     defaultTags: []
   };
+  private chatBackfillAbort = false;
+  private chatBackfillStatus: FeishuChatBackfillStatus = {
+    running: false,
+    sourceId: null,
+    sourceName: '',
+    mode: 'since_date',
+    sinceDate: null,
+    phase: 'idle',
+    fetchedMessages: 0,
+    totalBatches: 0,
+    processedBatches: 0,
+    added: 0,
+    updated: 0,
+    superseded: 0,
+    drafted: 0,
+    ignored: 0,
+    notifiedFeishu: false,
+    startedAt: null,
+    finishedAt: null,
+    lastError: '',
+    summary: ''
+  };
 
   constructor(
     private readonly knowledgeRepo: KnowledgeRepository,
@@ -113,8 +192,117 @@ export class CompanionOrchestrator implements HandoffNotifier {
     private readonly qaDistiller: QaDistiller,
     private readonly wecomClient: WeComKfClient,
     private readonly getAgent: () => CompanionAgent,
-    private readonly getDefaultOpenKfId: () => string
+    private readonly getDefaultOpenKfId: () => string,
+    private readonly mediaStore?: MediaStore
   ) {}
+
+  /**
+   * Downloads image/video attachments referenced in Feishu group chat messages, stores them
+   * locally in MediaStore, and uses the multimodal LLM to extract actionable rules/notices/steps
+   * from screenshots & screen-recording videos so autonomous Q&A sees visual context + keeps
+   * original visual provenance in `sourceEvidence`.
+   */
+  private async enrichFeishuChatMediaMessages(
+    messages: FetchedFeishuChatMessage[],
+    chatMeta: { chatId?: string; chatName?: string } = {},
+    maxMediaDownloads = 20
+  ): Promise<SourceChatMessage[]> {
+    const out: SourceChatMessage[] = [];
+    let downloadedCount = 0;
+
+    for (const msg of messages) {
+      const refs = msg.mediaRefs ?? [];
+      if (!this.mediaStore || refs.length === 0 || downloadedCount >= maxMediaDownloads) {
+        out.push({
+          messageId: msg.messageId,
+          senderName: msg.senderName,
+          sentAt: msg.sentAt,
+          content: msg.content,
+          chatId: chatMeta.chatId,
+          chatName: chatMeta.chatName
+        });
+        continue;
+      }
+
+      const attachments: MessageAttachment[] = [];
+      for (const ref of refs.slice(0, 3)) {
+        if (downloadedCount >= maxMediaDownloads) break;
+        const cacheId = `fs_im_${sanitizeMediaIdSegment(msg.messageId.slice(-18))}_${sanitizeMediaIdSegment(ref.fileKey.slice(-24))}`;
+        try {
+          let entry = await this.mediaStore.getById(cacheId);
+          if (!entry) {
+            const downloaded = await this.feishuClient.downloadChatMessageResource({
+              messageId: msg.messageId,
+              fileKey: ref.fileKey,
+              resourceType: ref.resourceType
+            });
+            entry = await this.mediaStore.saveBuffer({
+              buffer: downloaded.buffer,
+              mediaType: downloaded.contentType,
+              filename: ref.filename || downloaded.filename,
+              fixedId: cacheId
+            });
+            downloadedCount += 1;
+          }
+          attachments.push(this.mediaStore.toAttachment(entry));
+        } catch {
+          // Non-fatal: keep text content if a single Feishu resource expired or lacks scope
+        }
+      }
+
+      let content = msg.content;
+      if (attachments.length > 0 && this.qaDistiller.isLlmConfigured()) {
+        const visualSummary = await this.qaDistiller
+          .analyzeMediaForChatMessage(this.mediaStore, attachments, msg.content)
+          .catch(() => '');
+        if (visualSummary.trim()) {
+          content = content.trim()
+            ? `${content.trim()}\n[群图片/视频识别内容] ${visualSummary.trim()}`
+            : `[群图片/视频识别内容] ${visualSummary.trim()}`;
+        }
+      }
+
+      out.push({
+        messageId: msg.messageId,
+        senderName: msg.senderName,
+        sentAt: msg.sentAt,
+        content,
+        chatId: chatMeta.chatId,
+        chatName: chatMeta.chatName,
+        attachments
+      });
+    }
+
+    return out;
+  }
+
+  private async downloadWeComSyncedMedia(item: WeComSyncedMessage): Promise<MessageAttachment[]> {
+    if (!this.mediaStore) return [];
+    const mediaId =
+      item.msgtype === 'image'
+        ? item.image?.media_id?.trim()
+        : item.msgtype === 'video'
+          ? item.video?.media_id?.trim()
+          : '';
+    if (!mediaId) return [];
+
+    const cacheId = `wc_${sanitizeMediaIdSegment(item.msgid.slice(-32))}`;
+    try {
+      let entry = await this.mediaStore.getById(cacheId);
+      if (!entry) {
+        const downloaded = await this.wecomClient.downloadMedia(mediaId);
+        entry = await this.mediaStore.saveBuffer({
+          buffer: downloaded.buffer,
+          mediaType: downloaded.contentType,
+          filename: downloaded.filename,
+          fixedId: cacheId
+        });
+      }
+      return [this.mediaStore.toAttachment(entry)];
+    } catch {
+      return [];
+    }
+  }
 
   attachDebouncer(debouncer: WeComMessageDebouncer): void {
     this.debouncer = debouncer;
@@ -214,6 +402,7 @@ export class CompanionOrchestrator implements HandoffNotifier {
   async syncKnowledgeSource(sourceId: string): Promise<{
     syncedDocs: number;
     draftedQas: number;
+    curation?: QaCurationRunResult;
     error?: string;
   }> {
     const source = await this.knowledgeRepo.getSourceById(sourceId);
@@ -221,27 +410,51 @@ export class CompanionOrchestrator implements HandoffNotifier {
 
     try {
       if (source.sourceType === 'feishu_chat') {
-        const messages = await this.feishuClient.listGroupChatMessages(
-          source.externalRef,
-          source.syncCursor,
-          40
-        );
-        const drafts = await this.qaDistiller.distillChatToDraftQas({
-          messages,
-          scopeTag: source.scopeTag,
+        const nextSince =
+          source.syncCursor && Number.isFinite(Date.parse(source.syncCursor))
+            ? new Date(Date.parse(source.syncCursor) + 1000).toISOString()
+            : source.syncCursor;
+        const messages = await this.feishuClient.listGroupChatMessagesPaginated({
+          chatId: source.externalRef,
+          sinceIso: nextSince,
+          maxMessages: 200
+        });
+        const enrichedMessages =
+          messages.length > 0
+            ? await this.enrichFeishuChatMediaMessages(
+                messages,
+                { chatId: source.externalRef, chatName: source.name },
+                20
+              )
+            : [];
+        const tags = (await this.knowledgeRepo.listTags()).map(t => t.name);
+        const candidates =
+          enrichedMessages.length > 0
+            ? await this.qaDistiller.extractCandidatesFromTranscript({
+                messages: enrichedMessages,
+                transcript: this.qaDistiller.formatFeishuMessages(enrichedMessages, 120),
+                defaultScopeTag: source.scopeTag || '通用',
+                availableTags: tags,
+                sourceLabel: `飞书群 · ${source.name}`
+              })
+            : [];
+        const curation = await this.curateCandidates({
+          candidates,
+          sourceKind: 'feishu_chat',
           sourceLabel: `飞书群 · ${source.name}`,
           sourceRef: source.externalRef
         });
-        for (const draft of drafts) {
-          await this.createQa(draft);
-        }
         const latestSent = messages[messages.length - 1]?.sentAt ?? source.syncCursor;
         await this.knowledgeRepo.updateSourceSyncState(source.id, {
           syncCursor: latestSent,
           lastError: '',
           touchSynced: true
         });
-        return { syncedDocs: 0, draftedQas: drafts.length };
+        return {
+          syncedDocs: 0,
+          draftedQas: curation.drafted,
+          curation
+        };
       }
 
       if (source.sourceType === 'feishu_doc') {
@@ -258,7 +471,7 @@ export class CompanionOrchestrator implements HandoffNotifier {
           source.folderId ?? (await this.knowledgeRepo.ensureUncategorizedFolder());
         const specs = chunkMarkdownWithBreadcrumbs(fetched.title, fetched.contentMarkdown);
         const embeddings = await this.embedder.embedBatch(specs.map(s => s.content));
-        await this.knowledgeRepo.upsertDocWithChunks({
+        const savedDoc = await this.knowledgeRepo.upsertDocWithChunks({
           sourceId: source.id,
           folderId: defaultFolderId,
           docToken: fetched.docToken,
@@ -273,6 +486,7 @@ export class CompanionOrchestrator implements HandoffNotifier {
           contentMarkdown: fetched.contentMarkdown,
           chunks: specs.map((s, idx) => ({ ...s, embedding: embeddings[idx]! }))
         });
+        await this.reconcileDocConflictsIfEnabled(savedDoc).catch(() => {});
         await this.knowledgeRepo.updateSourceSyncState(source.id, {
           lastError: '',
           touchSynced: true
@@ -294,7 +508,7 @@ export class CompanionOrchestrator implements HandoffNotifier {
           if (existingDoc?.archived) continue;
           const specs = chunkMarkdownWithBreadcrumbs(fetched.title, fetched.contentMarkdown);
           const embeddings = await this.embedder.embedBatch(specs.map(s => s.content));
-          await this.knowledgeRepo.upsertDocWithChunks({
+          const savedDoc = await this.knowledgeRepo.upsertDocWithChunks({
             sourceId: source.id,
             folderId: defaultFolderId,
             docToken: fetched.docToken,
@@ -309,6 +523,7 @@ export class CompanionOrchestrator implements HandoffNotifier {
             contentMarkdown: fetched.contentMarkdown,
             chunks: specs.map((s, idx) => ({ ...s, embedding: embeddings[idx]! }))
           });
+          await this.reconcileDocConflictsIfEnabled(savedDoc).catch(() => {});
           syncedDocs += 1;
         }
         await this.knowledgeRepo.updateSourceSyncState(source.id, {
@@ -511,9 +726,17 @@ export class CompanionOrchestrator implements HandoffNotifier {
   }
 
   async syncAllEnabledSources(): Promise<void> {
+    const autopilot = await this.getQaAutopilotConfig();
+    if (autopilot.enabled && autopilot.autoExpireEnabled) {
+      await this.sweepExpiredQa().catch(() => {});
+    }
+
     const sources = await this.knowledgeRepo.listSources();
     for (const src of sources) {
       if (!src.enabled || src.sourceType === 'manual') continue;
+      if (src.sourceType === 'feishu_chat' && (!autopilot.enabled || !autopilot.autoSyncFeishuChats)) {
+        continue;
+      }
       await this.syncKnowledgeSource(src.id).catch(() => {});
     }
 
@@ -551,6 +774,951 @@ export class CompanionOrchestrator implements HandoffNotifier {
         )
       : undefined;
     return this.knowledgeRepo.updateQa(id, patch, nextEmbedding);
+  }
+
+  // ==================== AUTONOMOUS AI Q&A KNOWLEDGE AUTOPILOT ====================
+
+  async getQaAutopilotConfig(): Promise<QaAutopilotConfig> {
+    const raw = await this.followupRepo.getCursor(QA_AUTOPILOT_CONFIG_KEY);
+    if (!raw) return QaAutopilotConfigSchema.parse({});
+    try {
+      const parsed = QaAutopilotConfigSchema.safeParse(JSON.parse(raw));
+      return parsed.success ? parsed.data : QaAutopilotConfigSchema.parse({});
+    } catch {
+      return QaAutopilotConfigSchema.parse({});
+    }
+  }
+
+  async updateQaAutopilotConfig(
+    patch: UpdateQaAutopilotConfigInput
+  ): Promise<QaAutopilotConfig> {
+    const current = await this.getQaAutopilotConfig();
+    const next = QaAutopilotConfigSchema.parse({ ...current, ...patch });
+    await this.followupRepo.setCursor(QA_AUTOPILOT_CONFIG_KEY, JSON.stringify(next));
+    return next;
+  }
+
+  async listFeishuGroupChats(query = ''): Promise<FeishuChatGroupItem[]> {
+    const [chats, sources] = await Promise.all([
+      this.feishuClient.listGroupChats(query, 50),
+      this.knowledgeRepo.listSources()
+    ]);
+    const chatSources = new Map<string, string>();
+    for (const s of sources) {
+      if (s.sourceType === 'feishu_chat') {
+        chatSources.set(s.externalRef.trim(), s.id);
+      }
+    }
+    return chats.map(c => ({
+      ...c,
+      alreadyBound: chatSources.has(c.chatId),
+      boundSourceId: chatSources.get(c.chatId) ?? null
+    }));
+  }
+
+  /**
+   * Core autonomous curation pipeline:
+   * - Filters low-confidence candidates
+   * - Semantically compares each candidate with top-5 active Q&As
+   * - Executes `ignore` / `add` / `update` / `supersede` under the active autopilot policy
+   * - Writes full before/after snapshots to `qa_curation_events` for 1-click rollback
+   * - Broadcasts concise Feishu alert for high-risk or superseding auto-changes
+   */
+  async curateCandidates(params: {
+    candidates: ExtractedQaCandidate[];
+    sourceKind: QaCurationSourceKind;
+    sourceLabel: string;
+    sourceRef?: string | null;
+    skipFeishuAlert?: boolean;
+  }): Promise<QaCurationRunResult> {
+    const config = await this.getQaAutopilotConfig();
+    let added = 0;
+    let updated = 0;
+    let superseded = 0;
+    let drafted = 0;
+    let ignored = 0;
+    const events: QaCurationEvent[] = [];
+
+    for (const candidate of params.candidates) {
+      if (candidate.confidence < config.minConfidence) {
+        ignored += 1;
+        continue;
+      }
+
+      const embedText = [candidate.question, ...candidate.altQuestions, candidate.answer].join('\n');
+      const embedding = await this.embedder.embedOne(embedText);
+      const existingSimilar = await this.knowledgeRepo.searchSimilarQaForCuration({
+        query: `${candidate.question} ${candidate.answer.slice(0, 120)}`,
+        queryEmbedding: embedding,
+        limit: 5
+      });
+
+      const decision = await this.qaDistiller.decideCurationAction({
+        candidate,
+        existingSimilar
+      });
+
+      if (decision.action === 'ignore') {
+        ignored += 1;
+        continue;
+      }
+
+      const shouldAutoPublish =
+        config.mode === 'full_auto' || candidate.riskLevel !== 'high';
+      const targetStatus = shouldAutoPublish ? 'approved' : 'draft';
+      const expiresAt =
+        candidate.expiresAt ??
+        computeAnchoredExpiresAt({
+          validUntil: null,
+          ttlHours: candidate.ttlHours,
+          sourceOccurredAt: candidate.sourceOccurredAt,
+          combinedText: `${candidate.question}\n${candidate.answer}`
+        });
+
+      // Strict temporal gate: never publish an already-expired historical transient notice
+      if (isTimestampExpired(expiresAt)) {
+        ignored += 1;
+        continue;
+      }
+
+      if (decision.action === 'update' && decision.targetQaId) {
+        const target = await this.knowledgeRepo.getQaById(decision.targetQaId);
+        if (target) {
+          const beforeSnap = toQaSnapshot(target);
+          const mergedQuestion = decision.mergedQuestion || target.question;
+          const mergedAlt = decision.mergedAltQuestions ?? target.altQuestions;
+          const mergedAnswer = decision.mergedAnswer || candidate.answer;
+          const mergedScope = decision.mergedScopeTag || target.scopeTag;
+          const mergedOccurredAt = pickNewerIso(target.sourceOccurredAt, candidate.sourceOccurredAt);
+          const mergedEvidence = mergeSourceEvidence(target.sourceEvidence, candidate.sourceEvidence);
+          const mergedEmbed = await this.embedder.embedOne(
+            [mergedQuestion, ...mergedAlt, mergedAnswer].join('\n')
+          );
+          const nextQa = await this.knowledgeRepo.updateQa(
+            target.id,
+            {
+              question: mergedQuestion,
+              altQuestions: mergedAlt,
+              answer: mergedAnswer,
+              scopeTag: mergedScope,
+              status: target.status === 'approved' ? 'approved' : targetStatus,
+              riskLevel: candidate.riskLevel,
+              confidence: candidate.confidence,
+              autoManaged: true,
+              expiresAt: expiresAt ?? target.expiresAt,
+              sourceOccurredAt: mergedOccurredAt,
+              sourceEvidence: mergedEvidence,
+              curatedReason: decision.reason,
+              sanitizationNotes: candidate.sanitizationNotes
+            },
+            mergedEmbed
+          );
+          if (nextQa) {
+            updated += 1;
+            const ev = await this.knowledgeRepo.recordCurationEvent({
+              action: 'update',
+              sourceKind: params.sourceKind,
+              sourceLabel: params.sourceLabel,
+              qaId: nextQa.id,
+              previousQaId: target.id,
+              riskLevel: candidate.riskLevel,
+              summary: `自动合并补充：${nextQa.question}`,
+              reason: decision.reason,
+              beforeSnapshot: beforeSnap,
+              afterSnapshot: toQaSnapshot(nextQa)
+            });
+            events.push(ev);
+          }
+          continue;
+        }
+      }
+
+      if (decision.action === 'supersede' && decision.targetQaId) {
+        const oldTarget = await this.knowledgeRepo.getQaById(decision.targetQaId);
+        if (oldTarget) {
+          // Chronological invariant: older historical info must NEVER overwrite a newer rule
+          const candMs = candidate.sourceOccurredAt ? Date.parse(candidate.sourceOccurredAt) : NaN;
+          const oldMs = oldTarget.sourceOccurredAt ? Date.parse(oldTarget.sourceOccurredAt) : NaN;
+          if (Number.isFinite(candMs) && Number.isFinite(oldMs) && candMs < oldMs) {
+            ignored += 1;
+            continue;
+          }
+
+          const beforeSnap = toQaSnapshot(oldTarget);
+          if (targetStatus === 'approved') {
+            await this.knowledgeRepo.updateQa(oldTarget.id, {
+              status: 'archived',
+              curatedReason: `已被新规则覆盖：${decision.reason}`
+            });
+          }
+          const created = await this.knowledgeRepo.createQa(
+            {
+              question: candidate.question,
+              altQuestions: candidate.altQuestions,
+              answer: candidate.answer,
+              scopeTag: candidate.scopeTag || oldTarget.scopeTag,
+              status: targetStatus,
+              sourceFeishuRef: params.sourceRef ?? null,
+              sourceLabel: params.sourceLabel,
+              sanitizationNotes: candidate.sanitizationNotes,
+              riskLevel: candidate.riskLevel,
+              confidence: candidate.confidence,
+              autoManaged: true,
+              expiresAt,
+              sourceOccurredAt: candidate.sourceOccurredAt,
+              sourceEvidence: candidate.sourceEvidence,
+              supersedesQaId: oldTarget.id,
+              curatedReason: decision.reason
+            },
+            embedding
+          );
+          if (targetStatus === 'approved') {
+            superseded += 1;
+          } else {
+            drafted += 1;
+          }
+          const ev = await this.knowledgeRepo.recordCurationEvent({
+            action: 'supersede',
+            sourceKind: params.sourceKind,
+            sourceLabel: params.sourceLabel,
+            qaId: created.id,
+            previousQaId: oldTarget.id,
+            riskLevel: candidate.riskLevel,
+            summary:
+              targetStatus === 'approved'
+                ? `覆盖旧规则并生效：${created.question}`
+                : `待确认规则变更：${created.question}`,
+            reason: decision.reason,
+            beforeSnapshot: beforeSnap,
+            afterSnapshot: toQaSnapshot(created)
+          });
+          events.push(ev);
+          continue;
+        }
+      }
+
+      // Default: ADD new standalone Q&A
+      const created = await this.knowledgeRepo.createQa(
+        {
+          question: candidate.question,
+          altQuestions: candidate.altQuestions,
+          answer: candidate.answer,
+          scopeTag: candidate.scopeTag || '通用',
+          status: targetStatus,
+          sourceFeishuRef: params.sourceRef ?? null,
+          sourceLabel: params.sourceLabel,
+          sanitizationNotes: candidate.sanitizationNotes,
+          riskLevel: candidate.riskLevel,
+          confidence: candidate.confidence,
+          autoManaged: true,
+          expiresAt,
+          sourceOccurredAt: candidate.sourceOccurredAt,
+          sourceEvidence: candidate.sourceEvidence,
+          supersedesQaId: null,
+          curatedReason: decision.reason
+        },
+        embedding
+      );
+      if (targetStatus === 'approved') {
+        added += 1;
+      } else {
+        drafted += 1;
+      }
+      const ev = await this.knowledgeRepo.recordCurationEvent({
+        action: 'add',
+        sourceKind: params.sourceKind,
+        sourceLabel: params.sourceLabel,
+        qaId: created.id,
+        previousQaId: null,
+        riskLevel: candidate.riskLevel,
+        summary:
+          targetStatus === 'approved'
+            ? `自动新增生效：${created.question}`
+            : `待确认高敏草稿：${created.question}`,
+        reason: decision.reason,
+        beforeSnapshot: null,
+        afterSnapshot: toQaSnapshot(created)
+      });
+      events.push(ev);
+    }
+
+    // Feishu ops broadcast for high-risk / superseding updates (or all auto-updates when opted in)
+    let notifiedFeishu = false;
+    const eventsToNotify = params.skipFeishuAlert
+      ? []
+      : events.filter(ev => {
+          if (config.notifyFeishuOnAllAuto) return true;
+          if (config.notifyFeishuOnHighRisk && (ev.riskLevel === 'high' || ev.action === 'supersede')) {
+            return true;
+          }
+          return false;
+        });
+
+    if (eventsToNotify.length > 0) {
+      const actionLabelMap: Record<QaCurationEvent['action'], string> = {
+        add: '新增生效',
+        update: '合并补充',
+        supersede: '覆盖旧规则',
+        auto_expire: '到期下架',
+        rollback: '已回滚',
+        doc_conflict_archive: '文档冲突归档'
+      };
+      const lines = [
+        `🤖【AI 知识管家自动更新播报】`,
+        `来源：${params.sourceLabel}（${config.mode === 'full_auto' ? '全自动生效模式' : '高敏守门模式'}）`,
+        ...eventsToNotify.slice(0, 6).map(ev => {
+          const riskBadge = ev.riskLevel === 'high' ? '·高敏感' : '';
+          return `• [${actionLabelMap[ev.action]}${riskBadge}] ${ev.afterSnapshot?.question ?? ev.summary}\n  说明：${ev.reason || ev.summary}`;
+        }),
+        `如需撤回或调整，打开中控台「AI 自治 Q&A → AI 自治动态」即可一键回滚。`
+      ];
+      const alertRes = await this.feishuClient.sendOpsAlert(lines.join('\n')).catch(() => ({
+        ok: false
+      }));
+      if (alertRes.ok) {
+        notifiedFeishu = true;
+        await this.knowledgeRepo.markCurationEventsNotified(eventsToNotify.map(e => e.id));
+        for (const ev of eventsToNotify) ev.notifiedFeishu = true;
+      }
+    }
+
+    const summary = buildRunSummary({
+      added,
+      updated,
+      superseded,
+      drafted,
+      ignored,
+      expired: 0
+    });
+
+    return {
+      added,
+      updated,
+      superseded,
+      drafted,
+      ignored,
+      expired: 0,
+      notifiedFeishu,
+      events,
+      summary
+    };
+  }
+
+  /**
+   * Ingests any pasted WeChat/WeCom/Feishu chat log or ops note straight through the AI Curator.
+   */
+  async ingestQaTranscript(input: IngestQaTranscriptInput): Promise<QaCurationRunResult> {
+    const tags = (await this.knowledgeRepo.listTags()).map(t => t.name);
+    const sourceLabel = input.sourceLabel?.trim() || '聊天记录一键投喂';
+    const candidates = await this.qaDistiller.extractCandidatesFromTranscript({
+      transcript: input.transcript,
+      defaultScopeTag: input.scopeTag?.trim() || '通用',
+      availableTags: tags,
+      sourceLabel
+    });
+    if (candidates.length === 0) {
+      return {
+        added: 0,
+        updated: 0,
+        superseded: 0,
+        drafted: 0,
+        ignored: 0,
+        expired: 0,
+        notifiedFeishu: false,
+        events: [],
+        summary: 'AI 未在这段记录中发现可复用的有效问答（闲聊/个案已自动过滤）'
+      };
+    }
+    return this.curateCandidates({
+      candidates,
+      sourceKind: 'transcript_paste',
+      sourceLabel
+    });
+  }
+
+  /**
+   * Archives expired temporary notices (`expires_at <= NOW()`) and records rollbackable audit events.
+   */
+  async sweepExpiredQa(): Promise<{ expired: number; events: QaCurationEvent[] }> {
+    const archivedList = await this.knowledgeRepo.archiveExpiredQa();
+    const events: QaCurationEvent[] = [];
+    for (const qa of archivedList) {
+      const beforeSnap = toQaSnapshot(qa);
+      const afterSnap: QaSnapshot = { ...beforeSnap, status: 'archived' };
+      const ev = await this.knowledgeRepo.recordCurationEvent({
+        action: 'auto_expire',
+        sourceKind: 'scheduler',
+        sourceLabel: '时效到期自动巡检',
+        qaId: qa.id,
+        previousQaId: qa.id,
+        riskLevel: qa.riskLevel,
+        summary: `临时通知到期已自动下架：${qa.question}`,
+        reason: qa.expiresAt
+          ? `设定的生效截止时间（${qa.expiresAt.slice(0, 16).replace('T', ' ')}）已到`
+          : '临时有效期已结束',
+        beforeSnapshot: beforeSnap,
+        afterSnapshot: afterSnap
+      });
+      events.push(ev);
+    }
+    return { expired: archivedList.length, events };
+  }
+
+  /**
+   * Triggers immediate patrol: archives expired notices + syncs all enabled `feishu_chat` sources.
+   */
+  async syncAllFeishuChatsNow(): Promise<QaCurationRunResult> {
+    const expireRes = await this.sweepExpiredQa();
+    const sources = (await this.knowledgeRepo.listSources()).filter(
+      s => s.sourceType === 'feishu_chat' && s.enabled
+    );
+
+    let added = 0;
+    let updated = 0;
+    let superseded = 0;
+    let drafted = 0;
+    let ignored = 0;
+    let notifiedFeishu = false;
+    const events: QaCurationEvent[] = [...expireRes.events];
+
+    for (const src of sources) {
+      const res = await this.syncKnowledgeSource(src.id);
+      if (res.curation) {
+        added += res.curation.added;
+        updated += res.curation.updated;
+        superseded += res.curation.superseded;
+        drafted += res.curation.drafted;
+        ignored += res.curation.ignored;
+        notifiedFeishu = notifiedFeishu || res.curation.notifiedFeishu;
+        events.push(...res.curation.events);
+      }
+    }
+
+    return {
+      added,
+      updated,
+      superseded,
+      drafted,
+      ignored,
+      expired: expireRes.expired,
+      notifiedFeishu,
+      events,
+      summary: buildRunSummary({
+        added,
+        updated,
+        superseded,
+        drafted,
+        ignored,
+        expired: expireRes.expired
+      })
+    };
+  }
+
+  getFeishuChatBackfillStatus(): FeishuChatBackfillStatus {
+    return { ...this.chatBackfillStatus };
+  }
+
+  cancelFeishuChatBackfill(): { ok: boolean } {
+    if (!this.chatBackfillStatus.running) return { ok: false };
+    this.chatBackfillAbort = true;
+    return { ok: true };
+  }
+
+  /**
+   * Starts a non-blocking historical backfill (`full` or `since_date`) for a bound Feishu group.
+   * Fetches messages chronologically (oldest -> newest) with pagination and curates them in
+   * overlapping batches so newer announcements naturally supersede older rules.
+   */
+  async startFeishuChatBackfill(
+    sourceId: string,
+    input: FeishuChatBackfillInput
+  ): Promise<FeishuChatBackfillStatus> {
+    if (this.chatBackfillStatus.running) {
+      throw new Error(
+        `当前正在回溯「${this.chatBackfillStatus.sourceName}」，请等待完成或先点击停止`
+      );
+    }
+
+    const source = await this.knowledgeRepo.getSourceById(sourceId);
+    if (!source) throw new Error('知识数据源不存在');
+    if (source.sourceType !== 'feishu_chat') {
+      throw new Error('仅飞书群聊数据源支持历史消息回溯');
+    }
+
+    if (input.mode === 'since_date' && !input.sinceDate?.trim()) {
+      throw new Error('请选择回溯起始日期');
+    }
+
+    const sinceDate = input.mode === 'since_date' ? (input.sinceDate?.trim() ?? null) : null;
+    this.chatBackfillAbort = false;
+    this.chatBackfillStatus = {
+      running: true,
+      sourceId: source.id,
+      sourceName: source.name,
+      mode: input.mode,
+      sinceDate,
+      phase: 'fetching',
+      fetchedMessages: 0,
+      totalBatches: 0,
+      processedBatches: 0,
+      added: 0,
+      updated: 0,
+      superseded: 0,
+      drafted: 0,
+      ignored: 0,
+      notifiedFeishu: false,
+      startedAt: new Date().toISOString(),
+      finishedAt: null,
+      lastError: '',
+      summary: '正在按时间顺序拉取飞书群历史消息…'
+    };
+
+    void this.runFeishuChatBackfill(source.id, source.name, source.externalRef, source.scopeTag, source.syncCursor, input);
+    return this.getFeishuChatBackfillStatus();
+  }
+
+  private async runFeishuChatBackfill(
+    sourceId: string,
+    sourceName: string,
+    chatId: string,
+    scopeTag: string,
+    existingCursor: string | null,
+    input: FeishuChatBackfillInput
+  ): Promise<void> {
+    try {
+      const sinceIso = input.mode === 'since_date' ? (input.sinceDate?.trim() || null) : null;
+      const untilIso = input.untilDate?.trim() || null;
+
+      const messages = await this.feishuClient.listGroupChatMessagesPaginated({
+        chatId,
+        sinceIso,
+        untilIso,
+        maxMessages: input.maxMessages,
+        onPage: count => {
+          this.chatBackfillStatus.fetchedMessages = count;
+          this.chatBackfillStatus.summary = `正在拉取历史消息：已获取 ${count} 条…`;
+        },
+        shouldAbort: () => this.chatBackfillAbort
+      });
+
+      this.chatBackfillStatus.fetchedMessages = messages.length;
+
+      if (this.chatBackfillAbort) {
+        this.chatBackfillStatus.running = false;
+        this.chatBackfillStatus.phase = 'cancelled';
+        this.chatBackfillStatus.finishedAt = new Date().toISOString();
+        this.chatBackfillStatus.summary = '已手动停止历史回溯';
+        return;
+      }
+
+      if (messages.length === 0) {
+        await this.knowledgeRepo.updateSourceSyncState(sourceId, {
+          lastError: '',
+          touchSynced: true
+        });
+        this.chatBackfillStatus.running = false;
+        this.chatBackfillStatus.phase = 'completed';
+        this.chatBackfillStatus.finishedAt = new Date().toISOString();
+        this.chatBackfillStatus.summary = '该时间范围内暂无可读取的文本消息';
+        return;
+      }
+
+      // Chunk chronologically (oldest -> newest) with 4-message overlap so Q&A pairs across batch seams aren't lost
+      const batchSize = Math.min(Math.max(input.batchSize || 45, 15), 80);
+      const overlap = Math.min(4, Math.floor(batchSize / 4));
+      const step = Math.max(10, batchSize - overlap);
+      const batches: typeof messages[] = [];
+      for (let i = 0; i < messages.length; i += step) {
+        batches.push(messages.slice(i, i + batchSize));
+        if (i + batchSize >= messages.length) break;
+      }
+
+      this.chatBackfillStatus.phase = 'curating';
+      this.chatBackfillStatus.totalBatches = batches.length;
+      this.chatBackfillStatus.processedBatches = 0;
+
+      const tags = (await this.knowledgeRepo.listTags()).map(t => t.name);
+      const allEvents: QaCurationEvent[] = [];
+      const rangeLabel =
+        input.mode === 'full'
+          ? '历史全量回溯'
+          : `${sinceIso?.slice(0, 10) ?? ''} 起回溯`;
+      const sourceLabel = `飞书群 · ${sourceName}`;
+
+      for (let idx = 0; idx < batches.length; idx += 1) {
+        if (this.chatBackfillAbort) {
+          this.chatBackfillStatus.running = false;
+          this.chatBackfillStatus.phase = 'cancelled';
+          this.chatBackfillStatus.finishedAt = new Date().toISOString();
+          this.chatBackfillStatus.summary = `已在第 ${idx}/${batches.length} 批停止 · ${buildRunSummary({
+            added: this.chatBackfillStatus.added,
+            updated: this.chatBackfillStatus.updated,
+            superseded: this.chatBackfillStatus.superseded,
+            drafted: this.chatBackfillStatus.drafted,
+            ignored: this.chatBackfillStatus.ignored,
+            expired: 0
+          })}`;
+          return;
+        }
+
+        const batch = batches[idx]!;
+        const enrichedBatch = await this.enrichFeishuChatMediaMessages(
+          batch,
+          { chatId, chatName: sourceName },
+          12
+        );
+        const transcript = this.qaDistiller.formatFeishuMessages(
+          enrichedBatch,
+          enrichedBatch.length
+        );
+        const candidates = await this.qaDistiller.extractCandidatesFromTranscript({
+          messages: enrichedBatch,
+          transcript,
+          defaultScopeTag: scopeTag || '通用',
+          availableTags: tags,
+          sourceLabel,
+          maxCandidates: 10
+        });
+
+        if (candidates.length > 0) {
+          const batchResult = await this.curateCandidates({
+            candidates,
+            sourceKind: 'feishu_chat',
+            sourceLabel,
+            sourceRef: chatId,
+            skipFeishuAlert: true
+          });
+          this.chatBackfillStatus.added += batchResult.added;
+          this.chatBackfillStatus.updated += batchResult.updated;
+          this.chatBackfillStatus.superseded += batchResult.superseded;
+          this.chatBackfillStatus.drafted += batchResult.drafted;
+          this.chatBackfillStatus.ignored += batchResult.ignored;
+          allEvents.push(...batchResult.events);
+        }
+
+        this.chatBackfillStatus.processedBatches = idx + 1;
+        this.chatBackfillStatus.summary = `AI 分批消化中（${idx + 1}/${batches.length} 批）· ${buildRunSummary({
+          added: this.chatBackfillStatus.added,
+          updated: this.chatBackfillStatus.updated,
+          superseded: this.chatBackfillStatus.superseded,
+          drafted: this.chatBackfillStatus.drafted,
+          ignored: this.chatBackfillStatus.ignored,
+          expired: 0
+        })}`;
+      }
+
+      // Advance syncCursor to the newest message so 15-min incremental sync seamlessly continues from here
+      const latestSent = messages[messages.length - 1]?.sentAt ?? null;
+      const shouldAdvanceCursor =
+        latestSent &&
+        (!existingCursor || Date.parse(latestSent) >= Date.parse(existingCursor));
+      await this.knowledgeRepo.updateSourceSyncState(sourceId, {
+        syncCursor: shouldAdvanceCursor ? latestSent : existingCursor,
+        lastError: '',
+        touchSynced: true
+      });
+
+      // Consolidated Feishu broadcast (1 crisp summary instead of per-batch spam!)
+      const config = await this.getQaAutopilotConfig();
+      const eventsToNotify = allEvents.filter(ev => {
+        if (config.notifyFeishuOnAllAuto) return true;
+        if (config.notifyFeishuOnHighRisk && (ev.riskLevel === 'high' || ev.action === 'supersede')) {
+          return true;
+        }
+        return false;
+      });
+      if (eventsToNotify.length > 0) {
+        const summaryLine = buildRunSummary({
+          added: this.chatBackfillStatus.added,
+          updated: this.chatBackfillStatus.updated,
+          superseded: this.chatBackfillStatus.superseded,
+          drafted: this.chatBackfillStatus.drafted,
+          ignored: this.chatBackfillStatus.ignored,
+          expired: 0
+        });
+        const lines = [
+          `🤖【AI 知识管家历史回溯完成播报】`,
+          `群聊：${sourceName}（${rangeLabel}，共扫描 ${messages.length} 条消息）`,
+          `汇总：${summaryLine}`,
+          ...eventsToNotify.slice(0, 6).map(
+            ev => `• ${ev.summary}（${ev.reason || 'AI 自动入库'}）`
+          ),
+          `如需撤回或微调，打开中控台「AI 自治 Q&A → AI 自治动态」即可一键回滚。`
+        ];
+        const alertRes = await this.feishuClient.sendOpsAlert(lines.join('\n')).catch(() => ({
+          ok: false
+        }));
+        if (alertRes.ok) {
+          this.chatBackfillStatus.notifiedFeishu = true;
+          await this.knowledgeRepo.markCurationEventsNotified(eventsToNotify.map(e => e.id));
+        }
+      }
+
+      this.chatBackfillStatus.running = false;
+      this.chatBackfillStatus.phase = 'completed';
+      this.chatBackfillStatus.finishedAt = new Date().toISOString();
+      this.chatBackfillStatus.summary = `共消化 ${messages.length} 条历史消息 · ${buildRunSummary({
+        added: this.chatBackfillStatus.added,
+        updated: this.chatBackfillStatus.updated,
+        superseded: this.chatBackfillStatus.superseded,
+        drafted: this.chatBackfillStatus.drafted,
+        ignored: this.chatBackfillStatus.ignored,
+        expired: 0
+      })}`;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '飞书群历史回溯失败';
+      await this.knowledgeRepo
+        .updateSourceSyncState(sourceId, { lastError: msg })
+        .catch(() => {});
+      this.chatBackfillStatus.running = false;
+      this.chatBackfillStatus.phase = 'failed';
+      this.chatBackfillStatus.finishedAt = new Date().toISOString();
+      this.chatBackfillStatus.lastError = msg;
+      this.chatBackfillStatus.summary = `回溯失败：${msg}`;
+    }
+  }
+
+  /**
+   * Learns automatically from a real human agent's reply in a student conversation.
+   */
+  async learnFromHumanReply(params: {
+    conversationId: string;
+    humanReply: string;
+    sourceKind: 'human_reply' | 'wecom_servicer';
+    sourceLabel: string;
+    sourceRef?: string | null;
+  }): Promise<QaCurationRunResult> {
+    const config = await this.getQaAutopilotConfig();
+    if (!config.enabled || !config.autoLearnFromHumanReplies) {
+      return {
+        added: 0,
+        updated: 0,
+        superseded: 0,
+        drafted: 0,
+        ignored: 0,
+        expired: 0,
+        notifiedFeishu: false,
+        events: [],
+        summary: '人工回复自动偷师已关闭'
+      };
+    }
+
+    const recent = await this.conversationRepo.listMessages(params.conversationId, 8);
+    const lastCustomerMsg = [...recent].reverse().find(m => m.role === 'customer');
+    const recentSlice = recent.slice(-5);
+    const snippet = recentSlice
+      .map(m => `${m.role === 'customer' ? '学员' : '客服'}：${m.content.slice(0, 200)}`)
+      .join('\n');
+    const sourceMessages = recentSlice.map(m => ({
+      messageId: m.id,
+      senderName: m.role === 'customer' ? '学员' : m.role === 'human_agent' ? '人工运营' : 'AI 助手',
+      sentAt: m.createdAt,
+      content: m.content,
+      attachments: m.attachments
+    }));
+    const tags = (await this.knowledgeRepo.listTags()).map(t => t.name);
+
+    const candidate = await this.qaDistiller.extractCandidateFromHumanReply({
+      customerQuestion: lastCustomerMsg?.content ?? '',
+      humanReply: params.humanReply,
+      conversationSnippet: snippet,
+      sourceMessages,
+      defaultScopeTag: '通用',
+      availableTags: tags
+    });
+
+    if (!candidate) {
+      return {
+        added: 0,
+        updated: 0,
+        superseded: 0,
+        drafted: 0,
+        ignored: 1,
+        expired: 0,
+        notifiedFeishu: false,
+        events: [],
+        summary: '该人工回复为个案或寒暄，已自动忽略'
+      };
+    }
+
+    return this.curateCandidates({
+      candidates: [candidate],
+      sourceKind: params.sourceKind,
+      sourceLabel: params.sourceLabel,
+      sourceRef: params.sourceRef ?? null
+    });
+  }
+
+  /**
+   * Self-healing: checks active Q&As similar to a newly synced official Feishu doc and
+   * auto-archives entries that directly contradict the updated official doc.
+   */
+  async reconcileDocConflictsIfEnabled(doc: KnowledgeDoc): Promise<QaCurationEvent[]> {
+    const config = await this.getQaAutopilotConfig();
+    if (
+      !config.enabled ||
+      !config.autoReconcileDocConflicts ||
+      !this.qaDistiller.isLlmConfigured()
+    ) {
+      return [];
+    }
+
+    const queryText = `${doc.title}\n${doc.summary || doc.contentMarkdown.slice(0, 400)}`;
+    const emb = await this.embedder.embedOne(queryText);
+    const similar = await this.knowledgeRepo.searchSimilarQaForCuration({
+      query: doc.title,
+      queryEmbedding: emb,
+      limit: 5
+    });
+    const approvedCandidates = similar
+      .filter(s => s.entry.status === 'approved')
+      .map(s => s.entry);
+    if (approvedCandidates.length === 0) return [];
+
+    const conflicts = await this.qaDistiller.detectDocConflicts({
+      docTitle: doc.title,
+      docContent: doc.contentMarkdown,
+      relatedQas: approvedCandidates
+    });
+
+    const events: QaCurationEvent[] = [];
+    for (const conflict of conflicts) {
+      const target = approvedCandidates.find(q => q.id === conflict.qaId);
+      if (!target) continue;
+      const beforeSnap = toQaSnapshot(target);
+      const updated = await this.knowledgeRepo.updateQa(target.id, {
+        status: 'archived',
+        curatedReason: `与最新飞书文档《${doc.title}》口径冲突：${conflict.reason}`
+      });
+      if (!updated) continue;
+      const ev = await this.knowledgeRepo.recordCurationEvent({
+        action: 'doc_conflict_archive',
+        sourceKind: 'doc_sync',
+        sourceLabel: `飞书文档更新 · ${doc.title}`,
+        qaId: target.id,
+        previousQaId: target.id,
+        riskLevel: target.riskLevel,
+        summary: `文档冲突自动归档旧 Q&A：${target.question}`,
+        reason: conflict.reason,
+        beforeSnapshot: beforeSnap,
+        afterSnapshot: toQaSnapshot(updated)
+      });
+      events.push(ev);
+    }
+    return events;
+  }
+
+  /**
+   * 1-Click lossless rollback for any AI curation event (`add`, `update`, `supersede`,
+   * `auto_expire`, `doc_conflict_archive`).
+   */
+  async rollbackCurationEvent(eventId: string): Promise<{
+    event: QaCurationEvent;
+    rollbackEvent: QaCurationEvent;
+    revertedQa: QaEntry | null;
+    restoredQa: QaEntry | null;
+  }> {
+    const ev = await this.knowledgeRepo.getCurationEventById(eventId);
+    if (!ev) throw new Error('变更记录不存在');
+    if (ev.action === 'rollback') throw new Error('回滚记录本身不可再次回滚');
+    if (ev.rolledBackAt) throw new Error('该变更已经回滚过');
+
+    let revertedQa: QaEntry | null = null;
+    let restoredQa: QaEntry | null = null;
+
+    if (ev.action === 'add') {
+      if (ev.qaId) {
+        revertedQa = await this.knowledgeRepo.updateQa(ev.qaId, {
+          status: 'archived',
+          curatedReason: '运营在 AI 自治动态中一键撤回下架'
+        });
+      }
+    } else if (ev.action === 'update') {
+      if (ev.qaId && ev.beforeSnapshot) {
+        const snap = ev.beforeSnapshot;
+        const emb = await this.embedder.embedOne(
+          [snap.question, ...snap.altQuestions, snap.answer].join('\n')
+        );
+        restoredQa = await this.knowledgeRepo.updateQa(
+          ev.qaId,
+          {
+            question: snap.question,
+            altQuestions: snap.altQuestions,
+            answer: snap.answer,
+            scopeTag: snap.scopeTag,
+            status: snap.status,
+            riskLevel: snap.riskLevel,
+            confidence: snap.confidence,
+            autoManaged: snap.autoManaged,
+            expiresAt: snap.expiresAt,
+            sourceOccurredAt: snap.sourceOccurredAt,
+            sourceEvidence: snap.sourceEvidence,
+            curatedReason: '已由运营一键回滚至合并前版本',
+            sanitizationNotes: snap.sanitizationNotes
+          },
+          emb
+        );
+      }
+    } else if (ev.action === 'supersede') {
+      if (ev.qaId) {
+        revertedQa = await this.knowledgeRepo.updateQa(ev.qaId, {
+          status: 'archived',
+          curatedReason: '运营一键回滚：已撤回本次覆盖并恢复旧规则'
+        });
+      }
+      if (ev.previousQaId && ev.beforeSnapshot) {
+        const snap = ev.beforeSnapshot;
+        const emb = await this.embedder.embedOne(
+          [snap.question, ...snap.altQuestions, snap.answer].join('\n')
+        );
+        restoredQa = await this.knowledgeRepo.updateQa(
+          ev.previousQaId,
+          {
+            question: snap.question,
+            altQuestions: snap.altQuestions,
+            answer: snap.answer,
+            scopeTag: snap.scopeTag,
+            status: 'approved',
+            riskLevel: snap.riskLevel,
+            expiresAt: snap.expiresAt,
+            sourceOccurredAt: snap.sourceOccurredAt,
+            sourceEvidence: snap.sourceEvidence,
+            curatedReason: '已由运营一键回滚重新恢复生效'
+          },
+          emb
+        );
+      }
+    } else if (ev.action === 'auto_expire' || ev.action === 'doc_conflict_archive') {
+      const targetId = ev.qaId ?? ev.previousQaId;
+      if (targetId) {
+        restoredQa = await this.knowledgeRepo.updateQa(targetId, {
+          status: 'approved',
+          expiresAt: ev.action === 'auto_expire' ? null : ev.beforeSnapshot?.expiresAt ?? null,
+          curatedReason: '运营一键回滚：已取消自动归档并恢复生效'
+        });
+      }
+    }
+
+    const updatedOriginal = (await this.knowledgeRepo.markCurationEventRolledBack(ev.id))!;
+    const rollbackEvent = await this.knowledgeRepo.recordCurationEvent({
+      action: 'rollback',
+      sourceKind: ev.sourceKind,
+      sourceLabel: '运营一键回滚',
+      qaId: restoredQa?.id ?? revertedQa?.id ?? ev.qaId,
+      previousQaId: ev.qaId,
+      riskLevel: ev.riskLevel,
+      summary: `已回滚：${ev.summary}`,
+      reason: `撤回了 ${ev.id} 的 AI 自治变更`,
+      beforeSnapshot: ev.afterSnapshot,
+      afterSnapshot: restoredQa ? toQaSnapshot(restoredQa) : revertedQa ? toQaSnapshot(revertedQa) : null
+    });
+
+    return {
+      event: updatedOriginal,
+      rollbackEvent,
+      revertedQa,
+      restoredQa
+    };
   }
 
   async reembedAllActiveDocs(): Promise<ReembedDocsResult> {
@@ -653,22 +1821,61 @@ export class CompanionOrchestrator implements HandoffNotifier {
           continue;
         }
 
-        // Only process inbound customer text messages (origin === 3)
+        // Capture human servicer replies made directly in WeCom KF (`origin === 5`)
+        // so the conversation timeline stays complete AND AI learns from real human answers automatically!
+        if (item.origin === 5 && item.external_userid) {
+          if (await this.conversationRepo.hasExternalMessage(item.msgid)) continue;
+          const servicerText = item.text?.content?.trim() ?? '';
+          const servicerAttachments = await this.downloadWeComSyncedMedia(item);
+          if (!servicerText && servicerAttachments.length === 0) continue;
+
+          const targetKfId = item.open_kfid || openKfId || 'wk_default';
+          const client = await this.clientRepo.upsertClient({
+            openKfId: targetKfId,
+            externalUserId: item.external_userid
+          });
+          const conv = await this.conversationRepo.getOrCreateActiveConversation({
+            clientId: client.id,
+            openKfId: client.openKfId,
+            externalUserId: client.externalUserId
+          });
+          await this.conversationRepo.appendMessage({
+            conversationId: conv.id,
+            externalMsgId: item.msgid,
+            role: 'human_agent',
+            content: servicerText,
+            attachments: servicerAttachments
+          });
+          if (servicerText && this.qaDistiller.isLlmConfigured()) {
+            void this.learnFromHumanReply({
+              conversationId: conv.id,
+              humanReply: servicerText,
+              sourceKind: 'wecom_servicer',
+              sourceLabel: `企微客服人工回复 · ${item.servicer_userid || '坐席'}`,
+              sourceRef: item.msgid
+            }).catch(() => {});
+          }
+          continue;
+        }
+
+        // Process inbound customer text, image, and video messages (`origin === 3`)
         if (item.origin !== 3 || !item.external_userid) continue;
         if (await this.conversationRepo.hasExternalMessage(item.msgid)) continue;
 
         const text = item.text?.content?.trim() ?? '';
-        if (!text) continue;
+        const attachments = await this.downloadWeComSyncedMedia(item);
+        if (!text && attachments.length === 0) continue;
 
         const targetKfId = item.open_kfid || openKfId || 'wk_default';
         if (this.debouncer) {
-          this.debouncer.enqueue(targetKfId, item.external_userid, item.msgid, text);
+          this.debouncer.enqueue(targetKfId, item.external_userid, item.msgid, text, attachments);
         } else {
           await this.processCustomerMessageBatch({
             openKfId: targetKfId,
             externalUserId: item.external_userid,
-            messages: [{ externalMsgId: item.msgid, content: text }],
+            messages: [{ externalMsgId: item.msgid, content: text, attachments }],
             combinedContent: text,
+            attachments,
             deliverViaWeCom: true
           });
         }
@@ -920,6 +2127,17 @@ export class CompanionOrchestrator implements HandoffNotifier {
           content
         });
       }
+    }
+
+    // Autonomous background learning: observe real human answers and curate reusable Q&A
+    if (this.qaDistiller.isLlmConfigured()) {
+      void this.learnFromHumanReply({
+        conversationId: conv.id,
+        humanReply: content,
+        sourceKind: 'human_reply',
+        sourceLabel: `人工接管回复 · ${servicerUserId || '运营'}`,
+        sourceRef: message.id
+      }).catch(() => {});
     }
 
     return message;

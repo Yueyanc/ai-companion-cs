@@ -120,22 +120,22 @@ body {
 @keyframes uiDialogShow {
   from {
     opacity: 0;
-    transform: translate(-50%, -48%) scale(0.96);
+    transform: translateY(8px) scale(0.96);
   }
   to {
     opacity: 1;
-    transform: translate(-50%, -50%) scale(1);
+    transform: translateY(0) scale(1);
   }
 }
 
 @keyframes uiDialogHide {
   from {
     opacity: 1;
-    transform: translate(-50%, -50%) scale(1);
+    transform: translateY(0) scale(1);
   }
   to {
     opacity: 0;
-    transform: translate(-50%, -48%) scale(0.97);
+    transform: translateY(6px) scale(0.97);
   }
 }
 
@@ -293,6 +293,10 @@ body {
   color: var(--text-primary);
   word-break: break-word;
 }
+.md-prose.md-prose-reader {
+  font-size: 14.5px;
+  line-height: 1.85;
+}
 .md-prose > *:first-child {
   margin-top: 0;
 }
@@ -365,10 +369,23 @@ body {
   background: transparent;
   padding: 0;
 }
-.md-prose a {
+.md-prose a,
+.md-prose blockquote a,
+.md-prose li a,
+.md-prose td a {
   color: var(--brand);
+  font-weight: 500;
   text-decoration: underline;
-  text-underline-offset: 2px;
+  text-decoration-color: color-mix(in srgb, var(--brand) 45%, transparent);
+  text-underline-offset: 3px;
+  cursor: pointer;
+  transition: color 0.15s ease, text-decoration-color 0.15s ease;
+}
+.md-prose a:hover,
+.md-prose blockquote a:hover,
+.md-prose li a:hover,
+.md-prose td a:hover {
+  text-decoration-color: var(--brand);
 }
 .md-prose table {
   width: 100%;

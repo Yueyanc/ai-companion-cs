@@ -13,6 +13,11 @@ import { useTheme } from './lib/theme';
 const KnowledgeView = lazy(() =>
   import('./features/knowledge/KnowledgeView').then(m => ({ default: m.KnowledgeView }))
 );
+const KnowledgeDocReaderView = lazy(() =>
+  import('./features/knowledge/KnowledgeDocReaderView').then(m => ({
+    default: m.KnowledgeDocReaderView
+  }))
+);
 const SimulatorView = lazy(() =>
   import('./features/simulator/SimulatorView').then(m => ({ default: m.SimulatorView }))
 );
@@ -125,6 +130,14 @@ export function App() {
                 element={
                   <Suspense fallback={<PageFallback />}>
                     <KnowledgeView />
+                  </Suspense>
+                }
+              />
+              <Route
+                path="/knowledge/docs/:docId"
+                element={
+                  <Suspense fallback={<PageFallback />}>
+                    <KnowledgeDocReaderView />
                   </Suspense>
                 }
               />

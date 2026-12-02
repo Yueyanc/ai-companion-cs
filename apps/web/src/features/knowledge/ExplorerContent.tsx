@@ -61,6 +61,7 @@ interface ExplorerContentProps {
   onToggleCheckAll: () => void;
   onOpenFolder: (folderId: string) => void;
   onSelectDoc: (docId: string) => void;
+  onEditDoc: (doc: KnowledgeDoc) => void;
   onSelectTag: (tagName: string) => void;
   onDragStart: (item: DragPayload) => void;
   onDragEnd: () => void;
@@ -94,6 +95,7 @@ export function ExplorerContent({
   onToggleCheckAll,
   onOpenFolder,
   onSelectDoc,
+  onEditDoc,
   onSelectTag,
   onDragStart,
   onDragEnd,
@@ -208,7 +210,7 @@ export function ExplorerContent({
                   更新日期{sortKey === 'updatedAt' ? (sortAsc ? ' ↑' : ' ↓') : ''}
                 </button>
               </th>
-              <th className="w-24 py-2.5 pr-3.5 text-right">操作</th>
+              <th className="w-32 py-2.5 pr-3.5 text-right">操作</th>
             </tr>
           </thead>
 
@@ -268,7 +270,7 @@ export function ExplorerContent({
                         {formatShortDate(folder.updatedAt)}
                       </td>
                       <td className="py-2.5 pr-3.5 text-right">
-                        <div className="inline-flex items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100">
+                        <div className="inline-flex items-center gap-0.5 opacity-70 transition-opacity group-hover:opacity-100">
                           <button
                             type="button"
                             title="重命名 / 移动"
@@ -351,7 +353,7 @@ export function ExplorerContent({
                           className="h-3.5 w-3.5 rounded accent-[var(--brand)]"
                         />
                       </td>
-                      <td className="max-w-[280px] py-2.5 pr-3">
+                      <td className="max-w-[440px] py-2.5 pr-3">
                         <div className="flex items-center gap-2.5">
                           <FileText
                             className={cn(
@@ -417,7 +419,18 @@ export function ExplorerContent({
                         {formatShortDate(doc.updatedAt)}
                       </td>
                       <td className="py-2.5 pr-3.5 text-right">
-                        <div className="inline-flex items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100">
+                        <div className="inline-flex items-center gap-0.5 opacity-70 transition-opacity group-hover:opacity-100">
+                          <button
+                            type="button"
+                            title="编辑文档"
+                            onClick={e => {
+                              e.stopPropagation();
+                              onEditDoc(doc);
+                            }}
+                            className="rounded-md p-1 text-[var(--text-muted)] hover:bg-[var(--brand-soft)] hover:text-[var(--brand)]"
+                          >
+                            <Edit3 className="h-3.5 w-3.5" />
+                          </button>
                           <button
                             type="button"
                             title={doc.archived ? '取消归档' : '归档（同步自动跳过）'}
@@ -464,7 +477,11 @@ export function ExplorerContent({
                   <ContextMenuContent>
                     <ContextMenuItem onSelect={() => onSelectDoc(doc.id)}>
                       <FileText className="h-3.5 w-3.5 text-sky-500" />
-                      阅读 / 编辑属性与标签
+                      阅读文档
+                    </ContextMenuItem>
+                    <ContextMenuItem onSelect={() => onEditDoc(doc)}>
+                      <Edit3 className="h-3.5 w-3.5 text-[var(--brand)]" />
+                      编辑文档
                     </ContextMenuItem>
                     {doc.url ? (
                       <ContextMenuItem
@@ -505,7 +522,7 @@ export function ExplorerContent({
   // GRID ICON VIEW
   return (
     <div className="flex-1 overflow-y-auto p-3.5">
-      <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-4">
+      <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5">
         {visibleFolders.map(folder => {
           const totalCount = recursiveDocCounts.get(folder.id) ?? folder.docCount;
           const isDropHover = dropTargetId === folder.id;
@@ -591,6 +608,30 @@ export function ExplorerContent({
                       isChecked ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
                     )}
                   />
+                  <div className="absolute right-2 top-2 flex items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100">
+                    <button
+                      type="button"
+                      title="编辑文档"
+                      onClick={e => {
+                        e.stopPropagation();
+                        onEditDoc(doc);
+                      }}
+                      className="rounded-md bg-[var(--surface-card)]/90 p-1 text-[var(--text-muted)] shadow-xs hover:bg-[var(--brand-soft)] hover:text-[var(--brand)]"
+                    >
+                      <Edit3 className="h-3 w-3" />
+                    </button>
+                    <button
+                      type="button"
+                      title="删除文档"
+                      onClick={e => {
+                        e.stopPropagation();
+                        onRequestDeleteDoc(doc);
+                      }}
+                      className="rounded-md bg-[var(--surface-card)]/90 p-1 text-[var(--text-muted)] shadow-xs hover:bg-rose-500/12 hover:text-rose-500"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                    </button>
+                  </div>
                   <FileText
                     className={cn(
                       'mb-2 h-9 w-9',
@@ -628,8 +669,20 @@ export function ExplorerContent({
               <ContextMenuContent>
                 <ContextMenuItem onSelect={() => onSelectDoc(doc.id)}>
                   <FileText className="h-3.5 w-3.5 text-sky-500" />
-                  阅读 / 编辑属性与标签
+                  阅读文档
                 </ContextMenuItem>
+                <ContextMenuItem onSelect={() => onEditDoc(doc)}>
+                  <Edit3 className="h-3.5 w-3.5 text-[var(--brand)]" />
+                  编辑文档
+                </ContextMenuItem>
+                {doc.url ? (
+                  <ContextMenuItem
+                    onSelect={() => window.open(doc.url, '_blank', 'noopener,noreferrer')}
+                  >
+                    <ExternalLink className="h-3.5 w-3.5 text-[var(--brand)]" />
+                    在飞书中打开原文档
+                  </ContextMenuItem>
+                ) : null}
                 <ContextMenuItem onSelect={() => onToggleArchiveDoc(doc)}>
                   {doc.archived ? (
                     <>

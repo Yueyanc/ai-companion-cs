@@ -336,6 +336,21 @@ const MIGRATIONS: readonly MigrationDef[] = [
           ON qa_curation_events (created_at DESC);
       `;
     }
+  },
+  {
+    version: 8,
+    name: 'qa_provenance_and_time',
+    buildSql() {
+      return `
+        ALTER TABLE qa_entries
+          ADD COLUMN IF NOT EXISTS source_occurred_at TIMESTAMPTZ;
+        ALTER TABLE qa_entries
+          ADD COLUMN IF NOT EXISTS source_evidence_json TEXT NOT NULL DEFAULT '[]';
+
+        CREATE INDEX IF NOT EXISTS idx_qa_entries_source_occurred
+          ON qa_entries (status, source_occurred_at DESC);
+      `;
+    }
   }
 ];
 

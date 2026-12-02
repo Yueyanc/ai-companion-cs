@@ -6,13 +6,19 @@ import {
   CreateKnowledgeTagInputSchema,
   CreateManualDocInputSchema,
   CreateQaInputSchema,
+  FeishuChatBackfillInputSchema,
   HybridSearchInputSchema,
+  IngestQaTranscriptInputSchema,
   QaStatusSchema,
   StartFeishuBulkSyncInputSchema,
+  StartFeishuQrAuthInputSchema,
+  SwitchFeishuAccountInputSchema,
   UpdateFeishuAutoSyncInputSchema,
   UpdateKnowledgeDocInputSchema,
   UpdateKnowledgeFolderInputSchema,
+  UpdateKnowledgeSourceInputSchema,
   UpdateKnowledgeTagInputSchema,
+  UpdateQaAutopilotConfigInputSchema,
   UpdateQaInputSchema
 } from '@companion/protocol';
 import type { KnowledgeRepository } from '@companion/db';
@@ -36,14 +42,48 @@ export function registerKnowledgeRoutes(
     return { status };
   });
 
-  app.post('/api/feishu/auth/qr/start', async (_request, reply) => {
+  app.post('/api/feishu/auth/qr/start', async (request, reply) => {
+    const parsed = StartFeishuQrAuthInputSchema.safeParse(request.body ?? {});
+    const scopePreset = parsed.success ? parsed.data.scopePreset : 'docs_and_groups';
     try {
-      const session = await deps.feishuAuthManager.startQrAuthSession();
+      const session = await deps.feishuAuthManager.startQrAuthSession(scopePreset);
       return reply.code(201).send({ session });
     } catch (err) {
       return reply.code(400).send({
         error: 'FEISHU_QR_START_FAILED',
         message: err instanceof Error ? err.message : '发起飞书扫码授权失败'
+      });
+    }
+  });
+
+  app.post('/api/feishu/auth/accounts/switch', async (request, reply) => {
+    const parsed = SwitchFeishuAccountInputSchema.safeParse(request.body ?? {});
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: 'VALIDATION_ERROR',
+        message: parsed.error.issues[0]?.message ?? '请选择要切换的飞书账号'
+      });
+    }
+    try {
+      const status = await deps.feishuAuthManager.switchAccount(parsed.data.accountId);
+      return { status };
+    } catch (err) {
+      return reply.code(400).send({
+        error: 'FEISHU_SWITCH_FAILED',
+        message: err instanceof Error ? err.message : '切换飞书账号失败'
+      });
+    }
+  });
+
+  app.delete('/api/feishu/auth/accounts/:accountId', async (request, reply) => {
+    const { accountId } = request.params as { accountId: string };
+    try {
+      const status = await deps.feishuAuthManager.removeAccount(accountId);
+      return { status };
+    } catch (err) {
+      return reply.code(400).send({
+        error: 'FEISHU_REMOVE_FAILED',
+        message: err instanceof Error ? err.message : '移除飞书账号失败'
       });
     }
   });
@@ -212,6 +252,12 @@ export function registerKnowledgeRoutes(
     return { sources };
   });
 
+  app.get('/api/knowledge/feishu/chats', async request => {
+    const q = request.query as { q?: string };
+    const chats = await deps.orchestrator.listFeishuGroupChats(q.q ?? '');
+    return { chats };
+  });
+
   app.post('/api/knowledge/sources', async (request, reply) => {
     const parsed = CreateKnowledgeSourceInputSchema.safeParse(request.body ?? {});
     if (!parsed.success) {
@@ -222,6 +268,20 @@ export function registerKnowledgeRoutes(
     }
     const source = await deps.knowledgeRepo.createSource(parsed.data);
     return reply.code(201).send({ source });
+  });
+
+  app.patch('/api/knowledge/sources/:id', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const parsed = UpdateKnowledgeSourceInputSchema.safeParse(request.body ?? {});
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: 'VALIDATION_ERROR',
+        message: parsed.error.issues[0]?.message ?? '数据源更新参数有误'
+      });
+    }
+    const source = await deps.knowledgeRepo.updateSource(id, parsed.data);
+    if (!source) return reply.code(404).send({ error: 'NOT_FOUND', message: '数据源不存在' });
+    return { source };
   });
 
   app.post('/api/knowledge/sources/:id/sync', async (request, reply) => {
@@ -236,6 +296,35 @@ export function registerKnowledgeRoutes(
         message: err instanceof Error ? err.message : '同步失败'
       });
     }
+  });
+
+  app.post('/api/knowledge/sources/:id/backfill', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const parsed = FeishuChatBackfillInputSchema.safeParse(request.body ?? {});
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: 'VALIDATION_ERROR',
+        message: parsed.error.issues[0]?.message ?? '历史回溯参数有误'
+      });
+    }
+    try {
+      const status = await deps.orchestrator.startFeishuChatBackfill(id, parsed.data);
+      return reply.code(202).send({ status });
+    } catch (err) {
+      return reply.code(400).send({
+        error: 'BACKFILL_START_FAILED',
+        message: err instanceof Error ? err.message : '启动历史回溯失败'
+      });
+    }
+  });
+
+  app.get('/api/knowledge/qa/backfill/status', async () => {
+    const status = deps.orchestrator.getFeishuChatBackfillStatus();
+    return { status };
+  });
+
+  app.post('/api/knowledge/qa/backfill/cancel', async () => {
+    return deps.orchestrator.cancelFeishuChatBackfill();
   });
 
   app.delete('/api/knowledge/sources/:id', async request => {
@@ -333,7 +422,103 @@ export function registerKnowledgeRoutes(
     return { ok };
   });
 
-  // ==================== CURATED Q&A ====================
+  // ==================== CURATED Q&A & AI AUTOPILOT ====================
+
+  app.get('/api/knowledge/qa/autopilot', async () => {
+    const [config, allQa, events] = await Promise.all([
+      deps.orchestrator.getQaAutopilotConfig(),
+      deps.knowledgeRepo.listQa({ limit: 300 }),
+      deps.knowledgeRepo.listCurationEvents(100)
+    ]);
+    const now = Date.now();
+    const weekAgo = now - 7 * 24 * 3_600_000;
+    const approved = allQa.filter(
+      q => q.status === 'approved' && (!q.expiresAt || Date.parse(q.expiresAt) > now)
+    );
+    const draft = allQa.filter(q => q.status === 'draft');
+    const archived = allQa.filter(q => q.status === 'archived');
+    const autoManagedApproved = approved.filter(q => q.autoManaged).length;
+    const temporaryActive = approved.filter(q => Boolean(q.expiresAt)).length;
+    const highRiskActive = approved.filter(q => q.riskLevel === 'high').length;
+    const recentAutoActions7d = events.filter(
+      e => e.action !== 'rollback' && Date.parse(e.createdAt) >= weekAgo
+    ).length;
+
+    return {
+      config,
+      stats: {
+        approvedCount: approved.length,
+        draftCount: draft.length,
+        archivedCount: archived.length,
+        autoManagedCount: autoManagedApproved,
+        temporaryCount: temporaryActive,
+        highRiskCount: highRiskActive,
+        recentAutoActions7d,
+        totalEventsCount: events.length
+      }
+    };
+  });
+
+  app.put('/api/knowledge/qa/autopilot', async (request, reply) => {
+    const parsed = UpdateQaAutopilotConfigInputSchema.safeParse(request.body ?? {});
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: 'VALIDATION_ERROR',
+        message: parsed.error.issues[0]?.message ?? 'AI 自治配置参数有误'
+      });
+    }
+    const config = await deps.orchestrator.updateQaAutopilotConfig(parsed.data);
+    return { config };
+  });
+
+  app.get('/api/knowledge/qa/events', async request => {
+    const q = request.query as { limit?: string };
+    const limit = q.limit ? Number(q.limit) : 80;
+    const events = await deps.knowledgeRepo.listCurationEvents(
+      Number.isFinite(limit) ? limit : 80
+    );
+    return { events };
+  });
+
+  app.delete('/api/knowledge/qa/events', async () => {
+    const deleted = await deps.knowledgeRepo.clearCurationEvents();
+    return { ok: true, deleted };
+  });
+
+  app.post('/api/knowledge/qa/events/:eventId/rollback', async (request, reply) => {
+    const { eventId } = request.params as { eventId: string };
+    try {
+      const outcome = await deps.orchestrator.rollbackCurationEvent(eventId);
+      return outcome;
+    } catch (err) {
+      return reply.code(400).send({
+        error: 'ROLLBACK_FAILED',
+        message: err instanceof Error ? err.message : '回滚失败'
+      });
+    }
+  });
+
+  app.post('/api/knowledge/qa/ingest-transcript', async (request, reply) => {
+    const parsed = IngestQaTranscriptInputSchema.safeParse(request.body ?? {});
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: 'VALIDATION_ERROR',
+        message: parsed.error.issues[0]?.message ?? '请输入聊天记录或运营笔记'
+      });
+    }
+    const result = await deps.orchestrator.ingestQaTranscript(parsed.data);
+    return { result };
+  });
+
+  app.post('/api/knowledge/qa/sync-chats', async () => {
+    const result = await deps.orchestrator.syncAllFeishuChatsNow();
+    return { result };
+  });
+
+  app.post('/api/knowledge/qa/expire-sweep', async () => {
+    const outcome = await deps.orchestrator.sweepExpiredQa();
+    return outcome;
+  });
 
   app.get('/api/knowledge/qa', async (request, reply) => {
     const q = request.query as { status?: string; scopeTag?: string; q?: string };

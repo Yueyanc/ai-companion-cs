@@ -138,6 +138,8 @@ export function useUpdateDocMutation() {
         toast.success('已移动文档');
       } else if (patch.title !== undefined) {
         toast.success('文档已重命名');
+      } else if (patch.tags !== undefined) {
+        toast.success('文档标签已更新');
       }
     },
     onSettled: () => {

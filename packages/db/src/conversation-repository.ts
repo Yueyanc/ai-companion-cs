@@ -266,12 +266,12 @@ export class ConversationRepository {
       ]
     );
 
-    const imgPrefix =
-      attachments.length > 0
-        ? attachments.length === 1
-          ? '[图片]'
-          : `[${attachments.length}张图片]`
-        : '';
+    const imgCount = attachments.filter(a => a.kind !== 'video').length;
+    const vidCount = attachments.filter(a => a.kind === 'video').length;
+    const mediaParts: string[] = [];
+    if (imgCount > 0) mediaParts.push(imgCount === 1 ? '[图片]' : `[${imgCount}张图片]`);
+    if (vidCount > 0) mediaParts.push(vidCount === 1 ? '[视频]' : `[${vidCount}个视频]`);
+    const imgPrefix = mediaParts.join('');
     const cleaned = params.content.replace(/\s+/g, ' ').trim();
     const preview = [imgPrefix, cleaned].filter(Boolean).join(' ').slice(0, 120);
     await this.db.query(
