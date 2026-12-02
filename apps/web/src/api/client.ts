@@ -16,6 +16,7 @@ import type {
   CreateManualDocInput,
   CreateQaInput,
   CreateSimulatorTesterInput,
+  DocReclassifyStatus,
   FeishuAuthStatus,
   FeishuBulkDocSyncStatus,
   FeishuChatBackfillInput,
@@ -45,7 +46,10 @@ import type {
   SettingsTestKind,
   SettingsTestResult,
   SimulatorSendInput,
+  SimulatorSteerInput,
+  SimulatorSteerResult,
   SimulatorTesterSummary,
+  StartDocReclassifyInput,
   StartFeishuBulkSyncInput,
   SystemOverviewStats,
   TriggerRollbackInput,
@@ -208,6 +212,24 @@ export const companionApi = {
       '/api/knowledge/feishu/sync-all/config',
       {
         method: 'PUT',
+        body: JSON.stringify(input)
+      }
+    );
+    return data.status;
+  },
+  async getDocReclassifyStatus(): Promise<DocReclassifyStatus> {
+    const data = await req<{ status: DocReclassifyStatus }>(
+      '/api/knowledge/docs/reclassify/status'
+    );
+    return data.status;
+  },
+  async startDocReclassify(
+    input: Partial<StartDocReclassifyInput> = {}
+  ): Promise<DocReclassifyStatus> {
+    const data = await req<{ status: DocReclassifyStatus }>(
+      '/api/knowledge/docs/reclassify/start',
+      {
+        method: 'POST',
         body: JSON.stringify(input)
       }
     );
@@ -512,6 +534,12 @@ export const companionApi = {
     skippedReason?: string;
   }> {
     return req('/api/simulator/send', {
+      method: 'POST',
+      body: JSON.stringify(input)
+    });
+  },
+  steerSimulatorMessage(input: SimulatorSteerInput): Promise<SimulatorSteerResult> {
+    return req('/api/simulator/steer', {
       method: 'POST',
       body: JSON.stringify(input)
     });

@@ -351,6 +351,43 @@ const MIGRATIONS: readonly MigrationDef[] = [
           ON qa_entries (status, source_occurred_at DESC);
       `;
     }
+  },
+  {
+    version: 9,
+    name: 'knowledge_docs_auto_origin_tracking',
+    buildSql() {
+      return `
+        ALTER TABLE knowledge_docs
+          ADD COLUMN IF NOT EXISTS origin TEXT NOT NULL DEFAULT 'feishu_sync'
+          CHECK (origin IN ('manual', 'feishu_sync'));
+        ALTER TABLE knowledge_docs
+          ADD COLUMN IF NOT EXISTS manually_modified BOOLEAN NOT NULL DEFAULT FALSE;
+        ALTER TABLE knowledge_docs
+          ADD COLUMN IF NOT EXISTS auto_classified_at TIMESTAMPTZ;
+
+        UPDATE knowledge_docs
+        SET origin = 'manual', manually_modified = TRUE
+        WHERE doc_token LIKE 'manual_%'
+           OR doc_type = 'markdown'
+           OR source_id IN (SELECT id FROM knowledge_sources WHERE source_type = 'manual');
+
+        UPDATE knowledge_docs
+        SET manually_modified = TRUE
+        WHERE source_id IN (SELECT id FROM knowledge_sources WHERE folder_id IS NOT NULL);
+
+        UPDATE knowledge_docs
+        SET manually_modified = TRUE
+        WHERE manually_modified = FALSE
+          AND (
+            archived = TRUE
+            OR (tags_json IS NOT NULL AND tags_json <> '[]' AND tags_json <> '')
+            OR updated_at > synced_at + INTERVAL '3 minutes'
+          );
+
+        CREATE INDEX IF NOT EXISTS idx_knowledge_docs_auto_reclassify
+          ON knowledge_docs (origin, manually_modified, archived);
+      `;
+    }
   }
 ];
 

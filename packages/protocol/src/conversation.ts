@@ -81,6 +81,24 @@ export const SimulatorSendInputSchema = z
   });
 export type SimulatorSendInput = z.infer<typeof SimulatorSendInputSchema>;
 
+export const SimulatorSteerInputSchema = z
+  .object({
+    externalUserId: z.string().trim().min(1).max(128).default('sim_user_001'),
+    content: z.string().trim().max(4000).default(''),
+    attachments: z.array(MessageAttachmentSchema).max(6).default([])
+  })
+  .refine(d => d.content.length > 0 || d.attachments.length > 0, {
+    message: '请输入引导消息或上传图片/视频'
+  });
+export type SimulatorSteerInput = z.infer<typeof SimulatorSteerInputSchema>;
+
+export const SimulatorSteerResultSchema = z.object({
+  ok: z.boolean(),
+  mode: z.enum(['steered', 'idle', 'handoff']),
+  messageId: z.string().optional()
+});
+export type SimulatorSteerResult = z.infer<typeof SimulatorSteerResultSchema>;
+
 export const SimulatorTesterSummarySchema = z.object({
   client: ClientSchema,
   conversation: ConversationSchema.nullable(),

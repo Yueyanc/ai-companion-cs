@@ -47,7 +47,7 @@ describe('doc-folder-classifier', () => {
     expect(capcut?.depth).toBe(1);
   });
 
-  it('heurisically assigns docs to the most specific matching subfolder and leaves unrelated docs unclassified', () => {
+  it('heuristically classifies business docs into the most specific matching subfolder and archives unrelated/admin docs', () => {
     const candidates = buildCandidateFolders(SAMPLE_FOLDERS);
     const assignments = classifyDocsHeuristically(
       [
@@ -75,19 +75,52 @@ describe('doc-folder-classifier', () => {
           id: 'doc_5',
           title: '2026年公司团建聚餐菜单',
           contentMarkdown: '周五晚上六点火锅聚餐，报名接龙。'
+        },
+        {
+          id: 'doc_6',
+          title: '无标题文档',
+          contentMarkdown: ''
+        },
+        {
+          id: 'doc_7',
+          title: 'TestFlight 下载与 CapCut 海外版准备',
+          contentMarkdown: '通过 TestFlight 安装海外版剪辑工具 CapCut 的步骤。'
         }
       ],
       candidates
     );
 
-    expect(assignments.get('doc_1')?.folderId).toBe('fld_capcut');
-    expect(assignments.get('doc_2')?.folderId).toBe('fld_macaron');
-    expect(assignments.get('doc_3')?.folderId).toBe('fld_onboarding');
-    expect(assignments.get('doc_4')?.folderId).toBe('fld_faq');
-    expect(assignments.has('doc_5')).toBe(false);
+    expect(assignments.get('doc_1')).toMatchObject({
+      decision: 'classify',
+      folderId: 'fld_capcut'
+    });
+    expect(assignments.get('doc_2')).toMatchObject({
+      decision: 'classify',
+      folderId: 'fld_macaron'
+    });
+    expect(assignments.get('doc_3')).toMatchObject({
+      decision: 'classify',
+      folderId: 'fld_onboarding'
+    });
+    expect(assignments.get('doc_4')).toMatchObject({
+      decision: 'classify',
+      folderId: 'fld_faq'
+    });
+    expect(assignments.get('doc_5')).toMatchObject({
+      decision: 'archive',
+      folderId: null
+    });
+    expect(assignments.get('doc_6')).toMatchObject({
+      decision: 'archive',
+      folderId: null
+    });
+    expect(assignments.get('doc_7')).toMatchObject({
+      decision: 'classify',
+      folderId: 'fld_capcut'
+    });
   });
 
-  it('returns empty map when only 未分类 exists so no unwanted folders are created', async () => {
+  it('returns empty map when only 未分类 exists so no unwanted folders are created and no docs are mass-archived', async () => {
     const result = await classifyDocsIntoFolders({
       llmCfg: null,
       docs: [
@@ -95,6 +128,11 @@ describe('doc-folder-classifier', () => {
           id: 'doc_1',
           title: 'CapCut推广教程',
           contentMarkdown: 'CapCut 拉新'
+        },
+        {
+          id: 'doc_2',
+          title: '2026年公司团建聚餐菜单',
+          contentMarkdown: '聚餐报名'
         }
       ],
       folders: [makeFolder('fld_uncat', '未分类')]
@@ -111,13 +149,26 @@ describe('doc-folder-classifier', () => {
           id: 'doc_a',
           title: '夸克网盘与浏览器拉新实操',
           contentMarkdown: '网盘拉新与浏览器推广技巧'
+        },
+        {
+          id: 'doc_b',
+          title: '2026年Q4财务报销制度调整',
+          contentMarkdown: '差旅打车发票与报销审批流程说明'
         }
       ],
       folders: SAMPLE_FOLDERS,
+      tags: ['网盘拉新', '海外出海'],
       onBatchProgress: done => progressCalls.push(done)
     });
 
-    expect(result.get('doc_a')?.folderId).toBe('fld_netdisk');
-    expect(progressCalls).toContain(1);
+    expect(result.get('doc_a')).toMatchObject({
+      decision: 'classify',
+      folderId: 'fld_netdisk'
+    });
+    expect(result.get('doc_b')).toMatchObject({
+      decision: 'archive',
+      folderId: null
+    });
+    expect(progressCalls).toContain(2);
   });
 });

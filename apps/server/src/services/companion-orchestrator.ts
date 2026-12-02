@@ -14,6 +14,8 @@ import {
   type ConversationMessage,
   type CreateManualDocInput,
   type CreateQaInput,
+  type DocReclassifyEligibleSummary,
+  type DocReclassifyStatus,
   type FeishuBulkDocSyncStatus,
   type FeishuChatBackfillInput,
   type FeishuChatBackfillStatus,
@@ -36,6 +38,7 @@ import {
 import type { AgentTurnOutput, CompanionAgent, HandoffNotifier } from '../ai/companion-agent.js';
 import { classifyDocsIntoFolders, type DocClassificationInput } from '../ai/doc-folder-classifier.js';
 import type { EmbeddingAndRerankClient } from '../ai/embedding-rerank.js';
+import { ActiveTurnRegistry } from '../ai/turn-steering.js';
 import type {
   FeishuSyncClient,
   FetchedFeishuChatMessage
@@ -145,6 +148,7 @@ function buildRunSummary(counts: {
 
 export class CompanionOrchestrator implements HandoffNotifier {
   private debouncer: WeComMessageDebouncer | null = null;
+  private readonly activeTurns = new ActiveTurnRegistry();
   private bulkSyncStatus: FeishuBulkDocSyncStatus = {
     running: false,
     phase: 'idle',
@@ -153,6 +157,7 @@ export class CompanionOrchestrator implements HandoffNotifier {
     skippedCount: 0,
     failedCount: 0,
     classifiedCount: 0,
+    archivedCount: 0,
     currentTitle: '',
     lastFinishedAt: null,
     lastError: '',
@@ -161,6 +166,30 @@ export class CompanionOrchestrator implements HandoffNotifier {
     defaultScopeTag: 'general',
     defaultFolderId: null,
     defaultTags: []
+  };
+  private reclassifyStatus: DocReclassifyStatus = {
+    running: false,
+    phase: 'idle',
+    totalCount: 0,
+    processedCount: 0,
+    classifiedCount: 0,
+    movedCount: 0,
+    keptCount: 0,
+    archivedCount: 0,
+    restoredCount: 0,
+    skippedProtectedCount: 0,
+    failedCount: 0,
+    includeAutoArchived: false,
+    currentTitle: '',
+    lastFinishedAt: null,
+    lastError: '',
+    eligible: {
+      eligibleActiveCount: 0,
+      eligibleAutoArchivedCount: 0,
+      skippedManualImportCount: 0,
+      skippedManuallyModifiedCount: 0,
+      hasTargetFolders: false
+    }
   };
   private chatBackfillAbort = false;
   private chatBackfillStatus: FeishuChatBackfillStatus = {
@@ -331,7 +360,6 @@ export class CompanionOrchestrator implements HandoffNotifier {
     const urgencyBadge = params.urgency === 'high' ? '🚨【紧急转人工】' : '🔔【学员转人工提醒】';
     const lines = [
       `${urgencyBadge} ${params.client.nickname}（${params.client.tier === 'agency' ? '重点/团长合作达人' : 'C 端拉新陪跑学员'}）`,
-      `阶段：${params.client.stage} | 主推方向：${params.client.industry || '未填写'}`,
       `原因：${params.reason}`,
       `摘要：${params.summary}`
     ];
@@ -354,6 +382,8 @@ export class CompanionOrchestrator implements HandoffNotifier {
       folderId: input.folderId ?? null,
       docToken,
       docType: 'markdown',
+      origin: 'manual',
+      manuallyModified: true,
       title: input.title,
       url: input.url,
       scopeTag,
@@ -374,7 +404,8 @@ export class CompanionOrchestrator implements HandoffNotifier {
         title: patch.title,
         folderId: patch.folderId,
         tags: patch.tags,
-        archived: patch.archived
+        archived: patch.archived,
+        markManual: true
       });
     }
 
@@ -391,6 +422,8 @@ export class CompanionOrchestrator implements HandoffNotifier {
       folderId: nextFolderId,
       docToken: existing.docToken,
       docType: existing.docType,
+      origin: existing.origin,
+      manuallyModified: true,
       title: nextTitle,
       url: existing.url,
       scopeTag: nextScope,
@@ -479,6 +512,8 @@ export class CompanionOrchestrator implements HandoffNotifier {
           folderId: defaultFolderId,
           docToken: fetched.docToken,
           docType: fetched.docType,
+          origin: 'feishu_sync',
+          manuallyModified: Boolean(source.folderId),
           title: fetched.title,
           url: fetched.url,
           scopeTag: source.scopeTag,
@@ -516,6 +551,8 @@ export class CompanionOrchestrator implements HandoffNotifier {
             folderId: defaultFolderId,
             docToken: fetched.docToken,
             docType: fetched.docType,
+            origin: 'feishu_sync',
+            manuallyModified: Boolean(source.folderId),
             title: fetched.title,
             url: fetched.url,
             scopeTag: source.scopeTag,
@@ -617,6 +654,9 @@ export class CompanionOrchestrator implements HandoffNotifier {
     if (this.bulkSyncStatus.running) {
       return { ...this.bulkSyncStatus };
     }
+    if (this.reclassifyStatus.running) {
+      throw new Error('存量自动文档再识别正在进行中，请等待完成后再拉取飞书文档');
+    }
 
     const tags = options?.tags ?? this.bulkSyncStatus.defaultTags ?? [];
     const folderId =
@@ -638,6 +678,7 @@ export class CompanionOrchestrator implements HandoffNotifier {
       skippedCount: 0,
       failedCount: 0,
       classifiedCount: 0,
+      archivedCount: 0,
       currentTitle: '正在扫描飞书全部 Wiki 知识库与云盘目录…',
       lastError: '',
       autoClassifyEnabled: autoClassify,
@@ -672,7 +713,7 @@ export class CompanionOrchestrator implements HandoffNotifier {
         return;
       }
 
-      const existingDocs = await this.knowledgeRepo.listDocs({ limit: 1000 });
+      const existingDocs = await this.knowledgeRepo.listDocs({ limit: 5000 });
       const existingByToken = new Map(existingDocs.map(d => [d.docToken, d]));
       const uncategorizedFolderId = await this.knowledgeRepo.ensureUncategorizedFolder();
       // Newly discovered docs initially land in 「未分类」 (unless caller explicitly pinned a rootFolderId),
@@ -722,6 +763,8 @@ export class CompanionOrchestrator implements HandoffNotifier {
             folderId: defaultTargetFolderId,
             docToken: item.docToken,
             docType: item.docType,
+            origin: 'feishu_sync',
+            manuallyModified: Boolean(rootFolderId),
             title: item.title || fetched.title,
             url: item.url || fetched.url,
             scopeTag,
@@ -745,26 +788,33 @@ export class CompanionOrchestrator implements HandoffNotifier {
         }
       }
 
-      // Phase 3: Auto-classify unclassified Feishu docs into the CURRENT existing folder hierarchy.
-      // INVARIANT: Docs already placed in a specific non-uncategorized folder (or archived) are NEVER moved.
+      // Phase 3: Screen unclassified Feishu docs for business relevance:
+      // - Business-relevant docs -> classified into the best matching existing folder.
+      // - Non-business / irrelevant docs -> archived automatically (excluded from AI search & skipped on future syncs).
+      // INVARIANT: Docs already placed in a specific non-uncategorized folder (or already archived) are NEVER moved/archived.
       if (autoClassify && !rootFolderId) {
         try {
-          const currentFolders = await this.knowledgeRepo.listFolders();
+          const [currentFolders, currentTags] = await Promise.all([
+            this.knowledgeRepo.listFolders(),
+            this.knowledgeRepo.listTags()
+          ]);
           const hasTargetFolders = currentFolders.some(
             f => f.id !== uncategorizedFolderId && !(f.parentId === null && f.name.trim() === '未分类')
           );
 
           if (hasTargetFolders) {
-            const activeDocs = await this.knowledgeRepo.listDocs({ archived: false, limit: 1000 });
+            const activeDocs = await this.knowledgeRepo.listDocs({ archived: false, limit: 5000 });
             const unclassifiedDocs = activeDocs.filter(
               d =>
+                d.origin === 'feishu_sync' &&
+                !d.manuallyModified &&
                 (d.folderId === null || d.folderId === uncategorizedFolderId) &&
                 (syncedDocIds.has(d.id) || discoveredTokenSet.has(d.docToken))
             );
 
             if (unclassifiedDocs.length > 0) {
               this.bulkSyncStatus.phase = 'classifying';
-              this.bulkSyncStatus.currentTitle = `正在分析 ${unclassifiedDocs.length} 篇未分类文档…`;
+              this.bulkSyncStatus.currentTitle = `正在筛选并归类 ${unclassifiedDocs.length} 篇未分类文档…`;
 
               const classificationInputs: DocClassificationInput[] = [];
               for (const doc of unclassifiedDocs) {
@@ -785,20 +835,32 @@ export class CompanionOrchestrator implements HandoffNotifier {
                 llmCfg: this.qaDistiller.getLlmConfig(),
                 docs: classificationInputs,
                 folders: currentFolders,
+                tags: currentTags.map(t => t.name),
                 excludedFolderIds: new Set([uncategorizedFolderId]),
                 onBatchProgress: (done, total, lastTitle) => {
-                  this.bulkSyncStatus.currentTitle = `(${done}/${total}) ${lastTitle || '自动归类中…'}`;
+                  this.bulkSyncStatus.currentTitle = `(${done}/${total}) ${lastTitle || '业务筛选与归类中…'}`;
                 }
               });
 
               for (const [docId, assignment] of assignments.entries()) {
                 try {
-                  await this.knowledgeRepo.updateDocMetadata(docId, {
-                    folderId: assignment.folderId
-                  });
-                  this.bulkSyncStatus.classifiedCount += 1;
+                  if (assignment.decision === 'classify' && assignment.folderId) {
+                    await this.knowledgeRepo.updateDocMetadata(docId, {
+                      folderId: assignment.folderId,
+                      markManual: false,
+                      touchAutoClassified: true
+                    });
+                    this.bulkSyncStatus.classifiedCount += 1;
+                  } else if (assignment.decision === 'archive') {
+                    await this.knowledgeRepo.updateDocMetadata(docId, {
+                      archived: true,
+                      markManual: false,
+                      touchAutoClassified: true
+                    });
+                    this.bulkSyncStatus.archivedCount += 1;
+                  }
                 } catch {
-                  // Ignore single-doc move error so the rest of classification completes cleanly
+                  // Ignore single-doc update error so the rest of screening completes cleanly
                 }
               }
             }
@@ -818,6 +880,243 @@ export class CompanionOrchestrator implements HandoffNotifier {
       this.bulkSyncStatus.currentTitle = '';
       this.bulkSyncStatus.lastFinishedAt = new Date().toISOString();
       this.bulkSyncStatus.lastError = err instanceof Error ? err.message : '全量扫描飞书文档失败';
+    }
+  }
+
+  private async computeReclassifyEligibleSummary(): Promise<DocReclassifyEligibleSummary> {
+    const [folders, docs] = await Promise.all([
+      this.knowledgeRepo.listFolders(),
+      this.knowledgeRepo.listDocs({ limit: 5000 })
+    ]);
+    const hasTargetFolders = folders.some(
+      f => !(f.parentId === null && f.name.trim() === '未分类')
+    );
+
+    let eligibleActiveCount = 0;
+    let eligibleAutoArchivedCount = 0;
+    let skippedManualImportCount = 0;
+    let skippedManuallyModifiedCount = 0;
+
+    for (const doc of docs) {
+      if (doc.origin === 'manual') {
+        skippedManualImportCount += 1;
+      } else if (doc.manuallyModified) {
+        skippedManuallyModifiedCount += 1;
+      } else if (doc.archived) {
+        eligibleAutoArchivedCount += 1;
+      } else {
+        eligibleActiveCount += 1;
+      }
+    }
+
+    return {
+      eligibleActiveCount,
+      eligibleAutoArchivedCount,
+      skippedManualImportCount,
+      skippedManuallyModifiedCount,
+      hasTargetFolders
+    };
+  }
+
+  async getDocReclassifyStatus(): Promise<DocReclassifyStatus> {
+    const eligible = await this.computeReclassifyEligibleSummary();
+    this.reclassifyStatus.eligible = eligible;
+    return { ...this.reclassifyStatus, eligible: { ...eligible } };
+  }
+
+  async startReclassifyAutoDocs(options?: {
+    includeAutoArchived?: boolean;
+  }): Promise<DocReclassifyStatus> {
+    if (this.reclassifyStatus.running) {
+      return this.getDocReclassifyStatus();
+    }
+    if (this.bulkSyncStatus.running) {
+      throw new Error('飞书文档同步正在进行中，请等待完成后再执行存量再识别');
+    }
+
+    const includeAutoArchived = Boolean(options?.includeAutoArchived);
+    const eligible = await this.computeReclassifyEligibleSummary();
+    if (!eligible.hasTargetFolders) {
+      throw new Error('当前知识库除「未分类」外还没有业务文件夹，请先新建文件夹或点击「推荐分类」');
+    }
+
+    const totalExpected = includeAutoArchived
+      ? eligible.eligibleActiveCount + eligible.eligibleAutoArchivedCount
+      : eligible.eligibleActiveCount;
+
+    this.reclassifyStatus = {
+      running: true,
+      phase: 'scanning',
+      totalCount: totalExpected,
+      processedCount: 0,
+      classifiedCount: 0,
+      movedCount: 0,
+      keptCount: 0,
+      archivedCount: 0,
+      restoredCount: 0,
+      skippedProtectedCount:
+        eligible.skippedManualImportCount + eligible.skippedManuallyModifiedCount,
+      failedCount: 0,
+      includeAutoArchived,
+      currentTitle: '正在统计未手动修改的自动存量文档…',
+      lastFinishedAt: this.reclassifyStatus.lastFinishedAt,
+      lastError: '',
+      eligible
+    };
+
+    void this.runReclassifyAutoDocsWorker(includeAutoArchived);
+    return { ...this.reclassifyStatus, eligible: { ...eligible } };
+  }
+
+  private async runReclassifyAutoDocsWorker(includeAutoArchived: boolean): Promise<void> {
+    try {
+      const [currentFolders, currentTags, allDocs, uncategorizedFolderId] = await Promise.all([
+        this.knowledgeRepo.listFolders(),
+        this.knowledgeRepo.listTags(),
+        this.knowledgeRepo.listDocs({ limit: 5000 }),
+        this.knowledgeRepo.ensureUncategorizedFolder()
+      ]);
+
+      const hasTargetFolders = currentFolders.some(
+        f => f.id !== uncategorizedFolderId && !(f.parentId === null && f.name.trim() === '未分类')
+      );
+      if (!hasTargetFolders) {
+        this.reclassifyStatus.running = false;
+        this.reclassifyStatus.phase = 'completed';
+        this.reclassifyStatus.currentTitle = '';
+        this.reclassifyStatus.lastFinishedAt = new Date().toISOString();
+        this.reclassifyStatus.lastError =
+          '当前知识库除「未分类」外还没有业务文件夹，已跳过再识别';
+        this.reclassifyStatus.eligible = await this.computeReclassifyEligibleSummary();
+        return;
+      }
+
+      // INVARIANT: Only auto-synced docs that were NEVER manually imported, moved, edited, or manually archived/restored
+      let skippedProtectedCount = 0;
+      const targetDocs: KnowledgeDoc[] = [];
+      for (const doc of allDocs) {
+        if (doc.origin === 'manual' || doc.manuallyModified) {
+          skippedProtectedCount += 1;
+          continue;
+        }
+        if (doc.archived && !includeAutoArchived) {
+          continue;
+        }
+        targetDocs.push(doc);
+      }
+
+      this.reclassifyStatus.totalCount = targetDocs.length;
+      this.reclassifyStatus.skippedProtectedCount = skippedProtectedCount;
+
+      if (targetDocs.length === 0) {
+        this.reclassifyStatus.running = false;
+        this.reclassifyStatus.phase = 'completed';
+        this.reclassifyStatus.currentTitle = '';
+        this.reclassifyStatus.lastFinishedAt = new Date().toISOString();
+        this.reclassifyStatus.eligible = await this.computeReclassifyEligibleSummary();
+        return;
+      }
+
+      this.reclassifyStatus.phase = 'classifying';
+      this.reclassifyStatus.currentTitle = `准备识别 ${targetDocs.length} 篇存量自动文档…`;
+
+      const targetById = new Map(targetDocs.map(d => [d.id, d]));
+      const classificationInputs: DocClassificationInput[] = [];
+      for (const doc of targetDocs) {
+        const full = await this.knowledgeRepo.getDocById(doc.id);
+        classificationInputs.push({
+          id: doc.id,
+          title: doc.title,
+          contentMarkdown: full?.contentMarkdown || doc.summary || ''
+        });
+      }
+
+      const assignments = await classifyDocsIntoFolders({
+        llmCfg: this.qaDistiller.getLlmConfig(),
+        docs: classificationInputs,
+        folders: currentFolders,
+        tags: currentTags.map(t => t.name),
+        excludedFolderIds: new Set([uncategorizedFolderId]),
+        onBatchProgress: (done, total, lastTitle) => {
+          this.reclassifyStatus.processedCount = done;
+          this.reclassifyStatus.totalCount = total;
+          this.reclassifyStatus.currentTitle = `(${done}/${total}) ${lastTitle || '业务筛选与归类中…'}`;
+        }
+      });
+
+      for (const [docId, assignment] of assignments.entries()) {
+        const doc = targetById.get(docId);
+        if (!doc) continue;
+        try {
+          // Double-check live doc hasn't been manually modified while the LLM batch was running
+          const fresh = await this.knowledgeRepo.getDocById(docId);
+          if (!fresh || fresh.origin === 'manual' || fresh.manuallyModified) {
+            this.reclassifyStatus.skippedProtectedCount += 1;
+            continue;
+          }
+
+          if (assignment.decision === 'classify' && assignment.folderId) {
+            if (fresh.archived) {
+              await this.knowledgeRepo.updateDocMetadata(docId, {
+                archived: false,
+                folderId: assignment.folderId,
+                markManual: false,
+                touchAutoClassified: true
+              });
+              this.reclassifyStatus.restoredCount += 1;
+              this.reclassifyStatus.classifiedCount += 1;
+            } else if (fresh.folderId !== assignment.folderId) {
+              await this.knowledgeRepo.updateDocMetadata(docId, {
+                folderId: assignment.folderId,
+                markManual: false,
+                touchAutoClassified: true
+              });
+              this.reclassifyStatus.movedCount += 1;
+              this.reclassifyStatus.classifiedCount += 1;
+            } else {
+              await this.knowledgeRepo.updateDocMetadata(docId, {
+                markManual: false,
+                touchAutoClassified: true
+              });
+              this.reclassifyStatus.keptCount += 1;
+            }
+          } else if (assignment.decision === 'archive') {
+            if (!fresh.archived) {
+              await this.knowledgeRepo.updateDocMetadata(docId, {
+                archived: true,
+                markManual: false,
+                touchAutoClassified: true
+              });
+              this.reclassifyStatus.archivedCount += 1;
+            } else {
+              await this.knowledgeRepo.updateDocMetadata(docId, {
+                markManual: false,
+                touchAutoClassified: true
+              });
+              this.reclassifyStatus.keptCount += 1;
+            }
+          }
+        } catch {
+          this.reclassifyStatus.failedCount += 1;
+        }
+      }
+
+      this.reclassifyStatus.processedCount = targetDocs.length;
+      this.reclassifyStatus.running = false;
+      this.reclassifyStatus.phase = 'completed';
+      this.reclassifyStatus.currentTitle = '';
+      this.reclassifyStatus.lastFinishedAt = new Date().toISOString();
+      this.reclassifyStatus.eligible = await this.computeReclassifyEligibleSummary();
+    } catch (err) {
+      this.reclassifyStatus.running = false;
+      this.reclassifyStatus.phase = 'failed';
+      this.reclassifyStatus.currentTitle = '';
+      this.reclassifyStatus.lastFinishedAt = new Date().toISOString();
+      this.reclassifyStatus.lastError =
+        err instanceof Error ? err.message : '存量自动文档再识别失败';
+      this.reclassifyStatus.eligible = await this.computeReclassifyEligibleSummary().catch(
+        () => this.reclassifyStatus.eligible
+      );
     }
   }
 
@@ -1964,6 +2263,21 @@ export class CompanionOrchestrator implements HandoffNotifier {
         if (!text && attachments.length === 0) continue;
 
         const targetKfId = item.open_kfid || openKfId || 'wk_default';
+        // If AI is already replying to this WeCom customer, bypass the debouncer
+        // and immediately steer the running turn with this follow-up message.
+        if (this.activeTurns.getByWeComKey(targetKfId, item.external_userid)) {
+          void this.processCustomerMessageBatch({
+            openKfId: targetKfId,
+            externalUserId: item.external_userid,
+            messages: [{ externalMsgId: item.msgid, content: text, attachments }],
+            combinedContent: text,
+            attachments,
+            deliverViaWeCom: true
+          }).catch(err => {
+            console.error('[WeCom] mid-turn steer delivery error:', err);
+          });
+          continue;
+        }
         if (this.debouncer) {
           this.debouncer.enqueue(targetKfId, item.external_userid, item.msgid, text, attachments);
         } else {
@@ -2057,14 +2371,48 @@ export class CompanionOrchestrator implements HandoffNotifier {
       };
     }
 
-    const recentMessages = await this.conversationRepo.listMessages(conversation.id, 14);
-    const agentOutput = await this.getAgent().handleCustomerTurn({
-      client,
-      conversation,
-      recentMessages,
-      userMessage: params.combinedContent,
-      attachments: mergedAttachments
+    // If an AI turn is currently running for this conversation, steer it immediately
+    // instead of running a competing parallel reply.
+    const runningTurn = this.activeTurns.getByConversationId(conversation.id);
+    if (runningTurn) {
+      const delivered = await runningTurn.steerAndWaitDelivery({
+        id: customerMessage.id,
+        content: params.combinedContent,
+        attachments: mergedAttachments
+      });
+      if (delivered) {
+        return {
+          client,
+          conversation,
+          customerMessage,
+          assistantMessage: null,
+          agentOutput: null,
+          skippedReason: '已实时引导注入当前回复中的模型'
+        };
+      }
+    }
+
+    const steeringSession = this.activeTurns.begin({
+      conversationId: conversation.id,
+      openKfId: client.openKfId,
+      externalUserId: client.externalUserId,
+      mediaStore: this.mediaStore
     });
+
+    let agentOutput: AgentTurnOutput;
+    try {
+      const recentMessages = await this.conversationRepo.listMessages(conversation.id, 14);
+      agentOutput = await this.getAgent().handleCustomerTurn({
+        client,
+        conversation,
+        recentMessages,
+        userMessage: params.combinedContent,
+        attachments: mergedAttachments,
+        steeringSession
+      });
+    } finally {
+      steeringSession.close();
+    }
 
     const { message: assistantMessage } = await this.conversationRepo.appendMessage({
       conversationId: conversation.id,
@@ -2168,6 +2516,13 @@ export class CompanionOrchestrator implements HandoffNotifier {
       return { client, conversation, stream };
     }
 
+    const steeringSession = this.activeTurns.begin({
+      conversationId: conversation.id,
+      openKfId: client.openKfId,
+      externalUserId: client.externalUserId,
+      mediaStore: this.mediaStore
+    });
+
     const recentMessages = await this.conversationRepo.listMessages(conversation.id, 14);
     const stream = this.getAgent().streamCustomerTurn({
       client,
@@ -2176,6 +2531,7 @@ export class CompanionOrchestrator implements HandoffNotifier {
       userMessage: params.content,
       attachments,
       abortSignal: params.abortSignal,
+      steeringSession,
       onComplete: async output => {
         await this.conversationRepo.appendMessage({
           conversationId: conversation.id,
@@ -2190,6 +2546,54 @@ export class CompanionOrchestrator implements HandoffNotifier {
     });
 
     return { client, conversation, stream };
+  }
+
+  /**
+   * Immediately steers an in-flight Simulator SSE turn with a follow-up user message
+   * (text + optional image/video attachments). Only persists the steered message to DB
+   * when an active turn actually accepts it; otherwise returns `mode: 'idle'` so the
+   * caller can submit a normal turn without duplicating messages.
+   */
+  async steerSimulatorTurn(params: {
+    externalUserId: string;
+    content: string;
+    attachments?: MessageAttachment[];
+  }): Promise<{ ok: boolean; mode: 'steered' | 'idle' | 'handoff'; messageId?: string }> {
+    const client = await this.clientRepo.findByExternal('sim_kf_default', params.externalUserId);
+    if (!client) {
+      return { ok: true, mode: 'idle' };
+    }
+    const conversation = await this.conversationRepo.getLatestConversationForClient(client.id);
+    if (!conversation) {
+      return { ok: true, mode: 'idle' };
+    }
+    if (conversation.mode === 'human_handoff') {
+      return { ok: true, mode: 'handoff' };
+    }
+
+    const activeTurn = this.activeTurns.getByConversationId(conversation.id);
+    if (!activeTurn) {
+      return { ok: true, mode: 'idle' };
+    }
+
+    const attachments = params.attachments ?? [];
+    const result = await activeTurn.steerImmediate({
+      content: params.content,
+      attachments
+    });
+    if (result !== 'steered') {
+      return { ok: true, mode: 'idle' };
+    }
+
+    await this.clientRepo.recordCustomerInbound(client.id);
+    const { message } = await this.conversationRepo.appendMessage({
+      conversationId: conversation.id,
+      role: 'customer',
+      content: params.content,
+      attachments
+    });
+
+    return { ok: true, mode: 'steered', messageId: message.id };
   }
 
   // ==================== HUMAN TAKEOVER & KNOWLEDGE LOOPBACK ====================

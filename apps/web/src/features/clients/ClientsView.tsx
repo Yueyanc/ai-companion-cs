@@ -88,9 +88,11 @@ export function ClientsView() {
                     {c.tier === 'agency' ? '合作团长' : '陪跑学员'}
                   </span>
                 </div>
-                <div className="mt-1 flex items-center justify-between text-[11px] text-[var(--text-muted)]">
-                  <span>阶段：{c.stage}</span>
-                  <span className="tabular-nums">48h 余量 {c.windowQuotaLeft}/5</span>
+                <div className="mt-1 flex items-center justify-between text-[11px] text-[var(--text-muted)] tabular-nums">
+                  <span>
+                    今日额度 {c.dailyUsedCount}/{c.dailyQuota}
+                  </span>
+                  <span>48h 余量 {c.windowQuotaLeft}/5</span>
                 </div>
               </button>
             ))

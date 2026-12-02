@@ -177,8 +177,7 @@ export function ConversationsView() {
                 <div className="flex items-center gap-2">
                   <h3 className="text-sm font-semibold">{detail.conversation.clientNickname}</h3>
                   <span className="rounded-md bg-[var(--surface-subtle)] px-2 py-0.5 text-[10px] text-[var(--text-secondary)]">
-                    {detail.conversation.clientTier === 'agency' ? '重点合作团长' : 'C 端陪跑学员'} ·{' '}
-                    {detail.conversation.clientStage}
+                    {detail.conversation.clientTier === 'agency' ? '重点合作团长' : 'C 端陪跑学员'}
                   </span>
                 </div>
                 {detail.conversation.handoffReason ? (

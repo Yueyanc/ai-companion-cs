@@ -105,12 +105,18 @@ export const UpdateKnowledgeSourceInputSchema = z.object({
 });
 export type UpdateKnowledgeSourceInput = z.infer<typeof UpdateKnowledgeSourceInputSchema>;
 
+export const KnowledgeDocOriginSchema = z.enum(['manual', 'feishu_sync']);
+export type KnowledgeDocOrigin = z.infer<typeof KnowledgeDocOriginSchema>;
+
 export const KnowledgeDocSchema = z.object({
   id: z.string(),
   sourceId: z.string().nullable().default(null),
   folderId: z.string().nullable().default(null),
   docToken: z.string(),
   docType: z.string().default('docx'),
+  origin: KnowledgeDocOriginSchema.default('feishu_sync'),
+  manuallyModified: z.boolean().default(false),
+  autoClassifiedAt: z.string().nullable().default(null),
   title: z.string(),
   url: z.string().default(''),
   scopeTag: z.string().default('general'),
@@ -470,6 +476,7 @@ export const FeishuBulkDocSyncStatusSchema = z.object({
   skippedCount: z.number().int().min(0),
   failedCount: z.number().int().min(0),
   classifiedCount: z.number().int().min(0).default(0),
+  archivedCount: z.number().int().min(0).default(0),
   currentTitle: z.string().default(''),
   lastFinishedAt: z.string().nullable().default(null),
   lastError: z.string().default(''),
@@ -498,3 +505,43 @@ export const UpdateFeishuAutoSyncInputSchema = z.object({
   autoClassify: z.boolean().optional()
 });
 export type UpdateFeishuAutoSyncInput = z.infer<typeof UpdateFeishuAutoSyncInputSchema>;
+
+export const StartDocReclassifyInputSchema = z.object({
+  includeAutoArchived: z.boolean().default(false)
+});
+export type StartDocReclassifyInput = z.infer<typeof StartDocReclassifyInputSchema>;
+
+export const DocReclassifyEligibleSummarySchema = z.object({
+  eligibleActiveCount: z.number().int().min(0).default(0),
+  eligibleAutoArchivedCount: z.number().int().min(0).default(0),
+  skippedManualImportCount: z.number().int().min(0).default(0),
+  skippedManuallyModifiedCount: z.number().int().min(0).default(0),
+  hasTargetFolders: z.boolean().default(false)
+});
+export type DocReclassifyEligibleSummary = z.infer<typeof DocReclassifyEligibleSummarySchema>;
+
+export const DocReclassifyStatusSchema = z.object({
+  running: z.boolean(),
+  phase: z.enum(['idle', 'scanning', 'classifying', 'completed', 'failed']),
+  totalCount: z.number().int().min(0).default(0),
+  processedCount: z.number().int().min(0).default(0),
+  classifiedCount: z.number().int().min(0).default(0),
+  movedCount: z.number().int().min(0).default(0),
+  keptCount: z.number().int().min(0).default(0),
+  archivedCount: z.number().int().min(0).default(0),
+  restoredCount: z.number().int().min(0).default(0),
+  skippedProtectedCount: z.number().int().min(0).default(0),
+  failedCount: z.number().int().min(0).default(0),
+  includeAutoArchived: z.boolean().default(false),
+  currentTitle: z.string().default(''),
+  lastFinishedAt: z.string().nullable().default(null),
+  lastError: z.string().default(''),
+  eligible: DocReclassifyEligibleSummarySchema.default({
+    eligibleActiveCount: 0,
+    eligibleAutoArchivedCount: 0,
+    skippedManualImportCount: 0,
+    skippedManuallyModifiedCount: 0,
+    hasTargetFolders: false
+  })
+});
+export type DocReclassifyStatus = z.infer<typeof DocReclassifyStatusSchema>;

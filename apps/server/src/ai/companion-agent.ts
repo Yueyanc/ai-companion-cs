@@ -31,9 +31,12 @@ import type { MediaStore } from '../services/media-store.js';
 import type { EmbeddingAndRerankClient } from './embedding-rerank.js';
 import {
   createMultimodalOpenAICompatible,
-  encodeVideoPlaceholder,
   type MultimodalVideoPayload
 } from './multimodal-provider.js';
+import {
+  buildMultimodalUserMessage,
+  type TurnSteeringSession
+} from './turn-steering.js';
 import {
   createPlainTextUIMessageTransform,
   stripMarkdownToPlainText
@@ -107,6 +110,37 @@ function formatLlmStreamError(err: unknown): string {
   return '大模型流式生成发生异常，请检查模型接口状态或稍后重试';
 }
 
+function summarizeSteeringParts(parts: unknown): string {
+  if (!Array.isArray(parts)) return '已补充新消息';
+  const texts: string[] = [];
+  let imageCount = 0;
+  let videoCount = 0;
+  for (const raw of parts) {
+    if (!raw || typeof raw !== 'object') continue;
+    const part = raw as Record<string, unknown>;
+    if (part.type === 'text' && typeof part.text === 'string') {
+      const t = part.text.trim();
+      if (t.startsWith('__COMPANION_VIDEO_PART__:')) {
+        videoCount += 1;
+      } else if (t) {
+        texts.push(t);
+      }
+    } else if (part.type === 'file') {
+      const mime = typeof part.mediaType === 'string' ? part.mediaType : '';
+      if (mime.startsWith('video/')) videoCount += 1;
+      else imageCount += 1;
+    }
+  }
+  const mediaHints: string[] = [];
+  if (imageCount > 0) mediaHints.push(`${imageCount} 张图片`);
+  if (videoCount > 0) mediaHints.push(`${videoCount} 段视频`);
+  const textBody = texts.join(' ').trim();
+  if (textBody && mediaHints.length > 0) return `${textBody}（附 ${mediaHints.join('、')}）`;
+  if (textBody) return textBody;
+  if (mediaHints.length > 0) return `发送了 ${mediaHints.join('、')}`;
+  return '已补充新消息';
+}
+
 export class CompanionAgent {
   constructor(
     private readonly llmCfg: LlmConfig,
@@ -145,8 +179,9 @@ export class CompanionAgent {
     recentMessages: ConversationMessage[];
     userMessage: string;
     attachments?: MessageAttachment[];
+    steeringSession?: TurnSteeringSession;
   }): Promise<AgentTurnOutput> {
-    const { client, conversation, userMessage, attachments = [] } = params;
+    const { client, conversation, userMessage, attachments = [], steeringSession } = params;
 
     // 0. Check activation code redemption command (works even if quota expired!)
     const codeMatch = userMessage.trim().match(/^(?:激活码|兑换码|激活|\/activate)\s*[:：]?\s*([A-Za-z0-9_-]{4,32})$/i);
@@ -202,7 +237,8 @@ export class CompanionAgent {
     const { history, videoMap } = await this.buildHistoryMessages(
       params.recentMessages,
       userMessage,
-      attachments
+      attachments,
+      steeringSession?.videoMap
     );
     const provider = createMultimodalOpenAICompatible({
       name: 'companion-llm',
@@ -224,13 +260,15 @@ export class CompanionAgent {
       handoffState
     });
 
+    steeringSession?.markLlmStarted();
     const result = await generateText({
       model,
       system: systemPrompt,
       messages: history,
       tools,
-      stopWhen: stepCountIs(7),
-      temperature: 0.4
+      stopWhen: stepCountIs(10),
+      temperature: 0.4,
+      ...(steeringSession ? { experimental_steering: steeringSession.steering } : {})
     });
 
     const cleanedText = stripMarkdownToPlainText(result.text);
@@ -262,9 +300,10 @@ export class CompanionAgent {
     userMessage: string;
     attachments?: MessageAttachment[];
     abortSignal?: AbortSignal;
+    steeringSession?: TurnSteeringSession;
     onComplete: (output: AgentTurnOutput) => Promise<void>;
   }): ReadableStream<UIMessageChunk> {
-    const { client, conversation, userMessage, attachments = [] } = params;
+    const { client, conversation, userMessage, attachments = [], steeringSession } = params;
 
     const writeSyntheticTurn = (
       writer: UIMessageStreamWriter,
@@ -298,6 +337,7 @@ export class CompanionAgent {
     return createUIMessageStream({
       onError: err => formatLlmStreamError(err),
       execute: async ({ writer }) => {
+        try {
         // 0. Activation code redemption
         const codeMatch = userMessage
           .trim()
@@ -360,12 +400,13 @@ export class CompanionAgent {
           return;
         }
 
-        // 3. Real LLM multi-step SSE streaming (supports native reasoning_content + <think> tags + image/video multimodal)
+        // 3. Real LLM multi-step SSE streaming (supports native reasoning_content + <think> tags + image/video multimodal + real-time steering)
         const activeMemories = await this.clientRepo.listActiveMemories(client.id, 25);
         const { history, videoMap } = await this.buildHistoryMessages(
           params.recentMessages,
           userMessage,
-          attachments
+          attachments,
+          steeringSession?.videoMap
         );
         const provider = createMultimodalOpenAICompatible({
           name: 'companion-llm',
@@ -390,14 +431,16 @@ export class CompanionAgent {
         let streamError: unknown = null;
         let emittedErrorChunk = false;
 
+        steeringSession?.markLlmStarted();
         const result = streamText({
           model,
           system: systemPrompt,
           messages: history,
           tools,
-          stopWhen: stepCountIs(7),
+          stopWhen: stepCountIs(10),
           temperature: 0.4,
           abortSignal: params.abortSignal,
+          ...(steeringSession ? { experimental_steering: steeringSession.steering } : {}),
           onError: ({ error }) => {
             streamError = error;
             console.error('[CompanionAgent] streamText error:', error);
@@ -422,6 +465,30 @@ export class CompanionAgent {
             while (true) {
               const { done, value } = await reader.read();
               if (done) break;
+              if (value.type === 'steering-message') {
+                const preview = summarizeSteeringParts(
+                  (value as { parts?: unknown }).parts
+                );
+                const callId = `steer_${(value as { id?: string }).id ?? Date.now()}`;
+                toolTraces.push({
+                  toolName: 'user_steer',
+                  args: { message: preview },
+                  resultPreview: '已实时注入模型上下文',
+                  durationMs: 0
+                });
+                writer.write({
+                  type: 'tool-input-available',
+                  toolCallId: callId,
+                  toolName: 'user_steer',
+                  input: { message: preview }
+                });
+                writer.write({
+                  type: 'tool-output-available',
+                  toolCallId: callId,
+                  output: { summary: '已实时注入模型上下文', message: preview }
+                });
+                continue;
+              }
               writer.write(value);
             }
           } finally {
@@ -480,6 +547,9 @@ export class CompanionAgent {
           }
           throw err;
         }
+        } finally {
+          steeringSession?.close();
+        }
       }
     });
   }
@@ -487,7 +557,8 @@ export class CompanionAgent {
   private async buildHistoryMessages(
     recentMessages: ConversationMessage[],
     userMessage: string,
-    currentAttachments: MessageAttachment[] = []
+    currentAttachments: MessageAttachment[] = [],
+    sharedVideoMap?: Map<string, MultimodalVideoPayload>
   ): Promise<{ history: ModelMessage[]; videoMap: Map<string, MultimodalVideoPayload> }> {
     const filtered = recentMessages
       .filter(m => m.role === 'customer' || m.role === 'assistant' || m.role === 'human_agent')
@@ -498,83 +569,21 @@ export class CompanionAgent {
       .map((m, idx) => (m.role === 'customer' && m.attachments.length > 0 ? idx : -1))
       .filter(idx => idx >= 0);
     const keepFullMediaSet = new Set(mediaMsgIndices.slice(-3));
-    const videoMap = new Map<string, MultimodalVideoPayload>();
-    let videoCounter = 0;
-
-    const toUserModelMessage = async (
-      text: string,
-      atts: MessageAttachment[],
-      includeFull: boolean
-    ): Promise<ModelMessage> => {
-      if (atts.length === 0) {
-        return { role: 'user', content: text };
-      }
-      if (!includeFull) {
-        const marker = atts
-          .map(a => `[${a.kind === 'video' ? '历史视频' : '历史截图'}: ${a.filename}]`)
-          .join(' ');
-        return { role: 'user', content: [marker, text].filter(Boolean).join('\n') };
-      }
-
-      const hasVideo = atts.some(a => a.kind === 'video');
-      const effectiveText =
-        text.trim() ||
-        (hasVideo
-          ? '请帮我看一下这段视频/画面，指出问题并给出下一步操作建议'
-          : '请帮我看一下这张截图，指出问题并给出下一步操作建议');
-
-      const parts: Array<
-        { type: 'text'; text: string } | { type: 'image'; image: string; mediaType?: string }
-      > = [{ type: 'text', text: effectiveText }];
-
-      for (const att of atts) {
-        const prepared = this.mediaStore
-          ? await this.mediaStore.prepareForMultimodalLlm(att).catch(() => null)
-          : att.url.startsWith('data:') || /^https?:\/\//i.test(att.url)
-            ? {
-                kind: att.kind,
-                dataUrl: att.url,
-                mediaType: att.mediaType,
-                filename: att.filename,
-                keyframeDataUrls: []
-              }
-            : null;
-
-        if (!prepared) {
-          parts.push({
-            type: 'text',
-            text: `[${att.kind === 'video' ? '视频附件' : '图片附件'}: ${att.filename}]`
-          });
-          continue;
-        }
-
-        if (prepared.kind === 'video') {
-          videoCounter += 1;
-          const vidId = `turn_vid_${videoCounter}`;
-          videoMap.set(vidId, {
-            dataUrl: prepared.dataUrl,
-            mediaType: prepared.mediaType,
-            filename: prepared.filename,
-            keyframeDataUrls: prepared.keyframeDataUrls
-          });
-          parts.push({ type: 'text', text: encodeVideoPlaceholder(vidId) });
-        } else {
-          parts.push({
-            type: 'image',
-            image: prepared.dataUrl,
-            mediaType: prepared.mediaType
-          });
-        }
-      }
-
-      return { role: 'user', content: parts };
-    };
+    const videoMap = sharedVideoMap ?? new Map<string, MultimodalVideoPayload>();
 
     const history: ModelMessage[] = [];
     for (let idx = 0; idx < filtered.length; idx += 1) {
       const m = filtered[idx]!;
       if (m.role === 'customer') {
-        history.push(await toUserModelMessage(m.content, m.attachments, keepFullMediaSet.has(idx)));
+        history.push(
+          await buildMultimodalUserMessage({
+            text: m.content,
+            attachments: m.attachments,
+            includeFullMedia: keepFullMediaSet.has(idx),
+            mediaStore: this.mediaStore,
+            videoMap
+          })
+        );
       } else {
         history.push({ role: 'assistant', content: m.content });
       }
@@ -588,7 +597,15 @@ export class CompanionAgent {
       lastRaw.attachments.length === currentAttachments.length;
 
     if (!alreadyMatchesLatest) {
-      history.push(await toUserModelMessage(userMessage, currentAttachments, true));
+      history.push(
+        await buildMultimodalUserMessage({
+          text: userMessage,
+          attachments: currentAttachments,
+          includeFullMedia: true,
+          mediaStore: this.mediaStore,
+          videoMap
+        })
+      );
     }
     return { history, videoMap };
   }
@@ -739,10 +756,8 @@ export class CompanionAgent {
 
       update_client_memory: tool({
         description:
-          '当客户透露了新的关键背景（行业/赛道、账号现状、陪跑阶段变化、最新卡点、核心数据或行动承诺）时，更新该客户的长期记忆档案。',
+          '当客户透露了新的关键背景（行业/赛道、账号现状、陪跑进展、最新卡点、核心数据或行动承诺）时，更新该客户的长期记忆档案。',
         inputSchema: z.object({
-          stage: z.string().max(80).optional().describe('更新陪跑阶段，例如 Day3-对标拆解'),
-          industry: z.string().max(80).optional().describe('客户所属行业/赛道'),
           factsToAdd: z
             .array(
               z.object({
@@ -771,12 +786,6 @@ export class CompanionAgent {
             'update_client_memory',
             input as Record<string, unknown>,
             async () => {
-              if (input.stage || input.industry) {
-                await this.clientRepo.updateClient(client.id, {
-                  stage: input.stage,
-                  industry: input.industry
-                });
-              }
               let supersededCount = 0;
               for (const oldId of input.memoryIdsToSupersede ?? []) {
                 const ok = await this.clientRepo.supersedeMemory(oldId, client.id);
@@ -901,7 +910,7 @@ export class CompanionAgent {
         '2. 紧扣学员当前项目和实操阶段（报备开白 / 发视频 / 破播放 / 回填出单），给出有帮助的提醒并顺手抛一个轻松好回复的问题；',
         '3. 必须输出普通纯文本，严禁任何 Markdown 格式符号（不要用 **、*、#、`、- 等）。'
       ].join('\n'),
-      prompt: `客户称呼：${params.client.nickname}\n陪跑阶段：${params.client.stage}\n行业：${params.client.industry || '未注明'}\n客户背景：\n${memoryLines}\n本次跟进主题：${params.topic}\n补充提示：${params.promptHint}`,
+      prompt: `客户称呼：${params.client.nickname}\n客户背景：\n${memoryLines}\n本次跟进主题：${params.topic}\n补充提示：${params.promptHint}`,
       temperature: 0.5
     });
 
@@ -954,8 +963,6 @@ export class CompanionAgent {
       '【当前学员档案】',
       `称呼：${client.nickname}`,
       `身份：${client.tier === 'agency' ? '重点/团长合作达人' : 'C 端拉新陪跑学员'}`,
-      `主推方向：${client.industry || '待了解'}`,
-      `当前阶段：${client.stage}`,
       `可用知识标签：${client.allowedScopes.join(', ')}`,
       '已记录背景：',
       memoryBlock

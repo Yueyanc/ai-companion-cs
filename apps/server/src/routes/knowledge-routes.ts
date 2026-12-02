@@ -10,6 +10,7 @@ import {
   HybridSearchInputSchema,
   IngestQaTranscriptInputSchema,
   QaStatusSchema,
+  StartDocReclassifyInputSchema,
   StartFeishuBulkSyncInputSchema,
   StartFeishuQrAuthInputSchema,
   SwitchFeishuAccountInputSchema,
@@ -113,8 +114,36 @@ export function registerKnowledgeRoutes(
     if (!parsed.success) {
       return reply.code(400).send({ error: 'VALIDATION_ERROR', message: '全量同步参数有误' });
     }
-    const status = deps.orchestrator.startBulkFeishuDocSync(parsed.data);
-    return reply.code(202).send({ status });
+    try {
+      const status = deps.orchestrator.startBulkFeishuDocSync(parsed.data);
+      return reply.code(202).send({ status });
+    } catch (err) {
+      return reply.code(409).send({
+        error: 'SYNC_CONFLICT',
+        message: err instanceof Error ? err.message : '当前无法启动飞书文档同步'
+      });
+    }
+  });
+
+  app.get('/api/knowledge/docs/reclassify/status', async () => {
+    const status = await deps.orchestrator.getDocReclassifyStatus();
+    return { status };
+  });
+
+  app.post('/api/knowledge/docs/reclassify/start', async (request, reply) => {
+    const parsed = StartDocReclassifyInputSchema.safeParse(request.body ?? {});
+    if (!parsed.success) {
+      return reply.code(400).send({ error: 'VALIDATION_ERROR', message: '再识别参数有误' });
+    }
+    try {
+      const status = await deps.orchestrator.startReclassifyAutoDocs(parsed.data);
+      return reply.code(202).send({ status });
+    } catch (err) {
+      return reply.code(409).send({
+        error: 'RECLASSIFY_CONFLICT',
+        message: err instanceof Error ? err.message : '当前无法启动存量自动文档再识别'
+      });
+    }
   });
 
   app.put('/api/knowledge/feishu/sync-all/config', async (request, reply) => {

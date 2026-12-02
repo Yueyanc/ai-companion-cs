@@ -64,7 +64,8 @@ export function useInvalidateKnowledge() {
       qc.invalidateQueries({ queryKey: queryKeys.tags }),
       qc.invalidateQueries({ queryKey: queryKeys.docs }),
       qc.invalidateQueries({ queryKey: queryKeys.sources }),
-      qc.invalidateQueries({ queryKey: queryKeys.overview })
+      qc.invalidateQueries({ queryKey: queryKeys.overview }),
+      qc.invalidateQueries({ queryKey: queryKeys.docReclassify })
     ]);
 }
 
@@ -147,6 +148,7 @@ export function useUpdateDocMutation() {
       void qc.invalidateQueries({ queryKey: queryKeys.folders });
       void qc.invalidateQueries({ queryKey: queryKeys.tags });
       void qc.invalidateQueries({ queryKey: queryKeys.overview });
+      void qc.invalidateQueries({ queryKey: queryKeys.docReclassify });
     }
   });
 }

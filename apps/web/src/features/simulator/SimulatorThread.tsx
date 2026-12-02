@@ -8,6 +8,7 @@ import {
   ErrorPrimitive,
   MessagePrimitive,
   ThreadPrimitive,
+  useAui,
   useAuiState,
   type AttachmentAdapter,
   type CompleteAttachment,
@@ -17,7 +18,12 @@ import {
 } from '@assistant-ui/react';
 import { useAISDKRuntime } from '@assistant-ui/react-ai-sdk';
 import { MarkdownTextPrimitive } from '@assistant-ui/react-markdown';
-import type { Client, Conversation, ConversationMessage } from '@companion/protocol';
+import type {
+  Client,
+  Conversation,
+  ConversationMessage,
+  MessageAttachment
+} from '@companion/protocol';
 import { DefaultChatTransport } from 'ai';
 import {
   AlertTriangle,
@@ -30,6 +36,7 @@ import {
   CheckCircle2,
   ChevronRight,
   Copy,
+  CornerDownRight,
   FileText,
   Film,
   ImagePlus,
@@ -47,10 +54,20 @@ import {
   X,
   ZoomIn
 } from 'lucide-react';
-import { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent
+} from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { toast } from 'sonner';
+import { companionApi } from '../../api/client';
 import { Button } from '../../components/ui/button';
 import { Dialog, DialogContent, DialogTitle } from '../../components/ui/dialog';
 import { cn } from '../../lib/utils';
@@ -683,6 +700,31 @@ function SimulatorToolCall({
   status
 }: ToolCallMessagePartProps<Record<string, unknown>, unknown>) {
   const [expanded, setExpanded] = useState(false);
+
+  // Dedicated T3-Code style inline pill for live mid-turn user steering
+  if (toolName === 'user_steer') {
+    const steerText =
+      args && typeof args === 'object' && typeof args.message === 'string'
+        ? args.message.trim()
+        : '';
+    return (
+      <div className="chat-msg-enter my-1.5 flex items-start gap-2 rounded-xl border border-[var(--brand-border)] bg-[var(--brand-soft)]/55 px-3 py-2 text-[12px]">
+        <CornerDownRight className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--brand)]" />
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="font-semibold text-[var(--brand)]">实时引导已送达</span>
+            <span className="text-[10.5px] text-[var(--text-muted)]">模型已即时吸收并调整回复</span>
+          </div>
+          {steerText ? (
+            <div className="mt-0.5 break-words text-[12px] text-[var(--text-primary)]">
+              {steerText}
+            </div>
+          ) : null}
+        </div>
+      </div>
+    );
+  }
+
   const meta = TOOL_META[toolName] ?? {
     label: toolName,
     runningLabel: `正在调用 ${toolName}…`,
@@ -976,6 +1018,172 @@ function ComposerAttachmentStrip() {
   );
 }
 
+function SimulatorComposer({
+  client,
+  mediaAdapter,
+  onFallbackSend
+}: {
+  client: Client;
+  mediaAdapter: MultimodalMediaAttachmentAdapter;
+  onFallbackSend: (text: string, attachments: MessageAttachment[]) => Promise<void>;
+}) {
+  const aui = useAui();
+  const isRunning = useAuiState(s => s.thread.isRunning);
+  const isEmpty = useAuiState(s => s.composer.isEmpty);
+  const [steeringPending, setSteeringPending] = useState(false);
+
+  const handleSteerSubmit = useCallback(async () => {
+    if (steeringPending) return;
+    const composerState = aui.composer().getState();
+    const text = composerState.text.trim();
+    const pendingAtts = composerState.attachments;
+    if (!text && pendingAtts.length === 0) return;
+
+    setSteeringPending(true);
+    try {
+      const uploadedAttachments: MessageAttachment[] = [];
+      for (const att of pendingAtts) {
+        let completed: CompleteAttachment | null = null;
+        if (att.status.type === 'complete' && 'content' in att) {
+          completed = att as CompleteAttachment;
+        } else if (att.file) {
+          completed = await mediaAdapter.send(att as PendingAttachment);
+        }
+        if (!completed) continue;
+        for (const part of completed.content) {
+          if (part.type === 'image' && typeof part.image === 'string') {
+            uploadedAttachments.push({
+              kind: 'image',
+              url: part.image,
+              mediaType: completed.contentType || 'image/jpeg',
+              filename: completed.name || 'image.jpg'
+            });
+          } else if (part.type === 'file' && typeof part.data === 'string') {
+            const isVid = isVideoFileOrMeta(part.mimeType || completed.contentType, completed.name);
+            uploadedAttachments.push({
+              kind: isVid ? 'video' : 'image',
+              url: part.data,
+              mediaType: part.mimeType || completed.contentType || (isVid ? 'video/mp4' : 'image/jpeg'),
+              filename: completed.name || (isVid ? 'video.mp4' : 'image.jpg')
+            });
+          }
+        }
+      }
+
+      // Clear composer immediately for snappy T3-Code-style responsiveness
+      aui.composer().reset();
+
+      const res = await companionApi.steerSimulatorMessage({
+        externalUserId: client.externalUserId,
+        content: text,
+        attachments: uploadedAttachments
+      });
+
+      if (res.mode === 'steered') {
+        toast.success('已实时引导发送给模型');
+      } else if (res.mode === 'handoff') {
+        toast.info('当前会话正由人工接管，AI 已静音');
+      } else {
+        // Stream finished just before steering arrived — seamlessly submit as a normal turn
+        await onFallbackSend(text, uploadedAttachments);
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '发送实时引导失败');
+    } finally {
+      setSteeringPending(false);
+    }
+  }, [aui, client.externalUserId, mediaAdapter, onFallbackSend, steeringPending]);
+
+  const handleInputKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (!isRunning) return;
+    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+      if (!isEmpty && !steeringPending) {
+        e.preventDefault();
+        void handleSteerSubmit();
+      }
+    }
+  };
+
+  return (
+    <div className="shrink-0 border-t border-[var(--border-subtle)] bg-[var(--surface-canvas)]/45 p-3">
+      <ComposerPrimitive.Root
+        className={cn(
+          'rounded-2xl border bg-[var(--surface-card)] p-2 shadow-[var(--shadow-xs)] transition-all focus-within:border-[var(--brand)] focus-within:ring-2 focus-within:ring-[var(--brand)]/15',
+          isRunning ? 'border-[var(--brand-border)]' : 'border-[var(--border-strong)]'
+        )}
+      >
+        <ComposerAttachmentStrip />
+
+        <div className="flex items-end gap-1.5">
+          <ComposerPrimitive.AddAttachment asChild>
+            <button
+              type="button"
+              title="发送图片或视频（也可直接 Ctrl+V 粘贴截图或拖拽文件）"
+              className="pressable inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-xl text-[var(--text-secondary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--brand)] cursor-pointer"
+            >
+              <ImagePlus className="h-4 w-4" />
+            </button>
+          </ComposerPrimitive.AddAttachment>
+
+          <ComposerPrimitive.Input
+            rows={1}
+            autoFocus
+            addAttachmentOnPaste
+            onKeyDown={handleInputKeyDown}
+            placeholder={
+              isRunning
+                ? 'AI 回复中，直接输入并回车可实时引导模型…'
+                : `以「${client.nickname}」身份提问，或粘贴/拖拽截图与视频…`
+            }
+            className="max-h-36 min-h-[36px] flex-1 resize-none bg-transparent px-1.5 py-1.5 text-[13px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
+          />
+
+          <AuiIf condition={s => !s.thread.isRunning}>
+            <ComposerPrimitive.Send asChild>
+              <button
+                type="button"
+                title="发送"
+                className="pressable inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[var(--brand)] text-white shadow-[var(--shadow-xs)] transition-colors hover:bg-[var(--brand-hover)] disabled:opacity-40 disabled:pointer-events-none cursor-pointer"
+              >
+                <ArrowUp className="h-4 w-4" />
+              </button>
+            </ComposerPrimitive.Send>
+          </AuiIf>
+
+          <AuiIf condition={s => s.thread.isRunning}>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                disabled={isEmpty || steeringPending}
+                onClick={() => void handleSteerSubmit()}
+                title="立即发送给正在回复的模型（实时引导）"
+                className="pressable inline-flex h-8 shrink-0 items-center gap-1 rounded-xl bg-[var(--brand)] px-2.5 text-[11.5px] font-medium text-white shadow-[var(--shadow-xs)] transition-colors hover:bg-[var(--brand-hover)] disabled:pointer-events-none disabled:opacity-40 cursor-pointer"
+              >
+                {steeringPending ? (
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                ) : (
+                  <CornerDownRight className="h-3 w-3" />
+                )}
+                引导
+              </button>
+
+              <ComposerPrimitive.Cancel asChild>
+                <button
+                  type="button"
+                  title="停止生成"
+                  className="pressable inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-rose-600/12 text-rose-600 transition-colors hover:bg-rose-600 hover:text-white dark:text-rose-400 cursor-pointer"
+                >
+                  <Square className="h-3 w-3 fill-current" />
+                </button>
+              </ComposerPrimitive.Cancel>
+            </div>
+          </AuiIf>
+        </div>
+      </ComposerPrimitive.Root>
+    </div>
+  );
+}
+
 export interface SimulatorThreadProps {
   client: Client;
   conversation: Conversation | null;
@@ -1038,6 +1246,26 @@ export function SimulatorThread({
     joinStrategy: 'none',
     adapters: { attachments: mediaAdapter }
   });
+
+  const handleFallbackSend = useCallback(
+    async (text: string, attachments: MessageAttachment[]) => {
+      const parts: UIMessage['parts'] = [];
+      for (const att of attachments) {
+        parts.push({
+          type: 'file',
+          url: toAbsoluteMediaUrl(att.url),
+          mediaType: att.mediaType,
+          filename: att.filename
+        });
+      }
+      if (text.trim()) {
+        parts.push({ type: 'text', text: text.trim() });
+      }
+      if (parts.length === 0) return;
+      await chat.sendMessage({ parts });
+    },
+    [chat]
+  );
 
   return (
     <MediaPreviewContext.Provider value={setPreviewMedia}>
@@ -1146,57 +1374,12 @@ export function SimulatorThread({
               </ThreadPrimitive.ScrollToBottom>
             </div>
 
-            {/* Composer Input with Image Attachment Button + Thumbnails + Paste Support */}
-            <div className="shrink-0 border-t border-[var(--border-subtle)] bg-[var(--surface-canvas)]/45 p-3">
-              <ComposerPrimitive.Root className="rounded-2xl border border-[var(--border-strong)] bg-[var(--surface-card)] p-2 shadow-[var(--shadow-xs)] focus-within:border-[var(--brand)] focus-within:ring-2 focus-within:ring-[var(--brand)]/15 transition-all">
-                <ComposerAttachmentStrip />
-
-                <div className="flex items-end gap-1.5">
-                  <ComposerPrimitive.AddAttachment asChild>
-                    <button
-                      type="button"
-                      title="发送图片或视频（也可直接 Ctrl+V 粘贴截图或拖拽文件）"
-                      className="pressable inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-xl text-[var(--text-secondary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--brand)] cursor-pointer"
-                    >
-                      <ImagePlus className="h-4 w-4" />
-                    </button>
-                  </ComposerPrimitive.AddAttachment>
-
-                  <ComposerPrimitive.Input
-                    rows={1}
-                    autoFocus
-                    addAttachmentOnPaste
-                    placeholder={`以「${client.nickname}」身份提问，或粘贴/拖拽截图与视频…`}
-                    className="max-h-36 min-h-[36px] flex-1 resize-none bg-transparent px-1.5 py-1.5 text-[13px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
-                  />
-
-                  <AuiIf condition={s => !s.thread.isRunning}>
-                    <ComposerPrimitive.Send asChild>
-                      <button
-                        type="button"
-                        title="发送"
-                        className="pressable inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[var(--brand)] text-white shadow-[var(--shadow-xs)] transition-colors hover:bg-[var(--brand-hover)] disabled:opacity-40 disabled:pointer-events-none cursor-pointer"
-                      >
-                        <ArrowUp className="h-4 w-4" />
-                      </button>
-                    </ComposerPrimitive.Send>
-                  </AuiIf>
-
-                  <AuiIf condition={s => s.thread.isRunning}>
-                    <ComposerPrimitive.Cancel asChild>
-                      <button
-                        type="button"
-                        title="停止生成"
-                        className="pressable inline-flex h-8 shrink-0 items-center gap-1 rounded-xl bg-rose-600 px-2.5 text-[11.5px] font-medium text-white shadow-[var(--shadow-xs)] hover:bg-rose-500 cursor-pointer"
-                      >
-                        <Square className="h-3 w-3 fill-current" />
-                        停止
-                      </button>
-                    </ComposerPrimitive.Cancel>
-                  </AuiIf>
-                </div>
-              </ComposerPrimitive.Root>
-            </div>
+            {/* Composer Input with Image/Video Attachment + Mid-Turn Live Steering */}
+            <SimulatorComposer
+              client={client}
+              mediaAdapter={mediaAdapter}
+              onFallbackSend={handleFallbackSend}
+            />
           </ThreadPrimitive.Root>
         </ComposerPrimitive.AttachmentDropzone>
       </AssistantRuntimeProvider>

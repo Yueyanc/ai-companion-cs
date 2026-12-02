@@ -7,6 +7,7 @@ import type {
   CreateQaInput,
   KnowledgeChunkHit,
   KnowledgeDoc,
+  KnowledgeDocOrigin,
   KnowledgeFolder,
   KnowledgeSource,
   KnowledgeSourceType,
@@ -151,6 +152,9 @@ interface DocRow {
   folder_id: string | null;
   doc_token: string;
   doc_type: string;
+  origin?: KnowledgeDocOrigin;
+  manually_modified?: boolean;
+  auto_classified_at?: string | Date | null;
   title: string;
   url: string;
   scope_tag: string;
@@ -444,12 +448,21 @@ export class KnowledgeRepository {
   }
 
   private mapDoc(row: DocRow, includeContent = true): KnowledgeDoc {
+    const inferredOrigin: KnowledgeDocOrigin =
+      row.origin === 'manual' || row.origin === 'feishu_sync'
+        ? row.origin
+        : row.doc_token.startsWith('manual_') || row.doc_type === 'markdown'
+          ? 'manual'
+          : 'feishu_sync';
     return {
       id: row.id,
       sourceId: row.source_id,
       folderId: row.folder_id ?? null,
       docToken: row.doc_token,
       docType: row.doc_type,
+      origin: inferredOrigin,
+      manuallyModified: Boolean(row.manually_modified ?? inferredOrigin === 'manual'),
+      autoClassifiedAt: toIsoOrNull(row.auto_classified_at),
       title: row.title,
       url: row.url,
       scopeTag: row.scope_tag,
@@ -983,6 +996,8 @@ export class KnowledgeRepository {
     folderId?: string | null;
     docToken: string;
     docType?: string;
+    origin?: KnowledgeDocOrigin;
+    manuallyModified?: boolean;
     title: string;
     url?: string;
     scopeTag: string;
@@ -998,6 +1013,11 @@ export class KnowledgeRepository {
     if (incomingTags.length > 0) {
       await this.ensureTagsExist(incomingTags);
     }
+    const defaultOrigin: KnowledgeDocOrigin =
+      params.origin ??
+      (params.docToken.startsWith('manual_') || params.docType === 'markdown'
+        ? 'manual'
+        : 'feishu_sync');
 
     return this.db.transaction(async tx => {
       const existing = await tx.query<{
@@ -1005,9 +1025,12 @@ export class KnowledgeRepository {
         folder_id: string | null;
         tags_json: string;
         scope_tag: string;
-      }>('SELECT id, folder_id, tags_json, scope_tag FROM knowledge_docs WHERE doc_token = $1', [
-        params.docToken
-      ]);
+        origin: KnowledgeDocOrigin;
+        manually_modified: boolean;
+      }>(
+        'SELECT id, folder_id, tags_json, scope_tag, origin, manually_modified FROM knowledge_docs WHERE doc_token = $1',
+        [params.docToken]
+      );
       const docId = existing.rows[0]?.id ?? `doc_${randomUUID().replace(/-/g, '').slice(0, 14)}`;
 
       let effectiveFolderId = params.folderId ?? null;
@@ -1026,6 +1049,13 @@ export class KnowledgeRepository {
           if (params.tags === undefined) effectiveTags = parseStringArray(prev.tags_json);
         }
 
+        // Preserve original provenance on updates; flip manually_modified to TRUE if explicitly modified
+        const effectiveManuallyModified = params.preserveOrgOnUpdate
+          ? Boolean(prev.manually_modified)
+          : params.manuallyModified !== undefined
+            ? Boolean(prev.manually_modified || params.manuallyModified)
+            : Boolean(prev.manually_modified);
+
         await tx.query(
           `UPDATE knowledge_docs
            SET source_id = COALESCE($2, source_id),
@@ -1033,6 +1063,7 @@ export class KnowledgeRepository {
                doc_type = $4, title = $5, url = $6, scope_tag = $7, tags_json = $8,
                revision_id = $9, remote_updated_at = $10,
                content_markdown = $11, summary = $12, chunk_count = $13,
+               manually_modified = $14,
                synced_at = NOW(), updated_at = NOW()
            WHERE id = $1`,
           [
@@ -1048,21 +1079,30 @@ export class KnowledgeRepository {
             params.remoteUpdatedAt ?? null,
             params.contentMarkdown,
             summary,
-            params.chunks.length
+            params.chunks.length,
+            effectiveManuallyModified
           ]
         );
       } else {
+        const initialManuallyModified =
+          params.manuallyModified !== undefined
+            ? Boolean(params.manuallyModified)
+            : defaultOrigin === 'manual';
+
         await tx.query(
           `INSERT INTO knowledge_docs (
-             id, source_id, folder_id, doc_token, doc_type, title, url, scope_tag, tags_json,
+             id, source_id, folder_id, doc_token, doc_type, origin, manually_modified,
+             title, url, scope_tag, tags_json,
              revision_id, remote_updated_at, content_markdown, summary, chunk_count
-           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
+           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`,
           [
             docId,
             params.sourceId ?? null,
             effectiveFolderId,
             params.docToken,
             params.docType ?? 'docx',
+            defaultOrigin,
+            initialManuallyModified,
             params.title,
             params.url ?? '',
             effectiveScope,
@@ -1103,7 +1143,16 @@ export class KnowledgeRepository {
 
   async updateDocMetadata(
     docId: string,
-    patch: { title?: string; folderId?: string | null; tags?: string[]; archived?: boolean }
+    patch: {
+      title?: string;
+      folderId?: string | null;
+      tags?: string[];
+      archived?: boolean;
+      /** Defaults to true (manual user action locks doc against future auto-reclassification). Pass false for AI/system updates. */
+      markManual?: boolean;
+      /** Records timestamp of latest AI classification/screening pass. */
+      touchAutoClassified?: boolean;
+    }
   ): Promise<KnowledgeDoc | null> {
     const existing = await this.getDocById(docId);
     if (!existing) return null;
@@ -1119,6 +1168,14 @@ export class KnowledgeRepository {
     const nextArchived = patch.archived !== undefined ? Boolean(patch.archived) : existing.archived;
     const nextScope =
       patch.tags !== undefined ? (nextTags[0] ?? 'general') : existing.scopeTag;
+    const markManual = patch.markManual !== false;
+    const nextManuallyModified = markManual ? true : existing.manuallyModified;
+    const metadataChanged =
+      nextTitle !== existing.title ||
+      nextFolderId !== existing.folderId ||
+      nextArchived !== existing.archived ||
+      nextScope !== existing.scopeTag ||
+      JSON.stringify(nextTags) !== JSON.stringify(existing.tags);
 
     if (nextTags.length > 0) {
       await this.ensureTagsExist(nextTags);
@@ -1127,9 +1184,26 @@ export class KnowledgeRepository {
     return this.db.transaction(async tx => {
       await tx.query(
         `UPDATE knowledge_docs
-         SET title = $2, folder_id = $3, tags_json = $4, scope_tag = $5, archived = $6, updated_at = NOW()
+         SET title = $2,
+             folder_id = $3,
+             tags_json = $4,
+             scope_tag = $5,
+             archived = $6,
+             manually_modified = $7,
+             auto_classified_at = CASE WHEN $8 THEN NOW() ELSE auto_classified_at END,
+             updated_at = CASE WHEN $9 THEN NOW() ELSE updated_at END
          WHERE id = $1`,
-        [docId, nextTitle, nextFolderId, JSON.stringify(nextTags), nextScope, nextArchived]
+        [
+          docId,
+          nextTitle,
+          nextFolderId,
+          JSON.stringify(nextTags),
+          nextScope,
+          nextArchived,
+          nextManuallyModified,
+          Boolean(patch.touchAutoClassified),
+          markManual || metadataChanged
+        ]
       );
       if (nextScope !== existing.scopeTag) {
         await tx.query('UPDATE knowledge_chunks SET scope_tag = $2 WHERE doc_id = $1', [
@@ -1178,7 +1252,12 @@ export class KnowledgeRepository {
 
         await tx.query(
           `UPDATE knowledge_docs
-           SET folder_id = $2, tags_json = $3, scope_tag = $4, archived = $5, updated_at = NOW()
+           SET folder_id = $2,
+               tags_json = $3,
+               scope_tag = $4,
+               archived = $5,
+               manually_modified = TRUE,
+               updated_at = NOW()
            WHERE id = $1`,
           [docId, nextFolderId, JSON.stringify(nextTags), nextScope, nextArchived]
         );
@@ -1203,7 +1282,7 @@ export class KnowledgeRepository {
     query?: string;
     limit?: number;
   }): Promise<KnowledgeDoc[]> {
-    const limit = Math.min(Math.max(filters?.limit ?? 500, 1), 1000);
+    const limit = Math.min(Math.max(filters?.limit ?? 500, 1), 5000);
     const clauses: string[] = [];
     const params: unknown[] = [];
 

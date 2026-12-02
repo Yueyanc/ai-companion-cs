@@ -9,6 +9,7 @@ import {
   MessageAttachmentSchema,
   PromoteReplyToQaInputSchema,
   SimulatorSendInputSchema,
+  SimulatorSteerInputSchema,
   type MessageAttachment
 } from '@companion/protocol';
 import type {
@@ -499,6 +500,29 @@ export function registerConversationRoutes(
         Connection: 'keep-alive'
       }
     });
+  });
+
+  app.post('/api/simulator/steer', async (request, reply) => {
+    const parsed = SimulatorSteerInputSchema.safeParse(request.body ?? {});
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: 'VALIDATION_ERROR',
+        message: parsed.error.issues[0]?.message ?? '引导消息参数有误'
+      });
+    }
+
+    const normalizedAttachments: MessageAttachment[] = [];
+    for (let i = 0; i < parsed.data.attachments.length; i += 1) {
+      const normalized = await normalizeMediaAttachment(parsed.data.attachments[i]!, i);
+      if (normalized) normalizedAttachments.push(normalized);
+    }
+
+    const result = await deps.orchestrator.steerSimulatorTurn({
+      externalUserId: parsed.data.externalUserId,
+      content: parsed.data.content,
+      attachments: normalizedAttachments
+    });
+    return result;
   });
 
   app.post('/api/simulator/send', async (request, reply) => {

@@ -51,7 +51,7 @@ const ROUTE_META: Record<string, { title: string; subtitle: string }> = {
   },
   '/clients': {
     title: '学员档案与主动跟进',
-    subtitle: '独立记录每位推客的主推项目、拉新阶段、卡点记忆与 48h 窗口跟进任务'
+    subtitle: '独立记录每位推客的长期记忆档案、对话额度与 48h 窗口跟进任务'
   },
   '/plans': {
     title: '陪跑营激活码',

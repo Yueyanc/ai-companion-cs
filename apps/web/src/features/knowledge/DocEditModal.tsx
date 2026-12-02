@@ -236,6 +236,28 @@ export function DocEditModal({
                   <span className="rounded bg-[var(--surface-subtle)] px-1.5 py-0.5 text-[10px] font-medium">
                     {docTypeLabel(doc.docType)}
                   </span>
+                  {doc.origin === 'manual' ? (
+                    <span
+                      className="rounded bg-slate-500/12 px-1.5 py-0.5 text-[10px] font-medium text-slate-600 dark:text-slate-300"
+                      title="手动导入的文档不会参与存量自动再识别"
+                    >
+                      手动导入
+                    </span>
+                  ) : doc.manuallyModified ? (
+                    <span
+                      className="rounded bg-sky-500/12 px-1.5 py-0.5 text-[10px] font-medium text-sky-700 dark:text-sky-300"
+                      title="您已手动移动、修改或归档/恢复过此文档，存量自动再识别将自动跳过保护"
+                    >
+                      已手动整理
+                    </span>
+                  ) : doc.autoClassifiedAt ? (
+                    <span
+                      className="rounded bg-violet-500/12 px-1.5 py-0.5 text-[10px] font-medium text-violet-700 dark:text-violet-300"
+                      title="自动拉取且未手动修改，可随时参与存量自动再识别"
+                    >
+                      AI 自动识别
+                    </span>
+                  ) : null}
                   <span className="tabular-nums">{doc.chunkCount} 切片</span>
                   <span>·</span>
                   <span>更新于 {formatShortDate(doc.updatedAt)}</span>

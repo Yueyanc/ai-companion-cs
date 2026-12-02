@@ -1811,7 +1811,7 @@ describe('@companion/server end-to-end flows', () => {
     }
   });
 
-  it('auto-classifies pulled Feishu docs into existing folders after bulk sync without moving manually organized docs', async () => {
+  it('screens pulled Feishu docs for business relevance: classifies matching docs, archives unrelated docs, and keeps manually organized docs untouched', async () => {
     const rt = await createCompanionServer({ config: makeTestConfig(), enableScheduler: false });
     runtimes.push(rt);
 
@@ -1938,7 +1938,14 @@ describe('@companion/server end-to-end flows', () => {
         phase: string;
         syncedCount: number;
         classifiedCount: number;
-      } = { running: true, phase: 'discovering', syncedCount: 0, classifiedCount: 0 };
+        archivedCount: number;
+      } = {
+        running: true,
+        phase: 'discovering',
+        syncedCount: 0,
+        classifiedCount: 0,
+        archivedCount: 0
+      };
 
       for (let i = 0; i < 60; i += 1) {
         const stRes = await rt.app.inject({
@@ -1954,25 +1961,306 @@ describe('@companion/server end-to-end flows', () => {
       expect(finalStatus.phase).toBe('completed');
       expect(finalStatus.syncedCount).toBe(4);
       expect(finalStatus.classifiedCount).toBe(2);
+      expect(finalStatus.archivedCount).toBe(1);
 
-      const [docsRes, foldersRes] = await Promise.all([
-        rt.app.inject({ method: 'GET', url: '/api/knowledge/docs' }),
-        rt.app.inject({ method: 'GET', url: '/api/knowledge/folders' })
-      ]);
-      const docs = (docsRes.json() as { docs: Array<{ docToken: string; folderId: string | null }> })
-        .docs;
-      const folders = (foldersRes.json() as { folders: Array<{ id: string; name: string }> })
-        .folders;
-      const uncategorizedId = folders.find(f => f.name === '未分类')?.id;
+      const docsRes = await rt.app.inject({ method: 'GET', url: '/api/knowledge/docs' });
+      const docs = (
+        docsRes.json() as {
+          docs: Array<{ docToken: string; folderId: string | null; archived: boolean }>;
+        }
+      ).docs;
 
       const byToken = new Map(docs.map(d => [d.docToken, d]));
       expect(byToken.get('tok_capcut_new')?.folderId).toBe(capcutFolder.id);
+      expect(byToken.get('tok_capcut_new')?.archived).toBe(false);
       expect(byToken.get('tok_faq_new')?.folderId).toBe(faqFolder.id);
+      expect(byToken.get('tok_faq_new')?.archived).toBe(false);
       expect(byToken.get('tok_manual_filed')?.folderId).toBe(customFolder.id);
-      expect(byToken.get('tok_misc_new')?.folderId).toBe(uncategorizedId);
+      expect(byToken.get('tok_manual_filed')?.archived).toBe(false);
+      // Non-business doc (周五聚餐点菜清单) is automatically archived instead of polluting active docs
+      expect(byToken.get('tok_misc_new')?.archived).toBe(true);
     } finally {
       discoverSpy.mockRestore();
       fetchSpy.mockRestore();
     }
+  });
+
+  it('re-identifies untouched auto-synced stock docs while strictly protecting manually imported, moved, edited, and archived docs', async () => {
+    const rt = await createCompanionServer({ config: makeTestConfig(), enableScheduler: false });
+    runtimes.push(rt);
+
+    const createFolder = async (name: string, parentId?: string) => {
+      const res = await rt.app.inject({
+        method: 'POST',
+        url: '/api/knowledge/folders',
+        payload: parentId ? { name, parentId } : { name }
+      });
+      expect(res.statusCode).toBe(201);
+      return (res.json() as { folder: { id: string; name: string } }).folder;
+    };
+
+    const aiParent = await createFolder('02-海外AI与剪辑拉新项目');
+    const capcutFolder = await createFolder('CapCut', aiParent.id);
+    const faqFolder = await createFolder('06-报备回填与结算FAQ');
+    const customFolder = await createFolder('手动专区');
+
+    // 1. Manually imported doc via API (even with non-business title -> MUST NOT be archived or moved)
+    const manualCreateRes = await rt.app.inject({
+      method: 'POST',
+      url: '/api/knowledge/docs/manual',
+      payload: {
+        title: '周五聚餐点菜清单（手动导入）',
+        contentMarkdown: '# 手动导入文档\n这是人工创建的文档，不应被自动再识别归档。',
+        folderId: customFolder.id
+      }
+    });
+    expect(manualCreateRes.statusCode).toBe(201);
+    const manualDoc = (
+      manualCreateRes.json() as { doc: { id: string; origin: string; manuallyModified: boolean } }
+    ).doc;
+    expect(manualDoc.origin).toBe('manual');
+    expect(manualDoc.manuallyModified).toBe(true);
+
+    // Helper to seed auto-synced stock docs (origin = 'feishu_sync', manually_modified = FALSE)
+    const seedAutoStockDoc = async (params: {
+      id: string;
+      token: string;
+      title: string;
+      content: string;
+      folderId: string | null;
+    }) => {
+      await rt.db.query(
+        `INSERT INTO knowledge_docs (
+           id, source_id, folder_id, doc_token, doc_type, origin, manually_modified,
+           title, url, scope_tag, tags_json, revision_id, remote_updated_at,
+           content_markdown, summary, chunk_count
+         ) VALUES ($1, NULL, $2, $3, 'docx', 'feishu_sync', FALSE, $4, $5, 'general', '[]', '1', NOW(), $6, $7, 0)`,
+        [
+          params.id,
+          params.folderId,
+          params.token,
+          params.title,
+          `https://feishu.cn/docx/${params.token}`,
+          params.content,
+          params.content.slice(0, 120)
+        ]
+      );
+    };
+
+    // 2. Auto-synced doc that user later MANUALLY MOVED
+    await seedAutoStockDoc({
+      id: 'doc_auto_moved',
+      token: 'tok_auto_moved',
+      title: 'CapCut手动移动过的教程',
+      content: '# CapCut手动移动过的教程\n海外 CapCut 剪辑拉新教程。',
+      folderId: faqFolder.id
+    });
+    const moveRes = await rt.app.inject({
+      method: 'PATCH',
+      url: '/api/knowledge/docs/doc_auto_moved',
+      payload: { folderId: customFolder.id }
+    });
+    expect(moveRes.statusCode).toBe(200);
+    expect((moveRes.json() as { doc: { manuallyModified: boolean } }).doc.manuallyModified).toBe(
+      true
+    );
+
+    // 3. Auto-synced doc that user later MANUALLY EDITED (content modified)
+    await seedAutoStockDoc({
+      id: 'doc_auto_edited',
+      token: 'tok_auto_edited',
+      title: '周五聚餐点菜记录',
+      content: '# 周五聚餐点菜记录\n原始正文。',
+      folderId: faqFolder.id
+    });
+    const editRes = await rt.app.inject({
+      method: 'PATCH',
+      url: '/api/knowledge/docs/doc_auto_edited',
+      payload: { contentMarkdown: '# 周五聚餐点菜记录\n用户人工补充过的正文内容。' }
+    });
+    expect(editRes.statusCode).toBe(200);
+    expect((editRes.json() as { doc: { manuallyModified: boolean } }).doc.manuallyModified).toBe(
+      true
+    );
+
+    // 4. Auto-synced doc that user MANUALLY ARCHIVED (even though title matches CapCut)
+    await seedAutoStockDoc({
+      id: 'doc_auto_manual_arch',
+      token: 'tok_auto_manual_arch',
+      title: 'CapCut废弃旧版教程',
+      content: '# CapCut废弃旧版教程\n海外 CapCut 旧版流程，人工已归档。',
+      folderId: capcutFolder.id
+    });
+    const archRes = await rt.app.inject({
+      method: 'PATCH',
+      url: '/api/knowledge/docs/doc_auto_manual_arch',
+      payload: { archived: true }
+    });
+    expect(archRes.statusCode).toBe(200);
+    expect((archRes.json() as { doc: { manuallyModified: boolean } }).doc.manuallyModified).toBe(
+      true
+    );
+
+    // 5. Untouched auto-synced business doc currently sitting in wrong folder (faqFolder -> should move to capcutFolder)
+    await seedAutoStockDoc({
+      id: 'doc_stock_capcut',
+      token: 'tok_stock_capcut',
+      title: 'CapCut海外拉新完整SOP',
+      content: '# CapCut海外拉新完整SOP\n详细介绍海外 CapCut 剪辑拉新流程和挂载步骤。',
+      folderId: faqFolder.id
+    });
+
+    // 6. Untouched auto-synced non-business doc sitting in faqFolder (-> should be auto-archived)
+    await seedAutoStockDoc({
+      id: 'doc_stock_junk',
+      token: 'tok_stock_junk',
+      title: '公司团建聚餐报名表',
+      content: '# 公司团建聚餐报名表\n周五晚上六点火锅聚餐接龙。',
+      folderId: faqFolder.id
+    });
+
+    // 7. Untouched auto-synced doc for a folder that doesn't exist yet (小红书) -> auto-archived in pass 1, rescued in pass 2
+    await seedAutoStockDoc({
+      id: 'doc_stock_xhs',
+      token: 'tok_stock_xhs',
+      title: '小红书起号养号实操指南',
+      content: '# 小红书起号养号实操指南\n小红书新号冷启动、养号节奏与笔记发布技巧。',
+      folderId: null
+    });
+
+    // Check pre-run eligible preview counts
+    const preStatusRes = await rt.app.inject({
+      method: 'GET',
+      url: '/api/knowledge/docs/reclassify/status'
+    });
+    expect(preStatusRes.statusCode).toBe(200);
+    const preEligible = (
+      preStatusRes.json() as {
+        status: {
+          eligible: {
+            eligibleActiveCount: number;
+            eligibleAutoArchivedCount: number;
+            skippedManualImportCount: number;
+            skippedManuallyModifiedCount: number;
+            hasTargetFolders: boolean;
+          };
+        };
+      }
+    ).status.eligible;
+    expect(preEligible).toEqual({
+      eligibleActiveCount: 3, // doc_stock_capcut, doc_stock_junk, doc_stock_xhs
+      eligibleAutoArchivedCount: 0,
+      skippedManualImportCount: 1, // manualDoc
+      skippedManuallyModifiedCount: 3, // moved, edited, manually archived
+      hasTargetFolders: true
+    });
+
+    const waitReclassifyDone = async () => {
+      let st: {
+        running: boolean;
+        phase: string;
+        totalCount: number;
+        movedCount: number;
+        restoredCount: number;
+        keptCount: number;
+        archivedCount: number;
+        skippedProtectedCount: number;
+      } = {
+        running: true,
+        phase: 'scanning',
+        totalCount: 0,
+        movedCount: 0,
+        restoredCount: 0,
+        keptCount: 0,
+        archivedCount: 0,
+        skippedProtectedCount: 0
+      };
+      for (let i = 0; i < 60; i += 1) {
+        const res = await rt.app.inject({
+          method: 'GET',
+          url: '/api/knowledge/docs/reclassify/status'
+        });
+        st = (res.json() as { status: typeof st }).status;
+        if (!st.running) break;
+        await new Promise(resolve => setTimeout(resolve, 30));
+      }
+      return st;
+    };
+
+    // Pass 1: Re-identify active untouched auto-synced stock docs
+    const start1 = await rt.app.inject({
+      method: 'POST',
+      url: '/api/knowledge/docs/reclassify/start',
+      payload: { includeAutoArchived: false }
+    });
+    expect(start1.statusCode).toBe(202);
+    const pass1 = await waitReclassifyDone();
+    expect(pass1.phase).toBe('completed');
+    expect(pass1.totalCount).toBe(3);
+    expect(pass1.movedCount).toBe(1); // doc_stock_capcut -> capcutFolder
+    expect(pass1.archivedCount).toBe(2); // doc_stock_junk + doc_stock_xhs
+    expect(pass1.skippedProtectedCount).toBe(4); // 1 manual import + 3 manually modified
+
+    const docsAfter1Res = await rt.app.inject({ method: 'GET', url: '/api/knowledge/docs' });
+    const docsAfter1 = new Map(
+      (
+        docsAfter1Res.json() as {
+          docs: Array<{
+            id: string;
+            folderId: string | null;
+            archived: boolean;
+            manuallyModified: boolean;
+          }>;
+        }
+      ).docs.map(d => [d.id, d])
+    );
+
+    // Protected docs untouched
+    expect(docsAfter1.get(manualDoc.id)?.folderId).toBe(customFolder.id);
+    expect(docsAfter1.get(manualDoc.id)?.archived).toBe(false);
+    expect(docsAfter1.get('doc_auto_moved')?.folderId).toBe(customFolder.id);
+    expect(docsAfter1.get('doc_auto_moved')?.archived).toBe(false);
+    expect(docsAfter1.get('doc_auto_edited')?.folderId).toBe(faqFolder.id);
+    expect(docsAfter1.get('doc_auto_edited')?.archived).toBe(false);
+    expect(docsAfter1.get('doc_auto_manual_arch')?.archived).toBe(true);
+
+    // Auto stock docs reclassified / auto-archived while remaining manuallyModified = false
+    expect(docsAfter1.get('doc_stock_capcut')?.folderId).toBe(capcutFolder.id);
+    expect(docsAfter1.get('doc_stock_capcut')?.archived).toBe(false);
+    expect(docsAfter1.get('doc_stock_capcut')?.manuallyModified).toBe(false);
+    expect(docsAfter1.get('doc_stock_junk')?.archived).toBe(true);
+    expect(docsAfter1.get('doc_stock_junk')?.manuallyModified).toBe(false);
+    expect(docsAfter1.get('doc_stock_xhs')?.archived).toBe(true);
+    expect(docsAfter1.get('doc_stock_xhs')?.manuallyModified).toBe(false);
+
+    // Pass 2: User adds a new 小红书 folder and runs re-identification with includeAutoArchived: true
+    const xhsFolder = await createFolder('05-小红书起号养号');
+    const start2 = await rt.app.inject({
+      method: 'POST',
+      url: '/api/knowledge/docs/reclassify/start',
+      payload: { includeAutoArchived: true }
+    });
+    expect(start2.statusCode).toBe(202);
+    const pass2 = await waitReclassifyDone();
+    expect(pass2.phase).toBe('completed');
+    expect(pass2.totalCount).toBe(3); // doc_stock_capcut (kept) + doc_stock_junk (kept archived) + doc_stock_xhs (restored!)
+    expect(pass2.restoredCount).toBe(1);
+    expect(pass2.keptCount).toBe(2);
+    expect(pass2.archivedCount).toBe(0);
+    expect(pass2.skippedProtectedCount).toBe(4);
+
+    const docsAfter2Res = await rt.app.inject({ method: 'GET', url: '/api/knowledge/docs' });
+    const docsAfter2 = new Map(
+      (
+        docsAfter2Res.json() as {
+          docs: Array<{ id: string; folderId: string | null; archived: boolean }>;
+        }
+      ).docs.map(d => [d.id, d])
+    );
+    expect(docsAfter2.get('doc_stock_xhs')?.archived).toBe(false);
+    expect(docsAfter2.get('doc_stock_xhs')?.folderId).toBe(xhsFolder.id);
+    expect(docsAfter2.get('doc_stock_junk')?.archived).toBe(true);
+    // Manually archived CapCut doc MUST STILL remain archived!
+    expect(docsAfter2.get('doc_auto_manual_arch')?.archived).toBe(true);
   });
 });

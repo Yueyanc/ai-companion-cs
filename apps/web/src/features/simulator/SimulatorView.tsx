@@ -40,32 +40,24 @@ const TESTER_PRESETS: Array<{
   label: string;
   nickname: string;
   tier: ClientTier;
-  industry: string;
-  stage: string;
   allowedScopes: string[];
 }> = [
   {
     label: '纯小白新手',
     nickname: '新手小白小陈',
     tier: 'personal',
-    industry: 'AI剪辑/小说推文',
-    stage: 'Day1-首次了解选项目',
     allowedScopes: ['*']
   },
   {
     label: 'CapCut 出单推客',
     nickname: '海外推客阿杰',
     tier: 'personal',
-    industry: 'CapCut海外拉新',
-    stage: 'Day5-发视频冲量回填',
     allowedScopes: ['*']
   },
   {
     label: '团长代理达人',
     nickname: '合作团长琳姐',
     tier: 'agency',
-    industry: '多项目团队放量',
-    stage: '稳定带队扩量',
     allowedScopes: ['*']
   }
 ];
@@ -88,8 +80,6 @@ export function SimulatorView() {
   const [newNickname, setNewNickname] = useState('');
   const [newExternalId, setNewExternalId] = useState('');
   const [newTier, setNewTier] = useState<ClientTier>('personal');
-  const [newIndustry, setNewIndustry] = useState('');
-  const [newStage, setNewStage] = useState('');
   const [newAllScopes, setNewAllScopes] = useState(true);
   const [newSelectedTags, setNewSelectedTags] = useState<string[]>(['通用']);
 
@@ -106,8 +96,6 @@ export function SimulatorView() {
       setCreateOpen(false);
       setNewNickname('');
       setNewExternalId('');
-      setNewIndustry('');
-      setNewStage('');
       setNewAllScopes(true);
       toast.success(`已创建测试员「${created.client.nickname}」`);
     },
@@ -131,7 +119,6 @@ export function SimulatorView() {
         externalUserId: 'sim_creator_001',
         nickname: '测试学员小陈',
         tier: 'personal',
-        stage: 'Day1-新手选项目',
         allowedScopes: ['*']
       });
     }
@@ -227,8 +214,7 @@ export function SimulatorView() {
     return testers.filter(
       t =>
         t.client.nickname.toLowerCase().includes(q) ||
-        t.client.externalUserId.toLowerCase().includes(q) ||
-        t.client.industry.toLowerCase().includes(q)
+        t.client.externalUserId.toLowerCase().includes(q)
     );
   }, [testers, testerSearch]);
 
@@ -258,8 +244,6 @@ export function SimulatorView() {
       externalUserId: newExternalId.trim() || undefined,
       nickname: newNickname.trim(),
       tier: newTier,
-      industry: newIndustry.trim() || undefined,
-      stage: newStage.trim() || undefined,
       allowedScopes: newAllScopes
         ? ['*']
         : newSelectedTags.length > 0
@@ -468,18 +452,6 @@ export function SimulatorView() {
             <>
               <div className="grid grid-cols-2 gap-2 text-xs">
                 <div className="rounded-xl bg-[var(--surface-canvas)] p-2.5">
-                  <div className="text-[10px] text-[var(--text-muted)]">拉新阶段</div>
-                  <div className="mt-0.5 truncate font-medium text-[var(--text-primary)]">
-                    {activeClient.stage}
-                  </div>
-                </div>
-                <div className="rounded-xl bg-[var(--surface-canvas)] p-2.5">
-                  <div className="text-[10px] text-[var(--text-muted)]">主推项目/赛道</div>
-                  <div className="mt-0.5 truncate font-medium text-[var(--text-primary)]">
-                    {activeClient.industry || '待 AI 识别'}
-                  </div>
-                </div>
-                <div className="rounded-xl bg-[var(--surface-canvas)] p-2.5">
                   <div className="text-[10px] text-[var(--text-muted)]">今日对话额度</div>
                   <div className="mt-0.5 font-medium tabular-nums text-[var(--text-primary)]">
                     {activeClient.dailyUsedCount} / {activeClient.dailyQuota}
@@ -614,8 +586,6 @@ export function SimulatorView() {
                   onClick={() => {
                     setNewNickname(p.nickname);
                     setNewTier(p.tier);
-                    setNewIndustry(p.industry);
-                    setNewStage(p.stage);
                     setNewAllScopes(true);
                   }}
                   className="pressable rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-canvas)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--text-secondary)] hover:border-[var(--brand-border)] hover:text-[var(--brand)] cursor-pointer"
@@ -654,29 +624,16 @@ export function SimulatorView() {
             </div>
           </div>
 
-          <div className="grid gap-3 sm:grid-cols-2">
-            <label className="block space-y-1">
-              <span className="text-xs font-medium">主推方向（可选）</span>
-              <input
-                type="text"
-                value={newIndustry}
-                onChange={e => setNewIndustry(e.target.value)}
-                placeholder="如 CapCut / 红果短剧"
-                className="h-9 w-full rounded-xl border border-[var(--border-strong)] bg-[var(--surface-canvas)] px-3 text-xs focus:border-[var(--brand)] focus:outline-none"
-              />
-            </label>
-
-            <label className="block space-y-1">
-              <span className="text-xs font-medium">自定义 ID（留空自动生成）</span>
-              <input
-                type="text"
-                value={newExternalId}
-                onChange={e => setNewExternalId(e.target.value)}
-                placeholder="sim_..."
-                className="h-9 w-full rounded-xl border border-[var(--border-strong)] bg-[var(--surface-canvas)] px-3 font-mono text-xs focus:border-[var(--brand)] focus:outline-none"
-              />
-            </label>
-          </div>
+          <label className="block space-y-1">
+            <span className="text-xs font-medium">自定义 ID（留空自动生成）</span>
+            <input
+              type="text"
+              value={newExternalId}
+              onChange={e => setNewExternalId(e.target.value)}
+              placeholder="sim_..."
+              className="h-9 w-full rounded-xl border border-[var(--border-strong)] bg-[var(--surface-canvas)] px-3 font-mono text-xs focus:border-[var(--brand)] focus:outline-none"
+            />
+          </label>
 
           <div className="space-y-1.5">
             <div className="flex items-center justify-between text-xs">
