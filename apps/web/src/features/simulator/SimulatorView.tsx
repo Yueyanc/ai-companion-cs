@@ -29,6 +29,7 @@ import {
   DialogHeader,
   DialogTitle
 } from '../../components/ui/dialog';
+import { Select } from '../../components/ui/select';
 import { Skeleton } from '../../components/ui/skeleton';
 import { useTagsQuery } from '../../hooks/use-knowledge-queries';
 import { queryKeys } from '../../lib/query-client';
@@ -443,19 +444,23 @@ export function SimulatorView() {
               <h3 className="text-xs font-semibold text-[var(--text-primary)]">学员画像与身份</h3>
             </div>
             {activeClient ? (
-              <select
+              <Select
+                size="xs"
+                align="end"
                 value={activeClient.tier}
-                onChange={e =>
+                ariaLabel="切换学员身份"
+                className="w-auto min-w-[112px] border-[var(--border-subtle)] font-medium"
+                options={[
+                  { value: 'personal', label: 'C 端陪跑学员' },
+                  { value: 'agency', label: '重点合作团长' }
+                ]}
+                onValueChange={val =>
                   updateClientMutation.mutate({
                     id: activeClient.id,
-                    patch: { tier: e.target.value as ClientTier }
+                    patch: { tier: val as ClientTier }
                   })
                 }
-                className="h-7 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-canvas)] px-2 text-[11px] font-medium focus:border-[var(--brand)] focus:outline-none"
-              >
-                <option value="personal">C 端陪跑学员</option>
-                <option value="agency">重点合作团长</option>
-              </select>
+              />
             ) : null}
           </div>
 
@@ -634,17 +639,19 @@ export function SimulatorView() {
               />
             </label>
 
-            <label className="block space-y-1">
+            <div className="block space-y-1">
               <span className="text-xs font-medium">学员身份</span>
-              <select
+              <Select
                 value={newTier}
-                onChange={e => setNewTier(e.target.value as ClientTier)}
-                className="h-9 w-full rounded-xl border border-[var(--border-strong)] bg-[var(--surface-canvas)] px-2.5 text-xs focus:border-[var(--brand)] focus:outline-none"
-              >
-                <option value="personal">C 端陪跑学员</option>
-                <option value="agency">重点合作团长</option>
-              </select>
-            </label>
+                onValueChange={val => setNewTier(val as ClientTier)}
+                ariaLabel="学员身份"
+                className="rounded-xl text-xs"
+                options={[
+                  { value: 'personal', label: 'C 端陪跑学员' },
+                  { value: 'agency', label: '重点合作团长' }
+                ]}
+              />
+            </div>
           </div>
 
           <div className="grid gap-3 sm:grid-cols-2">

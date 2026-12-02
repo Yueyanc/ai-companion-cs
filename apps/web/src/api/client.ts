@@ -23,6 +23,8 @@ import type {
   FeishuChatGroupItem,
   FeishuQrAuthSession,
   FeishuQrScopePreset,
+  FetchModelsInput,
+  FetchModelsResult,
   FollowupJob,
   IngestQaTranscriptInput,
   KnowledgeChunkHit,
@@ -39,6 +41,7 @@ import type {
   QaStatus,
   ReembedDocsResult,
   RuntimeSettingsView,
+  SettingsTestInput,
   SettingsTestKind,
   SettingsTestResult,
   SimulatorSendInput,
@@ -620,10 +623,21 @@ export const companionApi = {
     });
     return data.settings;
   },
-  async testSetting(kind: SettingsTestKind): Promise<SettingsTestResult> {
+  async testSetting(
+    kindOrInput: SettingsTestKind | SettingsTestInput
+  ): Promise<SettingsTestResult> {
+    const payload: SettingsTestInput =
+      typeof kindOrInput === 'string' ? { kind: kindOrInput } : kindOrInput;
     const data = await req<{ result: SettingsTestResult }>('/api/settings/test', {
       method: 'POST',
-      body: JSON.stringify({ kind })
+      body: JSON.stringify(payload)
+    });
+    return data.result;
+  },
+  async fetchRemoteModels(input: FetchModelsInput): Promise<FetchModelsResult> {
+    const data = await req<{ result: FetchModelsResult }>('/api/settings/models/fetch', {
+      method: 'POST',
+      body: JSON.stringify(input)
     });
     return data.result;
   },

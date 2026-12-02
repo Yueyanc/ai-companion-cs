@@ -50,6 +50,7 @@ import {
   DialogHeader,
   DialogTitle
 } from '../../components/ui/dialog';
+import { Select } from '../../components/ui/select';
 import { queryKeys } from '../../lib/query-client';
 import { cn } from '../../lib/utils';
 
@@ -913,15 +914,17 @@ export function QaEditorDialog({
               placeholder="标签"
               className="h-8 rounded-lg border border-[var(--border-strong)] bg-[var(--surface-canvas)] px-2.5 focus:border-[var(--brand)] focus:outline-none"
             />
-            <select
+            <Select
+              size="sm"
               value={riskLevel}
-              onChange={e => setRiskLevel(e.target.value as QaRiskLevel)}
-              className="h-8 rounded-lg border border-[var(--border-strong)] bg-[var(--surface-canvas)] px-2 focus:border-[var(--brand)] focus:outline-none"
-            >
-              <option value="low">常规</option>
-              <option value="medium">流程变动</option>
-              <option value="high">高敏规则</option>
-            </select>
+              onValueChange={val => setRiskLevel(val as QaRiskLevel)}
+              ariaLabel="风险等级"
+              options={[
+                { value: 'low', label: '常规' },
+                { value: 'medium', label: '流程变动' },
+                { value: 'high', label: '高敏规则' }
+              ]}
+            />
             <div className="relative">
               <Clock className="pointer-events-none absolute left-2 top-1/2 h-3 w-3 -translate-y-1/2 text-[var(--text-muted)]" />
               <input

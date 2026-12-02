@@ -27,13 +27,14 @@ import { useSearchParams } from 'react-router';
 import { toast } from 'sonner';
 import { companionApi } from '../../api/client';
 import { Button } from '../../components/ui/button';
+import { Select } from '../../components/ui/select';
 import { Skeleton } from '../../components/ui/skeleton';
 import { HelpTip } from '../../components/ui/tooltip';
 import { queryKeys } from '../../lib/query-client';
 import { cn, formatShortDate } from '../../lib/utils';
+import { LlmProvidersPane } from './LlmProvidersPane';
 import {
   SETTING_INPUT_CLASS,
-  SETTING_SELECT_CLASS,
   SecretFieldRow,
   SettingDisclosure,
   SettingGroup,
@@ -57,7 +58,6 @@ const VALID_TABS = new Set<SettingsTabId>([
 ]);
 
 interface SettingsFormDraft {
-  llm: { baseUrl: string; model: string; apiKey: SecretDraft };
   embedding: { baseUrl: string; model: string; apiKey: SecretDraft };
   rerank: { baseUrl: string; model: string; apiKey: SecretDraft };
   feishu: {
@@ -82,29 +82,6 @@ interface SettingsFormDraft {
     extraHandoffKeywords: string;
   };
 }
-
-const LLM_PRESETS = [
-  { id: 'deepseek', label: 'DeepSeek', baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
-  {
-    id: 'qwen',
-    label: '通义千问',
-    baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
-    model: 'qwen-plus'
-  },
-  {
-    id: 'siliconflow',
-    label: '硅基流动',
-    baseUrl: 'https://api.siliconflow.cn/v1',
-    model: 'deepseek-ai/DeepSeek-V3'
-  },
-  {
-    id: 'doubao',
-    label: '火山方舟 · 豆包',
-    baseUrl: 'https://ark.cn-beijing.volces.com/api/v3',
-    model: 'doubao-1-5-pro-32k-250115'
-  },
-  { id: 'openai', label: 'OpenAI', baseUrl: 'https://api.openai.com/v1', model: 'gpt-4o-mini' }
-] as const;
 
 const RETRIEVAL_PRESETS = [
   {
@@ -165,7 +142,6 @@ const FEISHU_MODES: Array<{ value: FeishuMode; label: string; desc: string }> = 
 
 function buildDraftFromServer(s: RuntimeSettingsView): SettingsFormDraft {
   return {
-    llm: { baseUrl: s.llm.baseUrl, model: s.llm.model, apiKey: undefined },
     embedding: { baseUrl: s.embedding.baseUrl, model: s.embedding.model, apiKey: undefined },
     rerank: { baseUrl: s.rerank.baseUrl, model: s.rerank.model, apiKey: undefined },
     feishu: {
@@ -194,11 +170,6 @@ function buildDraftFromServer(s: RuntimeSettingsView): SettingsFormDraft {
 
 function buildUpdatePayload(draft: SettingsFormDraft): UpdateRuntimeSettingsInput {
   return {
-    llm: {
-      baseUrl: draft.llm.baseUrl,
-      model: draft.llm.model,
-      ...(draft.llm.apiKey !== undefined ? { apiKey: draft.llm.apiKey } : {})
-    },
     embedding: {
       baseUrl: draft.embedding.baseUrl,
       model: draft.embedding.model,
@@ -292,13 +263,6 @@ export function SettingsView() {
     if (!settings || !draft) return dirty;
 
     if (
-      draft.llm.baseUrl !== settings.llm.baseUrl ||
-      draft.llm.model !== settings.llm.model ||
-      draft.llm.apiKey !== undefined
-    ) {
-      dirty.add('llm');
-    }
-    if (
       draft.embedding.baseUrl !== settings.embedding.baseUrl ||
       draft.embedding.model !== settings.embedding.model ||
       draft.embedding.apiKey !== undefined ||
@@ -341,13 +305,17 @@ export function SettingsView() {
   const isDirty = dirtyTabs.size > 0;
 
   const saveMutation = useMutation({
-    mutationFn: (payload: UpdateRuntimeSettingsInput) => companionApi.updateSettings(payload),
-    onSuccess: updated => {
+    mutationFn: ({ payload }: { payload: UpdateRuntimeSettingsInput; toastMsg?: string }) =>
+      companionApi.updateSettings(payload),
+    onSuccess: (updated, vars) => {
       qc.setQueryData(queryKeys.settings, updated);
-      setDraft(buildDraftFromServer(updated));
+      // Only overwrite draft when non-LLM settings were explicitly part of this save
+      if (vars.payload.embedding || vars.payload.rerank || vars.payload.feishu || vars.payload.wecom || vars.payload.agent) {
+        setDraft(buildDraftFromServer(updated));
+      }
       void qc.invalidateQueries({ queryKey: queryKeys.overview });
       void qc.invalidateQueries({ queryKey: queryKeys.feishuAuth });
-      toast.success('配置已保存并热生效');
+      toast.success(vars.toastMsg || '配置已保存并热生效');
     },
     onError: err => {
       toast.error(err instanceof Error ? err.message : '保存设置失败');
@@ -357,7 +325,7 @@ export function SettingsView() {
   const reembedMutation = useMutation({
     mutationFn: async () => {
       if (isDirty && draft) {
-        await saveMutation.mutateAsync(buildUpdatePayload(draft));
+        await saveMutation.mutateAsync({ payload: buildUpdatePayload(draft) });
       }
       return companionApi.reembedAllDocs();
     },
@@ -375,8 +343,15 @@ export function SettingsView() {
 
   const handleSave = useCallback(async () => {
     if (!draft) return;
-    await saveMutation.mutateAsync(buildUpdatePayload(draft));
+    await saveMutation.mutateAsync({ payload: buildUpdatePayload(draft) });
   }, [draft, saveMutation]);
+
+  const handleDirectSave = useCallback(
+    async (payload: UpdateRuntimeSettingsInput, successMsg?: string) => {
+      await saveMutation.mutateAsync({ payload, toastMsg: successMsg });
+    },
+    [saveMutation]
+  );
 
   // Cmd/Ctrl + S shortcut when dirty
   useEffect(() => {
@@ -400,7 +375,7 @@ export function SettingsView() {
     setTestingKind(kind);
     try {
       if (isDirty) {
-        await saveMutation.mutateAsync(buildUpdatePayload(draft));
+        await saveMutation.mutateAsync({ payload: buildUpdatePayload(draft) });
       }
       const res = await companionApi.testSetting(kind);
       setTestResults(prev => ({ ...prev, [kind]: res }));
@@ -442,9 +417,9 @@ export function SettingsView() {
 
   if (isLoading || !settings || !draft) {
     return (
-      <div className="mx-auto max-w-[1040px]">
+      <div className="mx-auto max-w-[1140px]">
         <div className="flex flex-col overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-card)] md:min-h-[560px] md:flex-row">
-          <div className="border-b border-[var(--border-subtle)] p-3 md:w-[212px] md:border-b-0 md:border-r space-y-2">
+          <div className="border-b border-[var(--border-subtle)] p-3 md:w-[196px] md:border-b-0 md:border-r space-y-2">
             <Skeleton className="h-8 w-full rounded-lg" />
             <Skeleton className="h-8 w-full rounded-lg" />
             <Skeleton className="h-8 w-full rounded-lg" />
@@ -477,11 +452,7 @@ export function SettingsView() {
           id: 'llm',
           label: '大模型',
           icon: Sparkles,
-          dot: dirtyTabs.has('llm')
-            ? 'dirty'
-            : !settings.llm.apiKey.configured
-              ? 'pending'
-              : undefined
+          dot: !settings.llm.apiKey.configured ? 'pending' : undefined
         },
         {
           id: 'retrieval',
@@ -529,9 +500,6 @@ export function SettingsView() {
 
   const flatNavItems = navGroups.flatMap(g => g.items);
 
-  const matchedLlmPresetId =
-    LLM_PRESETS.find(p => p.baseUrl === draft.llm.baseUrl && p.model === draft.llm.model)?.id ?? '';
-
   const matchedRetrievalPresetId =
     RETRIEVAL_PRESETS.find(
       p => p.embeddingModel === draft.embedding.model && p.rerankModel === draft.rerank.model
@@ -541,7 +509,7 @@ export function SettingsView() {
     FEISHU_MODES.find(m => m.value === draft.feishu.mode) ?? FEISHU_MODES[0]!;
 
   return (
-    <div className="mx-auto max-w-[1040px] pb-6">
+    <div className="mx-auto max-w-[1140px] pb-6">
       {/* Folo-inspired Split-Pane Settings Container */}
       <div className="flex flex-col overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-card)] shadow-[var(--shadow-xs)] md:min-h-[calc(100vh-6.25rem)] md:flex-row">
         {/* Mobile Horizontal Tab Bar */}
@@ -578,7 +546,7 @@ export function SettingsView() {
         </nav>
 
         {/* Desktop Left Rail (Folo-style clean grouped sidebar) */}
-        <aside className="hidden md:flex md:w-[212px] md:shrink-0 md:flex-col md:justify-between border-r border-[var(--border-subtle)] bg-[var(--surface-sidebar)]/55 p-3">
+        <aside className="hidden md:flex md:w-[196px] md:shrink-0 md:flex-col md:justify-between border-r border-[var(--border-subtle)] bg-[var(--surface-sidebar)]/55 p-3">
           <nav aria-label="设置分类" className="space-y-4">
             {navGroups.map(group => (
               <div key={group.title} className="space-y-0.5">
@@ -635,115 +603,15 @@ export function SettingsView() {
         </aside>
 
         {/* Right Active Settings Pane */}
-        <div className="relative flex min-w-0 flex-1 flex-col justify-between px-5 py-5 sm:px-8 sm:py-6">
-          <div className="w-full max-w-[680px]">
-            {/* TAB 1: LLM */}
+        <div className="relative flex min-w-0 flex-1 flex-col justify-between px-5 py-5 sm:px-7 sm:py-6">
+          <div className={cn('w-full', activeTab === 'llm' ? 'max-w-none' : 'max-w-[680px]')}>
+            {/* TAB 1: LLM (Cherry Studio + LobeChat Provider Hub) */}
             {activeTab === 'llm' ? (
-              <div className="space-y-5">
-                <SettingsPaneHeader
-                  title="大模型"
-                  help="驱动 AI 陪跑教练自主工具调用、回答学员问题、沉淀记忆及从飞书群提炼 Q&A 草稿。"
-                  badge={
-                    <StatusPill
-                      tone={settings.llm.apiKey.configured ? 'ready' : 'pending'}
-                      label={settings.llm.apiKey.configured ? '已就绪' : '待配置'}
-                    />
-                  }
-                  action={
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      disabled={testingKind !== null || saveMutation.isPending}
-                      onClick={() => void handleTest('llm')}
-                    >
-                      {testingKind === 'llm' ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      ) : (
-                        <Wand2 className="h-3.5 w-3.5" />
-                      )}
-                      测试连接
-                    </Button>
-                  }
-                />
-
-                <SettingGroup>
-                  <SettingRow
-                    label="服务商预设"
-                    help="一键填入常用 OpenAI 兼容厂商的接口地址与推荐模型"
-                  >
-                    <select
-                      value={matchedLlmPresetId}
-                      onChange={e => {
-                        const preset = LLM_PRESETS.find(p => p.id === e.target.value);
-                        if (!preset) return;
-                        setDraft(prev =>
-                          prev
-                            ? {
-                                ...prev,
-                                llm: {
-                                  ...prev.llm,
-                                  baseUrl: preset.baseUrl,
-                                  model: preset.model
-                                }
-                              }
-                            : prev
-                        );
-                      }}
-                      className={SETTING_SELECT_CLASS}
-                    >
-                      <option value="">自定义配置</option>
-                      {LLM_PRESETS.map(preset => (
-                        <option key={preset.id} value={preset.id}>
-                          {preset.label}（{preset.model}）
-                        </option>
-                      ))}
-                    </select>
-                  </SettingRow>
-
-                  <SecretFieldRow
-                    label="API Key"
-                    status={settings.llm.apiKey}
-                    draftValue={draft.llm.apiKey}
-                    onChange={val =>
-                      setDraft(prev => (prev ? { ...prev, llm: { ...prev.llm, apiKey: val } } : prev))
-                    }
-                    placeholder="sk-..."
-                  />
-
-                  <SettingRow label="模型名称" help="例如 deepseek-chat、qwen-plus、gpt-4o-mini">
-                    <input
-                      type="text"
-                      value={draft.llm.model}
-                      onChange={e =>
-                        setDraft(prev =>
-                          prev ? { ...prev, llm: { ...prev.llm, model: e.target.value } } : prev
-                        )
-                      }
-                      placeholder="deepseek-chat"
-                      className={SETTING_INPUT_CLASS}
-                    />
-                  </SettingRow>
-
-                  <SettingRow label="Base URL" help="OpenAI 兼容接口地址，无需带末尾 /chat/completions">
-                    <input
-                      type="text"
-                      value={draft.llm.baseUrl}
-                      onChange={e =>
-                        setDraft(prev =>
-                          prev ? { ...prev, llm: { ...prev.llm, baseUrl: e.target.value } } : prev
-                        )
-                      }
-                      placeholder="https://api.deepseek.com/v1"
-                      className={SETTING_INPUT_CLASS}
-                    />
-                  </SettingRow>
-                </SettingGroup>
-
-                <TestResultBanner
-                  result={testResults.llm}
-                  onDismiss={() => setTestResults(prev => ({ ...prev, llm: undefined }))}
-                />
-              </div>
+              <LlmProvidersPane
+                settings={settings}
+                onSaveSettings={handleDirectSave}
+                isSaving={saveMutation.isPending}
+              />
             ) : null}
 
             {/* TAB 2: RETRIEVAL (EMBEDDING & RERANK) */}
@@ -797,10 +665,18 @@ export function SettingsView() {
                     label="检索预设"
                     help="自动协商 1024 维 MRL 向量，兼容 /rerank 与百炼 /reranks 接口"
                   >
-                    <select
+                    <Select
                       value={matchedRetrievalPresetId}
-                      onChange={e => {
-                        const preset = RETRIEVAL_PRESETS.find(p => p.id === e.target.value);
+                      ariaLabel="检索预设"
+                      options={[
+                        { value: '', label: '自定义配置' },
+                        ...RETRIEVAL_PRESETS.map(preset => ({
+                          value: preset.id,
+                          label: preset.label
+                        }))
+                      ]}
+                      onValueChange={val => {
+                        const preset = RETRIEVAL_PRESETS.find(p => p.id === val);
                         if (!preset) return;
                         setDraft(prev =>
                           prev
@@ -826,15 +702,7 @@ export function SettingsView() {
                             : prev
                         );
                       }}
-                      className={SETTING_SELECT_CLASS}
-                    >
-                      <option value="">自定义配置</option>
-                      {RETRIEVAL_PRESETS.map(preset => (
-                        <option key={preset.id} value={preset.id}>
-                          {preset.label}
-                        </option>
-                      ))}
-                    </select>
+                    />
                   </SettingRow>
                 </SettingGroup>
 
@@ -868,26 +736,6 @@ export function SettingsView() {
                       )
                     }
                     placeholder="sk-..."
-                    extraAction={
-                      typeof draft.llm.apiKey === 'string' && draft.llm.apiKey.trim() ? (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setDraft(prev =>
-                              prev
-                                ? {
-                                    ...prev,
-                                    embedding: { ...prev.embedding, apiKey: prev.llm.apiKey }
-                                  }
-                                : prev
-                            )
-                          }
-                          className="text-[11px] font-medium text-[var(--brand)] hover:underline"
-                        >
-                          复用 LLM Key
-                        </button>
-                      ) : null
-                    }
                   />
 
                   <SettingRow label="模型名称">
@@ -1494,8 +1342,8 @@ export function SettingsView() {
             {activeTab === 'version' ? <VersionManagementCard /> : null}
           </div>
 
-          {/* Floating Unsaved Changes Bar (only shown when dirty) */}
-          {isDirty ? (
+          {/* Floating Unsaved Changes Bar (only shown when non-LLM tabs are dirty) */}
+          {isDirty && activeTab !== 'llm' ? (
             <div className="sticky bottom-3 z-20 mt-8 flex justify-center">
               <div className="chat-msg-enter flex items-center gap-3 rounded-xl border border-[var(--border-strong)] bg-[var(--surface-card)]/95 px-3.5 py-2 shadow-[var(--shadow-md)] backdrop-blur-md">
                 <div className="flex items-center gap-2 text-[12.5px] font-medium text-[var(--text-primary)]">

@@ -17,9 +17,6 @@ export type SecretDraft = string | null | undefined; // undefined=unchanged, str
 export const SETTING_INPUT_CLASS =
   'h-9 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--surface-canvas)]/75 px-3 text-[13px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)]/75 transition-colors focus:border-[var(--brand)] focus:bg-[var(--surface-card)] focus:outline-none focus:ring-2 focus:ring-[var(--brand)]/15';
 
-export const SETTING_SELECT_CLASS =
-  'h-9 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--surface-canvas)]/75 px-2.5 text-[13px] text-[var(--text-primary)] transition-colors focus:border-[var(--brand)] focus:bg-[var(--surface-card)] focus:outline-none focus:ring-2 focus:ring-[var(--brand)]/15 disabled:opacity-50';
-
 export function StatusPill({
   tone,
   label,

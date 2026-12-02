@@ -1,4 +1,5 @@
 import {
+  FetchModelsInputSchema,
   SettingsTestInputSchema,
   UpdateRuntimeSettingsInputSchema
 } from '@companion/protocol';
@@ -37,7 +38,19 @@ export function registerSettingsRoutes(
         message: parsed.error.issues[0]?.message ?? '请指定测试项'
       });
     }
-    const result = await deps.settingsManager.testConnection(parsed.data.kind);
+    const result = await deps.settingsManager.testConnection(parsed.data);
+    return { result };
+  });
+
+  app.post('/api/settings/models/fetch', async (request, reply) => {
+    const parsed = FetchModelsInputSchema.safeParse(request.body ?? {});
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: 'VALIDATION_ERROR',
+        message: parsed.error.issues[0]?.message ?? '请填写有效的接口地址'
+      });
+    }
+    const result = await deps.settingsManager.fetchRemoteModels(parsed.data);
     return { result };
   });
 

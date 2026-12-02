@@ -5,6 +5,7 @@ import { useState } from 'react';
 import { toast } from 'sonner';
 import { companionApi } from '../../api/client';
 import { Button } from '../../components/ui/button';
+import { Select } from '../../components/ui/select';
 import { queryKeys } from '../../lib/query-client';
 
 export function PersonalPlansView() {
@@ -81,14 +82,15 @@ export function PersonalPlansView() {
             </div>
             <div>
               <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">学员身份</label>
-              <select
+              <Select
                 value={tier}
-                onChange={e => setTier(e.target.value as ClientTier)}
-                className="h-9 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--surface-canvas)] px-2 focus:border-[var(--brand)] focus:outline-none"
-              >
-                <option value="personal">C 端陪跑学员</option>
-                <option value="agency">重点合作团长</option>
-              </select>
+                onValueChange={val => setTier(val as ClientTier)}
+                ariaLabel="学员身份"
+                options={[
+                  { value: 'personal', label: 'C 端陪跑学员' },
+                  { value: 'agency', label: '重点合作团长' }
+                ]}
+              />
             </div>
           </div>
 

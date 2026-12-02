@@ -1,6 +1,4 @@
-import { useQuery } from '@tanstack/react-query';
 import {
-  ArrowUpCircle,
   BookOpen,
   Bot,
   KeyRound,
@@ -20,13 +18,12 @@ import {
 } from 'lucide-react';
 import { useState } from 'react';
 import { NavLink, Outlet, useLocation } from 'react-router';
-import { companionApi } from '../../api/client';
 import { useOverviewQuery } from '../../hooks/use-knowledge-queries';
-import { queryKeys } from '../../lib/query-client';
 import { useTheme, type ThemePreference } from '../../lib/theme';
 import { cn } from '../../lib/utils';
 import { CommandPalette } from './CommandPalette';
 import { FeishuTopBarAuth } from './FeishuTopBarAuth';
+import { SidebarVersionBadge } from './SidebarVersionBadge';
 
 interface AppShellProps {
   authRequired: boolean;
@@ -75,14 +72,26 @@ export function AppShell({
   const location = useLocation();
   const { theme, setTheme } = useTheme();
   const { data: stats } = useOverviewQuery(true);
-  const { data: versionInfo } = useQuery({
-    queryKey: queryKeys.systemVersion,
-    queryFn: () => companionApi.getSystemVersion(false),
-    staleTime: 10 * 60_000,
-    retry: false
+  const [collapsed, setCollapsed] = useState(() => {
+    try {
+      return window.localStorage.getItem('companion:sidebar-collapsed') === '1';
+    } catch {
+      return false;
+    }
   });
-  const [collapsed, setCollapsed] = useState(false);
   const [cmdOpen, setCmdOpen] = useState(false);
+
+  function toggleCollapsed() {
+    setCollapsed(prev => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem('companion:sidebar-collapsed', next ? '1' : '0');
+      } catch {
+        // Ignore storage errors
+      }
+      return next;
+    });
+  }
 
   const meta = location.pathname.startsWith('/knowledge/docs/')
     ? { title: '文档阅读', subtitle: '只读预览模式' }
@@ -153,35 +162,28 @@ export function AppShell({
         )}
       >
         {/* Workspace brand header */}
-        <div className="flex h-14 items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-3.5">
-          <div className="flex min-w-0 items-center gap-2.5">
-            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-blue-500 to-indigo-600 text-white shadow-[var(--shadow-xs)]">
-              <Bot className="h-4 w-4" />
-            </div>
-            {!collapsed ? (
-              <div className="min-w-0">
-                <div className="truncate text-[13px] font-semibold leading-tight text-[var(--text-primary)]">
-                  绘唐 · 漫像工坊
-                </div>
-                <div className="truncate text-[10px] text-[var(--text-muted)]">
-                  AI 拉新陪跑中控台
-                </div>
-              </div>
-            ) : null}
-          </div>
-
-          <button
-            type="button"
-            onClick={() => setCollapsed(c => !c)}
-            title={collapsed ? '展开侧边栏' : '收起侧边栏'}
-            className="hidden rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] lg:inline-flex"
+        <div
+          className={cn(
+            'flex h-14 items-center border-b border-[var(--border-subtle)]',
+            collapsed ? 'justify-center px-2' : 'gap-2.5 px-3.5'
+          )}
+        >
+          <div
+            title={collapsed ? '绘唐 · 漫像工坊' : undefined}
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-blue-500 to-indigo-600 text-white shadow-[var(--shadow-xs)]"
           >
-            {collapsed ? (
-              <PanelLeftOpen className="h-4 w-4" />
-            ) : (
-              <PanelLeftClose className="h-4 w-4" />
-            )}
-          </button>
+            <Bot className="h-4 w-4" />
+          </div>
+          {!collapsed ? (
+            <div className="min-w-0">
+              <div className="truncate text-[13px] font-semibold leading-tight text-[var(--text-primary)]">
+                绘唐 · 漫像工坊
+              </div>
+              <div className="truncate text-[10px] text-[var(--text-muted)]">
+                AI 拉新陪跑中控台
+              </div>
+            </div>
+          ) : null}
         </div>
 
         {/* Navigation links */}
@@ -227,43 +229,31 @@ export function AppShell({
           })}
         </nav>
 
-        {/* Subtle Engine Readiness Footer (clickable to jump directly to Settings) */}
-        {!collapsed && stats ? (
-          <NavLink
-            to="/settings"
-            className="hidden border-t border-[var(--border-subtle)] px-3.5 py-3 text-[11px] space-y-1.5 transition-colors hover:bg-[var(--surface-hover)] lg:block"
+        {/* Sidebar Footer: Sub2API-style Version Badge + Collapse Toggle (both expanded & collapsed) */}
+        <div
+          className={cn(
+            'hidden border-t border-[var(--border-subtle)] lg:flex',
+            collapsed
+              ? 'flex-col items-center gap-1.5 px-2 py-2.5'
+              : 'items-center justify-between gap-2 px-3 py-2.5'
+          )}
+        >
+          <SidebarVersionBadge collapsed={collapsed} />
+
+          <button
+            type="button"
+            onClick={toggleCollapsed}
+            title={collapsed ? '展开侧边栏' : '收起侧边栏'}
+            aria-label={collapsed ? '展开侧边栏' : '收起侧边栏'}
+            className="pressable inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-transparent text-[var(--text-muted)] transition-colors hover:border-[var(--border-subtle)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
           >
-            <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-              <span>引擎状态</span>
-              <span className="font-normal normal-case text-[var(--brand)]">配置 →</span>
-            </div>
-            <StatusDot
-              label={stats.databaseDriver === 'postgres' ? 'ParadeDB 混合引擎' : 'PGlite + pgvector'}
-              ok={true}
-            />
-            <StatusDot
-              label={stats.llmConfigured ? stats.llmModel : '模型待配 Key（预览态）'}
-              ok={stats.llmConfigured}
-            />
-            <StatusDot label={`飞书同步 · ${stats.feishuDriver}`} ok={stats.feishuConfigured} />
-            <StatusDot label="企业微信「微信客服」" ok={stats.wecomKfConfigured} />
-            {versionInfo ? (
-              <div className="flex items-center justify-between gap-2 pt-1 border-t border-[var(--border-subtle)]/70">
-                <span className="font-mono text-[10.5px] text-[var(--text-muted)]">
-                  {versionInfo.currentVersion}
-                </span>
-                {versionInfo.hasUpdate ? (
-                  <span className="inline-flex items-center gap-1 rounded-full bg-[var(--brand-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--brand)]">
-                    <ArrowUpCircle className="h-2.5 w-2.5" />
-                    新版本 {versionInfo.latestVersion}
-                  </span>
-                ) : (
-                  <span className="text-[10px] text-[var(--text-muted)]">已最新</span>
-                )}
-              </div>
-            ) : null}
-          </NavLink>
-        ) : null}
+            {collapsed ? (
+              <PanelLeftOpen className="h-4 w-4" />
+            ) : (
+              <PanelLeftClose className="h-4 w-4" />
+            )}
+          </button>
+        </div>
       </aside>
 
       {/* Main Content Shell */}
@@ -342,20 +332,6 @@ export function AppShell({
       </div>
 
       <CommandPalette open={cmdOpen} onOpenChange={setCmdOpen} />
-    </div>
-  );
-}
-
-function StatusDot({ label, ok }: { label: string; ok: boolean }) {
-  return (
-    <div className="flex items-center justify-between gap-2 text-[var(--text-secondary)]">
-      <span className="truncate">{label}</span>
-      <span
-        className={cn(
-          'h-1.5 w-1.5 shrink-0 rounded-full',
-          ok ? 'bg-emerald-500' : 'bg-amber-400'
-        )}
-      />
     </div>
   );
 }

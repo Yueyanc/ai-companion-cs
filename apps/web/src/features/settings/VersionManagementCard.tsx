@@ -18,11 +18,11 @@ import { toast } from 'sonner';
 import { companionApi } from '../../api/client';
 import { ConfirmDialog } from '../../components/ui/alert-dialog';
 import { Button } from '../../components/ui/button';
+import { Select } from '../../components/ui/select';
 import { Skeleton } from '../../components/ui/skeleton';
 import { queryKeys } from '../../lib/query-client';
 import { cn, formatShortDate } from '../../lib/utils';
 import {
-  SETTING_SELECT_CLASS,
   SettingDisclosure,
   SettingGroup,
   SettingRow,
@@ -439,39 +439,33 @@ export function VersionManagementCard() {
           >
             <div className="divide-y divide-[var(--border-subtle)]">
               <SettingRow label="目标版本">
-                <select
+                <Select
                   value={selectedRollbackVersion}
-                  onChange={e => setSelectedRollbackVersion(e.target.value)}
+                  onValueChange={setSelectedRollbackVersion}
                   disabled={info.rollbackVersions.length === 0 || busy}
-                  className={SETTING_SELECT_CLASS}
-                >
-                  {info.rollbackVersions.length === 0 ? (
-                    <option value="">暂无更早的历史正式版本</option>
-                  ) : (
-                    info.rollbackVersions.map(rel => (
-                      <option key={rel.version} value={rel.version}>
-                        {rel.version}
-                        {rel.publishedAt ? ` (${rel.publishedAt.slice(0, 10)})` : ''}
-                      </option>
-                    ))
-                  )}
-                </select>
+                  placeholder="暂无更早的历史正式版本"
+                  ariaLabel="目标回退版本"
+                  options={info.rollbackVersions.map(rel => ({
+                    value: rel.version,
+                    label: `${rel.version}${rel.publishedAt ? ` (${rel.publishedAt.slice(0, 10)})` : ''}`
+                  }))}
+                />
               </SettingRow>
 
               <SettingRow label="同时恢复快照">
-                <select
+                <Select
                   value={selectedRestoreBackup}
-                  onChange={e => setSelectedRestoreBackup(e.target.value)}
+                  onValueChange={setSelectedRestoreBackup}
                   disabled={busy}
-                  className={SETTING_SELECT_CLASS}
-                >
-                  <option value="">仅回退镜像（保留当前数据）</option>
-                  {info.backups.map(snap => (
-                    <option key={snap.filename} value={snap.filename}>
-                      {snap.filename} ({formatBytes(snap.sizeBytes)})
-                    </option>
-                  ))}
-                </select>
+                  ariaLabel="同时恢复数据库快照"
+                  options={[
+                    { value: '', label: '仅回退镜像（保留当前数据）' },
+                    ...info.backups.map(snap => ({
+                      value: snap.filename,
+                      label: `${snap.filename} (${formatBytes(snap.sizeBytes)})`
+                    }))
+                  ]}
+                />
               </SettingRow>
 
               <div className="flex justify-end pt-3">

@@ -33,6 +33,7 @@ import {
   DialogHeader,
   DialogTitle
 } from '../../components/ui/dialog';
+import { Select } from '../../components/ui/select';
 import { FolderPickerField } from './FolderPicker';
 import { getTagStyle, TAG_COLOR_OPTIONS } from './tagStyles';
 
@@ -639,16 +640,18 @@ export function FeishuSourcesModal({
             placeholder="名称（如：达人答疑实战群）"
             className="h-9 rounded-lg border border-[var(--border-strong)] bg-[var(--surface-canvas)] px-2.5 sm:col-span-4"
           />
-          <select
+          <Select
             value={srcType}
-            onChange={e => setSrcType(e.target.value as KnowledgeSourceType)}
-            className="h-9 rounded-lg border border-[var(--border-strong)] bg-[var(--surface-canvas)] px-2 sm:col-span-4"
-          >
-            <option value="feishu_chat">飞书实战群 ID（提炼 Q&A）</option>
-            <option value="feishu_doc">飞书单篇文档 / Wiki 链接</option>
-            <option value="feishu_wiki">飞书 Wiki 空间 ID</option>
-            <option value="feishu_folder">飞书云盘文件夹 Token</option>
-          </select>
+            onValueChange={val => setSrcType(val as KnowledgeSourceType)}
+            ariaLabel="数据源类型"
+            className="sm:col-span-4"
+            options={[
+              { value: 'feishu_chat', label: '飞书实战群 ID（提炼 Q&A）' },
+              { value: 'feishu_doc', label: '飞书单篇文档 / Wiki 链接' },
+              { value: 'feishu_wiki', label: '飞书 Wiki 空间 ID' },
+              { value: 'feishu_folder', label: '飞书云盘文件夹 Token' }
+            ]}
+          />
           <input
             type="text"
             value={srcRef}
@@ -669,18 +672,16 @@ export function FeishuSourcesModal({
               onCreateFolder={onCreateFolder}
             />
           </div>
-          <select
+          <Select
             value={selectedTag}
-            onChange={e => setSelectedTag(e.target.value)}
-            className="h-9 rounded-lg border border-[var(--border-strong)] bg-[var(--surface-canvas)] px-2 sm:col-span-4"
-          >
-            <option value="">附加标签（可选）</option>
-            {tags.map(t => (
-              <option key={t.id} value={t.name}>
-                标签：{t.name}
-              </option>
-            ))}
-          </select>
+            onValueChange={setSelectedTag}
+            ariaLabel="附加标签"
+            className="sm:col-span-4"
+            options={[
+              { value: '', label: '附加标签（可选）' },
+              ...tags.map(t => ({ value: t.name, label: `标签：${t.name}` }))
+            ]}
+          />
           <Button
             variant="primary"
             size="md"

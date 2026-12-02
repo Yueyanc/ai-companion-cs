@@ -13,12 +13,24 @@ export type SecretFieldStatus = z.infer<typeof SecretFieldStatusSchema>;
 export const FeishuModeSchema = z.enum(['auto', 'openapi', 'lark-cli', 'disabled']);
 export type FeishuMode = z.infer<typeof FeishuModeSchema>;
 
+export const LlmProviderViewSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  baseUrl: z.string(),
+  apiKey: SecretFieldStatusSchema,
+  models: z.array(z.string()),
+  isCustom: z.boolean().optional()
+});
+export type LlmProviderView = z.infer<typeof LlmProviderViewSchema>;
+
 export const RuntimeSettingsViewSchema = z.object({
   llm: z.object({
     baseUrl: z.string(),
     model: z.string(),
-    apiKey: SecretFieldStatusSchema
+    apiKey: SecretFieldStatusSchema,
+    activeProviderId: z.string().nullable().optional()
   }),
+  llmProviders: z.array(LlmProviderViewSchema).default([]),
   embedding: z.object({
     baseUrl: z.string(),
     model: z.string(),
@@ -57,14 +69,27 @@ export type RuntimeSettingsView = z.infer<typeof RuntimeSettingsViewSchema>;
 
 const SecretUpdateSchema = z.string().max(4000).nullable().optional();
 
+export const UpdateLlmProviderInputSchema = z.object({
+  id: z.string().min(1).max(80),
+  name: z.string().min(1).max(120),
+  baseUrl: z.string().max(500),
+  apiKey: SecretUpdateSchema,
+  models: z.array(z.string().min(1).max(200)).max(300),
+  isCustom: z.boolean().optional()
+});
+export type UpdateLlmProviderInput = z.infer<typeof UpdateLlmProviderInputSchema>;
+
 export const UpdateRuntimeSettingsInputSchema = z.object({
   llm: z
     .object({
       baseUrl: z.string().max(500).optional(),
       model: z.string().max(200).optional(),
-      apiKey: SecretUpdateSchema
+      apiKey: SecretUpdateSchema,
+      activeProviderId: z.string().max(80).nullable().optional()
     })
     .optional(),
+  llmProviders: z.array(UpdateLlmProviderInputSchema).max(60).optional(),
+  deleteProviderIds: z.array(z.string().min(1).max(80)).max(60).optional(),
   embedding: z
     .object({
       baseUrl: z.string().max(500).optional(),
@@ -119,7 +144,11 @@ export const SettingsTestKindSchema = z.enum([
 export type SettingsTestKind = z.infer<typeof SettingsTestKindSchema>;
 
 export const SettingsTestInputSchema = z.object({
-  kind: SettingsTestKindSchema
+  kind: SettingsTestKindSchema,
+  providerId: z.string().max(80).optional(),
+  baseUrl: z.string().max(500).optional(),
+  model: z.string().max(200).optional(),
+  apiKey: z.string().max(4000).optional()
 });
 export type SettingsTestInput = z.infer<typeof SettingsTestInputSchema>;
 
@@ -130,6 +159,35 @@ export const SettingsTestResultSchema = z.object({
   detail: z.string().optional()
 });
 export type SettingsTestResult = z.infer<typeof SettingsTestResultSchema>;
+
+export const RemoteModelCapabilitySchema = z.enum(['vision', 'reasoning', 'tools']);
+export type RemoteModelCapability = z.infer<typeof RemoteModelCapabilitySchema>;
+
+export const RemoteModelKindSchema = z.enum(['chat', 'embedding', 'rerank']);
+export type RemoteModelKind = z.infer<typeof RemoteModelKindSchema>;
+
+export const RemoteModelItemSchema = z.object({
+  id: z.string(),
+  ownedBy: z.string().optional(),
+  kind: RemoteModelKindSchema,
+  capabilities: z.array(RemoteModelCapabilitySchema)
+});
+export type RemoteModelItem = z.infer<typeof RemoteModelItemSchema>;
+
+export const FetchModelsInputSchema = z.object({
+  providerId: z.string().max(80).optional(),
+  baseUrl: z.string().min(1).max(500),
+  apiKey: z.string().max(4000).optional(),
+  target: z.enum(['llm', 'embedding', 'rerank']).optional()
+});
+export type FetchModelsInput = z.infer<typeof FetchModelsInputSchema>;
+
+export const FetchModelsResultSchema = z.object({
+  ok: z.boolean(),
+  models: z.array(RemoteModelItemSchema),
+  message: z.string()
+});
+export type FetchModelsResult = z.infer<typeof FetchModelsResultSchema>;
 
 export const ReembedDocsResultSchema = z.object({
   reindexedDocs: z.number().int(),

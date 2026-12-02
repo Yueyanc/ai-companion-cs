@@ -23,6 +23,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useLocation, useNavigate, useSearchParams } from 'react-router';
 import { ConfirmDialog } from '../../components/ui/alert-dialog';
 import { Button } from '../../components/ui/button';
+import { Select } from '../../components/ui/select';
 import {
   useBatchUpdateDocsMutation,
   useCreateFolderMutation,
@@ -589,25 +590,20 @@ export function KnowledgeView() {
               </Button>
 
               {tags.length > 0 ? (
-                <select
-                  defaultValue=""
-                  onChange={e => {
-                    const val = e.target.value;
+                <Select
+                  size="xs"
+                  value=""
+                  placeholder="批量打标签…"
+                  ariaLabel="批量打标签"
+                  className="w-auto min-w-[116px] bg-[var(--surface-card)]"
+                  options={tags.map(t => ({ value: t.name, label: `+ ${t.name}` }))}
+                  onValueChange={val => {
                     if (!val) return;
                     void batchUpdateMut
                       .mutateAsync({ docIds: [...checkedDocIds], addTags: [val] })
                       .then(() => setCheckedDocIds(new Set()));
-                    e.target.value = '';
                   }}
-                  className="h-7 rounded-lg border border-[var(--border-strong)] bg-[var(--surface-card)] px-2 text-[11px]"
-                >
-                  <option value="">批量打标签…</option>
-                  {tags.map(t => (
-                    <option key={t.id} value={t.name}>
-                      + {t.name}
-                    </option>
-                  ))}
-                </select>
+                />
               ) : null}
 
               <Button

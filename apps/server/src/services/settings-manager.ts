@@ -1,8 +1,15 @@
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import type { FollowupRepository } from '@companion/db';
 import type {
+  FetchModelsInput,
+  FetchModelsResult,
+  LlmProviderView,
+  RemoteModelCapability,
+  RemoteModelItem,
+  RemoteModelKind,
   RuntimeSettingsView,
   SecretFieldStatus,
+  SettingsTestInput,
   SettingsTestKind,
   SettingsTestResult,
   UpdateRuntimeSettingsInput
@@ -15,12 +22,23 @@ import type { ServerConfig } from '../config.js';
 
 const SETTINGS_KV_KEY = 'system:runtime_settings';
 
+interface StoredLlmProvider {
+  id: string;
+  name: string;
+  baseUrl: string;
+  apiKey?: string;
+  models: string[];
+  isCustom?: boolean;
+}
+
 interface StoredRuntimeOverrides {
   llm?: {
     baseUrl?: string;
     model?: string;
     apiKey?: string;
   };
+  activeLlmProviderId?: string | null;
+  llmProviders?: Record<string, StoredLlmProvider>;
   embedding?: {
     baseUrl?: string;
     model?: string;
@@ -103,6 +121,54 @@ function mergeSecretOverride<T extends Record<string, unknown>, K extends keyof 
   target[key] = incoming.trim() as T[K];
 }
 
+export function inferRemoteModelKind(id: string): RemoteModelKind {
+  if (/rerank/i.test(id)) return 'rerank';
+  if (/(?:embed|bge-(?:m3|large|base|small)|text-embedding|m3e|e5-)/i.test(id)) {
+    return 'embedding';
+  }
+  return 'chat';
+}
+
+export function inferRemoteModelCapabilities(
+  id: string,
+  kind: RemoteModelKind
+): RemoteModelCapability[] {
+  if (kind !== 'chat') return [];
+  const caps: RemoteModelCapability[] = [];
+  if (
+    /(?:vl|vision|gpt-4o|gpt-4\.1|gpt-5|gemini|claude-3|claude-4|claude-sonnet|claude-opus|claude-haiku|omni|qvq|glm-4v|glm-4\.5v|glm-4\.6v|pixtral|llava|internvl|minicpm-v|doubao-1\.5-vision|doubao-seed)/i.test(
+      id
+    )
+  ) {
+    caps.push('vision');
+  }
+  if (/(?:reasoner|deepseek-r1|\bqwq\b|\bqvq\b|thinking|\bo1\b|\bo3\b|\bo4\b|r1-|glm-z1)/i.test(id)) {
+    caps.push('reasoning');
+  }
+  return caps;
+}
+
+export function resolveModelsListEndpoint(rawBaseUrl: string): string {
+  let base = normalizeUrl(rawBaseUrl);
+  base = base.replace(/\/(?:chat\/completions|embeddings|reranks?|models)$/i, '');
+  if (/dashscope|maas\.aliyuncs\.com/i.test(base) && /\/api\/v1$/i.test(base)) {
+    base = base.replace(/\/api\/v1$/i, '/compatible-mode/v1');
+  }
+  return `${base}/models`;
+}
+
+function dedupeStrings(values: string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of values) {
+    const trimmed = raw.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
+
 export class SettingsManager {
   private readonly envBaseline: EnvBaseline;
   private overrides: StoredRuntimeOverrides = {};
@@ -141,13 +207,44 @@ export class SettingsManager {
     }
   }
 
+  private getProviderEnvFallback(baseUrl: string): string {
+    if (
+      this.envBaseline.llm.apiKey &&
+      normalizeUrl(baseUrl) === normalizeUrl(this.envBaseline.llm.baseUrl)
+    ) {
+      return this.envBaseline.llm.apiKey;
+    }
+    return '';
+  }
+
   getMaskedView(): RuntimeSettingsView {
+    const activeProvider = this.overrides.activeLlmProviderId
+      ? this.overrides.llmProviders?.[this.overrides.activeLlmProviderId]
+      : undefined;
+
+    const llmApiKeyStatus = activeProvider
+      ? buildSecretStatus(activeProvider.apiKey, this.getProviderEnvFallback(activeProvider.baseUrl))
+      : buildSecretStatus(this.overrides.llm?.apiKey, this.envBaseline.llm.apiKey);
+
+    const llmProviders: LlmProviderView[] = Object.values(this.overrides.llmProviders ?? {}).map(
+      p => ({
+        id: p.id,
+        name: p.name,
+        baseUrl: p.baseUrl,
+        apiKey: buildSecretStatus(p.apiKey, this.getProviderEnvFallback(p.baseUrl)),
+        models: p.models,
+        ...(p.isCustom ? { isCustom: true } : {})
+      })
+    );
+
     return {
       llm: {
         baseUrl: this.config.llm.baseUrl,
         model: this.config.llm.model,
-        apiKey: buildSecretStatus(this.overrides.llm?.apiKey, this.envBaseline.llm.apiKey)
+        apiKey: llmApiKeyStatus,
+        activeProviderId: this.overrides.activeLlmProviderId ?? null
       },
+      llmProviders,
       embedding: {
         baseUrl: this.config.embedding.baseUrl,
         model: this.config.embedding.model,
@@ -197,10 +294,47 @@ export class SettingsManager {
   }
 
   async updateSettings(input: UpdateRuntimeSettingsInput): Promise<RuntimeSettingsView> {
+    if (input.deleteProviderIds?.length && this.overrides.llmProviders) {
+      for (const delId of input.deleteProviderIds) {
+        delete this.overrides.llmProviders[delId];
+        if (this.overrides.activeLlmProviderId === delId) {
+          this.overrides.activeLlmProviderId = null;
+        }
+      }
+    }
+
+    if (input.llmProviders) {
+      const store = (this.overrides.llmProviders ??= {});
+      const legacyUrl = normalizeUrl(this.overrides.llm?.baseUrl || this.envBaseline.llm.baseUrl);
+      const legacyKey = this.overrides.llm?.apiKey;
+      for (const item of input.llmProviders) {
+        const existing = store[item.id];
+        const nextUrl = normalizeUrl(item.baseUrl);
+        const inheritedKey =
+          existing?.apiKey ??
+          (item.apiKey === undefined && legacyKey && nextUrl === legacyUrl
+            ? legacyKey
+            : undefined);
+        const next: StoredLlmProvider = {
+          id: item.id,
+          name: item.name.trim(),
+          baseUrl: nextUrl,
+          models: dedupeStrings(item.models),
+          ...(inheritedKey ? { apiKey: inheritedKey } : {}),
+          ...(item.isCustom ? { isCustom: true } : {})
+        };
+        mergeSecretOverride(next as unknown as Record<string, unknown>, 'apiKey', item.apiKey);
+        store[item.id] = next;
+      }
+    }
+
     if (input.llm) {
       const target = (this.overrides.llm ??= {});
       if (input.llm.baseUrl !== undefined) target.baseUrl = normalizeUrl(input.llm.baseUrl);
       if (input.llm.model !== undefined) target.model = input.llm.model.trim();
+      if (input.llm.activeProviderId !== undefined) {
+        this.overrides.activeLlmProviderId = input.llm.activeProviderId;
+      }
       mergeSecretOverride(target, 'apiKey', input.llm.apiKey);
     }
 
@@ -270,10 +404,20 @@ export class SettingsManager {
   private applyToLiveConfig(): void {
     const o = this.overrides;
     const e = this.envBaseline;
+    const activeProvider = o.activeLlmProviderId
+      ? o.llmProviders?.[o.activeLlmProviderId]
+      : undefined;
 
-    this.config.llm.baseUrl = o.llm?.baseUrl || e.llm.baseUrl;
-    this.config.llm.model = o.llm?.model || e.llm.model;
-    this.config.llm.apiKey = o.llm?.apiKey ?? e.llm.apiKey;
+    if (activeProvider) {
+      this.config.llm.baseUrl = activeProvider.baseUrl || o.llm?.baseUrl || e.llm.baseUrl;
+      this.config.llm.model = o.llm?.model || activeProvider.models[0] || e.llm.model;
+      this.config.llm.apiKey =
+        activeProvider.apiKey ?? this.getProviderEnvFallback(activeProvider.baseUrl);
+    } else {
+      this.config.llm.baseUrl = o.llm?.baseUrl || e.llm.baseUrl;
+      this.config.llm.model = o.llm?.model || e.llm.model;
+      this.config.llm.apiKey = o.llm?.apiKey ?? e.llm.apiKey;
+    }
 
     this.config.embedding.baseUrl = o.embedding?.baseUrl || e.embedding.baseUrl;
     this.config.embedding.model = o.embedding?.model || e.embedding.model;
@@ -321,24 +465,195 @@ export class SettingsManager {
     this.deps.onApplied();
   }
 
-  async testConnection(kind: SettingsTestKind): Promise<SettingsTestResult> {
+  private resolveKeyForRequest(params: {
+    providerId?: string;
+    baseUrl?: string;
+    apiKey?: string;
+    target?: 'llm' | 'embedding' | 'rerank';
+  }): string {
+    if (params.apiKey && params.apiKey.trim()) return params.apiKey.trim();
+    if (params.providerId) {
+      const stored = this.overrides.llmProviders?.[params.providerId];
+      if (stored?.apiKey) return stored.apiKey;
+      const envMatch = this.getProviderEnvFallback(params.baseUrl || stored?.baseUrl || '');
+      if (envMatch) return envMatch;
+      // Fallback when migrating legacy active llm key for same baseUrl
+      if (
+        this.config.llm.apiKey &&
+        params.baseUrl &&
+        normalizeUrl(params.baseUrl) === normalizeUrl(this.config.llm.baseUrl)
+      ) {
+        return this.config.llm.apiKey;
+      }
+      return '';
+    }
+    const target = params.target ?? 'llm';
+    if (target === 'embedding') return this.config.embedding.apiKey;
+    if (target === 'rerank') return this.config.rerank.apiKey;
+    return this.config.llm.apiKey;
+  }
+
+  async fetchRemoteModels(input: FetchModelsInput): Promise<FetchModelsResult> {
+    const baseUrl = normalizeUrl(input.baseUrl);
+    if (!baseUrl) {
+      return { ok: false, models: [], message: '请先填写 Base URL' };
+    }
+
+    const apiKey = this.resolveKeyForRequest({
+      providerId: input.providerId,
+      baseUrl,
+      apiKey: input.apiKey,
+      target: input.target ?? 'llm'
+    });
+
+    const isLocalOllama = /^https?:\/\/(?:127\.0\.0\.1|localhost|host\.docker\.internal):11434/i.test(
+      baseUrl
+    );
+    if (!apiKey && !isLocalOllama) {
+      return { ok: false, models: [], message: '请先填写 API Key 再拉取模型列表' };
+    }
+
+    const endpoint = resolveModelsListEndpoint(baseUrl);
+    const headers: Record<string, string> = { Accept: 'application/json' };
+    if (apiKey) {
+      headers.Authorization = `Bearer ${apiKey}`;
+    }
+
+    try {
+      let res = await fetch(endpoint, {
+        method: 'GET',
+        headers,
+        signal: AbortSignal.timeout(15_000)
+      });
+
+      // Fallback for Ollama native /api/tags when /v1/models is unavailable
+      if (!res.ok && isLocalOllama) {
+        const origin = new URL(baseUrl).origin;
+        res = await fetch(`${origin}/api/tags`, {
+          method: 'GET',
+          headers: { Accept: 'application/json' },
+          signal: AbortSignal.timeout(15_000)
+        });
+      }
+
+      const rawText = await res.text();
+      let json: Record<string, unknown> = {};
+      try {
+        json = JSON.parse(rawText) as Record<string, unknown>;
+      } catch {
+        // non-JSON response
+      }
+
+      if (!res.ok) {
+        const errObj = json.error as { message?: string } | undefined;
+        const msg =
+          errObj?.message ||
+          (typeof json.message === 'string' ? json.message : '') ||
+          (res.status === 401 || res.status === 403
+            ? `鉴权失败 (${res.status})，请检查 API Key`
+            : `拉取模型失败 (HTTP ${res.status})`);
+        return { ok: false, models: [], message: msg };
+      }
+
+      const rawList = Array.isArray(json.data)
+        ? json.data
+        : Array.isArray(json.models)
+          ? json.models
+          : [];
+
+      const byId = new Map<string, RemoteModelItem>();
+      for (const entry of rawList) {
+        if (!entry || typeof entry !== 'object') continue;
+        const rec = entry as Record<string, unknown>;
+        const rawId =
+          typeof rec.id === 'string'
+            ? rec.id
+            : typeof rec.name === 'string'
+              ? rec.name.replace(/^models\//, '')
+              : '';
+        const id = rawId.trim();
+        if (!id || byId.has(id)) continue;
+        const kind = inferRemoteModelKind(id);
+        const ownedBy =
+          typeof rec.owned_by === 'string' && rec.owned_by.trim()
+            ? rec.owned_by.trim()
+            : undefined;
+        byId.set(id, {
+          id,
+          ...(ownedBy ? { ownedBy } : {}),
+          kind,
+          capabilities: inferRemoteModelCapabilities(id, kind)
+        });
+      }
+
+      const models = [...byId.values()].sort((a, b) => a.id.localeCompare(b.id));
+      if (models.length === 0) {
+        return {
+          ok: false,
+          models: [],
+          message: '接口已响应，但未返回可用模型列表（可手动添加模型 ID）'
+        };
+      }
+
+      return {
+        ok: true,
+        models,
+        message: `已拉取 ${models.length} 个模型`
+      };
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.name === 'TimeoutError'
+            ? '拉取超时（15s），请检查网络或 Base URL'
+            : err.message
+          : '拉取模型列表失败';
+      return { ok: false, models: [], message: msg };
+    }
+  }
+
+  async testConnection(input: SettingsTestKind | SettingsTestInput): Promise<SettingsTestResult> {
+    const req: SettingsTestInput = typeof input === 'string' ? { kind: input } : input;
+    const kind = req.kind;
     const started = Date.now();
     try {
       if (kind === 'llm') {
-        if (!this.config.llm.apiKey || !this.config.llm.baseUrl) {
+        const storedProvider = req.providerId
+          ? this.overrides.llmProviders?.[req.providerId]
+          : undefined;
+        const baseUrl = normalizeUrl(
+          req.baseUrl || storedProvider?.baseUrl || this.config.llm.baseUrl
+        );
+        const model = (req.model || storedProvider?.models[0] || this.config.llm.model).trim();
+        const apiKey = this.resolveKeyForRequest({
+          providerId: req.providerId,
+          baseUrl,
+          apiKey: req.apiKey,
+          target: 'llm'
+        });
+
+        const isLocalOllama =
+          /^https?:\/\/(?:127\.0\.0\.1|localhost|host\.docker\.internal):11434/i.test(baseUrl);
+        if ((!apiKey && !isLocalOllama) || !baseUrl) {
           return {
             ok: false,
             latencyMs: 0,
-            message: '请先填写并保存 LLM API Key 与 Base URL'
+            message: '请先填写 API Key 与 Base URL'
+          };
+        }
+        if (!model) {
+          return {
+            ok: false,
+            latencyMs: 0,
+            message: '请先选择或填写要测试的模型名称'
           };
         }
         const provider = createOpenAICompatible({
           name: 'companion-llm-test',
-          baseURL: this.config.llm.baseUrl,
-          apiKey: this.config.llm.apiKey
+          baseURL: baseUrl,
+          apiKey: apiKey || 'ollama'
         });
         const res = await generateText({
-          model: provider(this.config.llm.model),
+          model: provider(model),
           prompt: '请只回复 OK',
           maxOutputTokens: 16,
           temperature: 0,
@@ -347,7 +662,7 @@ export class SettingsManager {
         return {
           ok: true,
           latencyMs: Date.now() - started,
-          message: `大模型连接成功（${this.config.llm.model}）`,
+          message: `连接成功（${model}）`,
           detail: `模型回复：${res.text.trim().slice(0, 60) || 'OK'}`
         };
       }
