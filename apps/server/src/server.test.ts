@@ -1810,4 +1810,169 @@ describe('@companion/server end-to-end flows', () => {
       chatResSpy.mockRestore();
     }
   });
+
+  it('auto-classifies pulled Feishu docs into existing folders after bulk sync without moving manually organized docs', async () => {
+    const rt = await createCompanionServer({ config: makeTestConfig(), enableScheduler: false });
+    runtimes.push(rt);
+
+    const createFolder = async (name: string, parentId?: string) => {
+      const res = await rt.app.inject({
+        method: 'POST',
+        url: '/api/knowledge/folders',
+        payload: parentId ? { name, parentId } : { name }
+      });
+      expect(res.statusCode).toBe(201);
+      return (res.json() as { folder: { id: string; name: string } }).folder;
+    };
+
+    // 1. Seed current folder hierarchy via HTTP API
+    const aiParent = await createFolder('02-海外AI与剪辑拉新项目');
+    const capcutFolder = await createFolder('CapCut', aiParent.id);
+    const faqFolder = await createFolder('06-报备回填与结算FAQ');
+    const customFolder = await createFolder('手动归档专区');
+
+    // 2. Pre-existing doc that the user already placed into a custom folder (must NOT be moved!)
+    await rt.db.query(
+      `INSERT INTO knowledge_docs (
+         id, source_id, folder_id, doc_token, doc_type, title, url, scope_tag, tags_json,
+         revision_id, remote_updated_at, content_markdown, summary, chunk_count
+       ) VALUES ($1, NULL, $2, $3, 'docx', $4, $5, '通用', '[]', '1', $6, $7, $8, 0)`,
+      [
+        'doc_manual_filed_1',
+        customFolder.id,
+        'tok_manual_filed',
+        'CapCut手动存放文档',
+        'https://feishu.cn/docx/tok_manual_filed',
+        '2026-12-01T00:00:00.000Z',
+        '# CapCut手动存放文档\n人工已归类的资料。',
+        '人工已归类的资料。'
+      ]
+    );
+
+    const discoverSpy = vi
+      .spyOn(FeishuSyncClient.prototype, 'discoverAllAccessibleDocs')
+      .mockResolvedValue([
+        {
+          docToken: 'tok_capcut_new',
+          docRef: 'https://feishu.cn/docx/tok_capcut_new',
+          docType: 'docx',
+          title: 'CapCut海外拉新推广完整教程',
+          url: 'https://feishu.cn/docx/tok_capcut_new',
+          remoteUpdatedAt: '2026-12-02T01:00:00.000Z',
+          folderPath: ['知识库', 'AI工具']
+        },
+        {
+          docToken: 'tok_faq_new',
+          docRef: 'https://feishu.cn/docx/tok_faq_new',
+          docType: 'docx',
+          title: '报备回填与结算FAQ汇总',
+          url: 'https://feishu.cn/docx/tok_faq_new',
+          remoteUpdatedAt: '2026-12-02T01:00:00.000Z',
+          folderPath: ['知识库']
+        },
+        {
+          docToken: 'tok_manual_filed',
+          docRef: 'https://feishu.cn/docx/tok_manual_filed',
+          docType: 'docx',
+          title: 'CapCut手动存放文档',
+          url: 'https://feishu.cn/docx/tok_manual_filed',
+          remoteUpdatedAt: '2026-12-02T02:00:00.000Z',
+          folderPath: ['知识库']
+        },
+        {
+          docToken: 'tok_misc_new',
+          docRef: 'https://feishu.cn/docx/tok_misc_new',
+          docType: 'docx',
+          title: '周五聚餐点菜清单',
+          url: 'https://feishu.cn/docx/tok_misc_new',
+          remoteUpdatedAt: '2026-12-02T01:00:00.000Z',
+          folderPath: ['日常']
+        }
+      ]);
+
+    const fetchSpy = vi
+      .spyOn(FeishuSyncClient.prototype, 'fetchSingleDoc')
+      .mockImplementation(async docRef => {
+        const token = docRef.split('/').pop() ?? '';
+        const contentByToken: Record<string, { title: string; content: string }> = {
+          tok_capcut_new: {
+            title: 'CapCut海外拉新推广完整教程',
+            content: '# CapCut海外拉新推广完整教程\n详细介绍海外 CapCut 推广拉新步骤。'
+          },
+          tok_faq_new: {
+            title: '报备回填与结算FAQ汇总',
+            content: '# 报备回填与结算FAQ汇总\n常见问题：如何报备、如何回填作品链接与查看结算。'
+          },
+          tok_manual_filed: {
+            title: 'CapCut手动存放文档',
+            content: '# CapCut手动存放文档\n已更新的正文，但目录应保留在手动归档专区。'
+          },
+          tok_misc_new: {
+            title: '周五聚餐点菜清单',
+            content: '# 周五聚餐点菜清单\n火锅、烧烤、奶茶。'
+          }
+        };
+        const hit = contentByToken[token] ?? { title: token, content: token };
+        return {
+          docToken: token,
+          docType: 'docx',
+          title: hit.title,
+          url: docRef,
+          revisionId: '2',
+          remoteUpdatedAt: '2026-12-02T02:00:00.000Z',
+          contentMarkdown: hit.content
+        };
+      });
+
+    try {
+      const startRes = await rt.app.inject({
+        method: 'POST',
+        url: '/api/knowledge/feishu/sync-all/start',
+        payload: { force: false, autoClassify: true }
+      });
+      expect(startRes.statusCode).toBe(202);
+
+      // Wait for async worker to finish
+      let finalStatus: {
+        running: boolean;
+        phase: string;
+        syncedCount: number;
+        classifiedCount: number;
+      } = { running: true, phase: 'discovering', syncedCount: 0, classifiedCount: 0 };
+
+      for (let i = 0; i < 60; i += 1) {
+        const stRes = await rt.app.inject({
+          method: 'GET',
+          url: '/api/knowledge/feishu/sync-all/status'
+        });
+        finalStatus = (stRes.json() as { status: typeof finalStatus }).status;
+        if (!finalStatus.running) break;
+        await new Promise(resolve => setTimeout(resolve, 40));
+      }
+
+      expect(finalStatus.running).toBe(false);
+      expect(finalStatus.phase).toBe('completed');
+      expect(finalStatus.syncedCount).toBe(4);
+      expect(finalStatus.classifiedCount).toBe(2);
+
+      const [docsRes, foldersRes] = await Promise.all([
+        rt.app.inject({ method: 'GET', url: '/api/knowledge/docs' }),
+        rt.app.inject({ method: 'GET', url: '/api/knowledge/folders' })
+      ]);
+      const docs = (docsRes.json() as { docs: Array<{ docToken: string; folderId: string | null }> })
+        .docs;
+      const folders = (foldersRes.json() as { folders: Array<{ id: string; name: string }> })
+        .folders;
+      const uncategorizedId = folders.find(f => f.name === '未分类')?.id;
+
+      const byToken = new Map(docs.map(d => [d.docToken, d]));
+      expect(byToken.get('tok_capcut_new')?.folderId).toBe(capcutFolder.id);
+      expect(byToken.get('tok_faq_new')?.folderId).toBe(faqFolder.id);
+      expect(byToken.get('tok_manual_filed')?.folderId).toBe(customFolder.id);
+      expect(byToken.get('tok_misc_new')?.folderId).toBe(uncategorizedId);
+    } finally {
+      discoverSpy.mockRestore();
+      fetchSpy.mockRestore();
+    }
+  });
 });

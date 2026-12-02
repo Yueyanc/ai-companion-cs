@@ -125,7 +125,8 @@ export function registerKnowledgeRoutes(
     const status = await deps.orchestrator.setAutoSyncAllDocsConfig(parsed.data.enabled, {
       scopeTag: parsed.data.scopeTag,
       folderId: parsed.data.folderId,
-      tags: parsed.data.tags
+      tags: parsed.data.tags,
+      autoClassify: parsed.data.autoClassify
     });
     return { status };
   });

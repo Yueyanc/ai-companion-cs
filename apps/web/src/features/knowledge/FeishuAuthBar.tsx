@@ -24,8 +24,17 @@ export function FeishuAuthBar() {
   });
 
   const [bulkForce, setBulkForce] = useState(false);
+  const [autoClassify, setAutoClassify] = useState(true);
   const [savingAutoSync, setSavingAutoSync] = useState(false);
   const prevBulkRunningRef = useRef(false);
+  const autoClassifySyncedRef = useRef(false);
+
+  useEffect(() => {
+    if (bulkStatus && !autoClassifySyncedRef.current) {
+      autoClassifySyncedRef.current = true;
+      setAutoClassify(bulkStatus.autoClassifyEnabled ?? true);
+    }
+  }, [bulkStatus]);
 
   // Trigger toast & refresh knowledge when bulk sync finishes
   useEffect(() => {
@@ -33,8 +42,12 @@ export function FeishuAuthBar() {
     if (prevBulkRunningRef.current && !isRunning && bulkStatus) {
       void invalidateKnowledge();
       if (bulkStatus.phase === 'completed') {
+        const classifiedPart =
+          bulkStatus.classifiedCount > 0 ? ` · 自动归类 ${bulkStatus.classifiedCount} 篇` : '';
+        const failedPart =
+          bulkStatus.failedCount > 0 ? ` · 失败 ${bulkStatus.failedCount} 篇` : '';
         toast.success('飞书文档同步完成', {
-          description: `发现 ${bulkStatus.discoveredCount} 篇 · 更新 ${bulkStatus.syncedCount} 篇 · 跳过 ${bulkStatus.skippedCount} 篇${bulkStatus.failedCount > 0 ? ` · 失败 ${bulkStatus.failedCount} 篇` : ''}`
+          description: `发现 ${bulkStatus.discoveredCount} 篇 · 更新 ${bulkStatus.syncedCount} 篇 · 跳过 ${bulkStatus.skippedCount} 篇${classifiedPart}${failedPart}`
         });
       } else if (bulkStatus.phase === 'failed' && bulkStatus.lastError) {
         toast.error(`飞书同步失败：${bulkStatus.lastError}`);
@@ -45,21 +58,42 @@ export function FeishuAuthBar() {
 
   async function handleStartBulkSync() {
     try {
-      const status = await companionApi.startFeishuBulkSync({ force: bulkForce });
+      const status = await companionApi.startFeishuBulkSync({
+        force: bulkForce,
+        autoClassify
+      });
       qc.setQueryData(queryKeys.feishuBulkSync, status);
       prevBulkRunningRef.current = status.running;
       toast.info('已开始扫描飞书文档', {
-        description: '新文档将统一放入「未分类」文件夹，已归档文档自动跳过'
+        description: autoClassify
+          ? '拉取完成后将自动按当前文件夹分类存放，已手动归类或归档的文档保持不变'
+          : '新文档将统一放入「未分类」文件夹，已归档文档自动跳过'
       });
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '启动全量同步失败');
     }
   }
 
+  async function handleToggleAutoClassify(nextValue: boolean) {
+    setAutoClassify(nextValue);
+    try {
+      const status = await companionApi.updateFeishuAutoSyncConfig({
+        enabled: Boolean(bulkStatus?.autoSyncAllDocsEnabled),
+        autoClassify: nextValue
+      });
+      qc.setQueryData(queryKeys.feishuBulkSync, status);
+    } catch {
+      // Non-fatal: still honored on the next manual sync click
+    }
+  }
+
   async function handleToggleAutoSync(nextEnabled: boolean) {
     setSavingAutoSync(true);
     try {
-      const status = await companionApi.updateFeishuAutoSyncConfig({ enabled: nextEnabled });
+      const status = await companionApi.updateFeishuAutoSyncConfig({
+        enabled: nextEnabled,
+        autoClassify
+      });
       qc.setQueryData(queryKeys.feishuBulkSync, status);
       toast.success(nextEnabled ? '已开启每 15 分钟自动增量同步' : '已关闭定时自动同步');
     } catch (err) {
@@ -73,11 +107,13 @@ export function FeishuAuthBar() {
     ? bulkStatus.syncedCount + bulkStatus.skippedCount + bulkStatus.failedCount
     : 0;
   const bulkPercent =
-    bulkStatus && bulkStatus.discoveredCount > 0
-      ? Math.min(100, Math.round((bulkProcessed / bulkStatus.discoveredCount) * 100))
-      : bulkStatus?.phase === 'completed'
-        ? 100
-        : 0;
+    bulkStatus?.phase === 'completed'
+      ? 100
+      : bulkStatus?.phase === 'classifying'
+        ? 92
+        : bulkStatus && bulkStatus.discoveredCount > 0
+          ? Math.min(88, Math.round((bulkProcessed / bulkStatus.discoveredCount) * 88))
+          : 0;
 
   const fullyAuthorized = Boolean(feishuAuth?.userAuthorized && feishuAuth?.hasDocsScopes);
 
@@ -112,6 +148,19 @@ export function FeishuAuthBar() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5 text-xs">
+          <label
+            className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-[var(--text-secondary)] select-none"
+            title="拉取完成后按知识库当前已有文件夹自动归类未分类文档，已手动分类和已归档文档不受影响"
+          >
+            <input
+              type="checkbox"
+              checked={autoClassify}
+              onChange={e => void handleToggleAutoClassify(e.target.checked)}
+              className="h-3.5 w-3.5 rounded accent-[var(--brand)]"
+            />
+            自动按文件夹归类
+          </label>
+
           <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-[var(--text-secondary)] select-none">
             <input
               type="checkbox"
@@ -148,7 +197,11 @@ export function FeishuAuthBar() {
             ) : (
               <CloudDownload className="h-3.5 w-3.5" />
             )}
-            {bulkStatus?.running ? '同步中…' : '一键拉取文档'}
+            {bulkStatus?.running
+              ? bulkStatus.phase === 'classifying'
+                ? '归类中…'
+                : '同步中…'
+              : '一键拉取文档'}
           </Button>
         </div>
       </div>
@@ -170,9 +223,11 @@ export function FeishuAuthBar() {
                   ? '正在扫描飞书文档…'
                   : bulkStatus.phase === 'syncing'
                     ? `正在同步：${bulkStatus.currentTitle || '解析中'}`
-                    : bulkStatus.phase === 'completed'
-                      ? '上次同步已完成'
-                      : `同步出错：${bulkStatus.lastError || '未知错误'}`}
+                    : bulkStatus.phase === 'classifying'
+                      ? `正在按现有文件夹自动归类：${bulkStatus.currentTitle || '分析中…'}`
+                      : bulkStatus.phase === 'completed'
+                        ? '上次同步已完成'
+                        : `同步出错：${bulkStatus.lastError || '未知错误'}`}
               </span>
             </div>
             <div className="flex items-center gap-3 text-[11px] tabular-nums text-[var(--text-muted)]">
@@ -181,6 +236,9 @@ export function FeishuAuthBar() {
                 更新 {bulkStatus.syncedCount}
               </span>
               <span>跳过 {bulkStatus.skippedCount}</span>
+              {bulkStatus.classifiedCount > 0 ? (
+                <span className="text-[var(--brand)]">归类 {bulkStatus.classifiedCount}</span>
+              ) : null}
               {bulkStatus.failedCount > 0 ? (
                 <span className="text-rose-500">失败 {bulkStatus.failedCount}</span>
               ) : null}

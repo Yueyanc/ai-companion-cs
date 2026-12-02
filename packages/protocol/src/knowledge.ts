@@ -464,15 +464,17 @@ export type FeishuQrAuthSession = z.infer<typeof FeishuQrAuthSessionSchema>;
 
 export const FeishuBulkDocSyncStatusSchema = z.object({
   running: z.boolean(),
-  phase: z.enum(['idle', 'discovering', 'syncing', 'completed', 'failed']),
+  phase: z.enum(['idle', 'discovering', 'syncing', 'classifying', 'completed', 'failed']),
   discoveredCount: z.number().int().min(0),
   syncedCount: z.number().int().min(0),
   skippedCount: z.number().int().min(0),
   failedCount: z.number().int().min(0),
+  classifiedCount: z.number().int().min(0).default(0),
   currentTitle: z.string().default(''),
   lastFinishedAt: z.string().nullable().default(null),
   lastError: z.string().default(''),
   autoSyncAllDocsEnabled: z.boolean().default(false),
+  autoClassifyEnabled: z.boolean().default(true),
   defaultScopeTag: z.string().default('general'),
   defaultFolderId: z.string().nullable().default(null),
   defaultTags: z.array(z.string()).default([])
@@ -483,7 +485,8 @@ export const StartFeishuBulkSyncInputSchema = z.object({
   scopeTag: z.string().trim().min(1).max(64).optional(),
   folderId: z.string().nullable().optional(),
   tags: z.array(z.string().trim().min(1).max(64)).max(20).optional().default([]),
-  force: z.boolean().default(false)
+  force: z.boolean().default(false),
+  autoClassify: z.boolean().default(true)
 });
 export type StartFeishuBulkSyncInput = z.infer<typeof StartFeishuBulkSyncInputSchema>;
 
@@ -491,6 +494,7 @@ export const UpdateFeishuAutoSyncInputSchema = z.object({
   enabled: z.boolean(),
   scopeTag: z.string().trim().min(1).max(64).optional(),
   folderId: z.string().nullable().optional(),
-  tags: z.array(z.string().trim().min(1).max(64)).max(20).optional()
+  tags: z.array(z.string().trim().min(1).max(64)).max(20).optional(),
+  autoClassify: z.boolean().optional()
 });
 export type UpdateFeishuAutoSyncInput = z.infer<typeof UpdateFeishuAutoSyncInputSchema>;

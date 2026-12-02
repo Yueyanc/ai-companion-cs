@@ -34,6 +34,7 @@ import {
   type UpdateQaInput
 } from '@companion/protocol';
 import type { AgentTurnOutput, CompanionAgent, HandoffNotifier } from '../ai/companion-agent.js';
+import { classifyDocsIntoFolders, type DocClassificationInput } from '../ai/doc-folder-classifier.js';
 import type { EmbeddingAndRerankClient } from '../ai/embedding-rerank.js';
 import type {
   FeishuSyncClient,
@@ -151,10 +152,12 @@ export class CompanionOrchestrator implements HandoffNotifier {
     syncedCount: 0,
     skippedCount: 0,
     failedCount: 0,
+    classifiedCount: 0,
     currentTitle: '',
     lastFinishedAt: null,
     lastError: '',
     autoSyncAllDocsEnabled: false,
+    autoClassifyEnabled: true,
     defaultScopeTag: 'general',
     defaultFolderId: null,
     defaultTags: []
@@ -544,6 +547,7 @@ export class CompanionOrchestrator implements HandoffNotifier {
   async getBulkFeishuDocSyncStatus(): Promise<FeishuBulkDocSyncStatus> {
     const saved = await this.readAutoSyncAllConfig();
     this.bulkSyncStatus.autoSyncAllDocsEnabled = saved.enabled;
+    this.bulkSyncStatus.autoClassifyEnabled = saved.autoClassify;
     this.bulkSyncStatus.defaultScopeTag = saved.scopeTag;
     this.bulkSyncStatus.defaultFolderId = saved.folderId;
     this.bulkSyncStatus.defaultTags = saved.tags;
@@ -552,17 +556,20 @@ export class CompanionOrchestrator implements HandoffNotifier {
 
   async setAutoSyncAllDocsConfig(
     enabled: boolean,
-    options?: { scopeTag?: string; folderId?: string | null; tags?: string[] }
+    options?: { scopeTag?: string; folderId?: string | null; tags?: string[]; autoClassify?: boolean }
   ): Promise<FeishuBulkDocSyncStatus> {
     const prev = await this.readAutoSyncAllConfig();
     const tags = options?.tags !== undefined ? options.tags : prev.tags;
     const folderId = options?.folderId !== undefined ? options.folderId : prev.folderId;
+    const autoClassify =
+      options?.autoClassify !== undefined ? options.autoClassify : prev.autoClassify;
     const cleanScope = options?.scopeTag?.trim() || tags[0] || prev.scopeTag || 'general';
     await this.followupRepo.setCursor(
       AUTO_SYNC_ALL_DOCS_KEY,
-      JSON.stringify({ enabled, scopeTag: cleanScope, folderId, tags })
+      JSON.stringify({ enabled, scopeTag: cleanScope, folderId, tags, autoClassify })
     );
     this.bulkSyncStatus.autoSyncAllDocsEnabled = enabled;
+    this.bulkSyncStatus.autoClassifyEnabled = autoClassify;
     this.bulkSyncStatus.defaultScopeTag = cleanScope;
     this.bulkSyncStatus.defaultFolderId = folderId;
     this.bulkSyncStatus.defaultTags = tags;
@@ -574,24 +581,29 @@ export class CompanionOrchestrator implements HandoffNotifier {
     scopeTag: string;
     folderId: string | null;
     tags: string[];
+    autoClassify: boolean;
   }> {
     const raw = await this.followupRepo.getCursor(AUTO_SYNC_ALL_DOCS_KEY);
-    if (!raw) return { enabled: false, scopeTag: 'general', folderId: null, tags: [] };
+    if (!raw) {
+      return { enabled: false, scopeTag: 'general', folderId: null, tags: [], autoClassify: true };
+    }
     try {
       const parsed = JSON.parse(raw) as {
         enabled?: boolean;
         scopeTag?: string;
         folderId?: string | null;
         tags?: string[];
+        autoClassify?: boolean;
       };
       return {
         enabled: Boolean(parsed.enabled),
         scopeTag: parsed.scopeTag?.trim() || 'general',
         folderId: parsed.folderId ?? null,
-        tags: Array.isArray(parsed.tags) ? parsed.tags : []
+        tags: Array.isArray(parsed.tags) ? parsed.tags : [],
+        autoClassify: parsed.autoClassify !== undefined ? Boolean(parsed.autoClassify) : true
       };
     } catch {
-      return { enabled: false, scopeTag: 'general', folderId: null, tags: [] };
+      return { enabled: false, scopeTag: 'general', folderId: null, tags: [], autoClassify: true };
     }
   }
 
@@ -600,6 +612,7 @@ export class CompanionOrchestrator implements HandoffNotifier {
     folderId?: string | null;
     tags?: string[];
     force?: boolean;
+    autoClassify?: boolean;
   }): FeishuBulkDocSyncStatus {
     if (this.bulkSyncStatus.running) {
       return { ...this.bulkSyncStatus };
@@ -611,6 +624,10 @@ export class CompanionOrchestrator implements HandoffNotifier {
     const scopeTag =
       options?.scopeTag?.trim() || tags[0] || this.bulkSyncStatus.defaultScopeTag || 'general';
     const force = Boolean(options?.force);
+    const autoClassify =
+      options?.autoClassify !== undefined
+        ? Boolean(options.autoClassify)
+        : this.bulkSyncStatus.autoClassifyEnabled;
 
     this.bulkSyncStatus = {
       ...this.bulkSyncStatus,
@@ -620,14 +637,16 @@ export class CompanionOrchestrator implements HandoffNotifier {
       syncedCount: 0,
       skippedCount: 0,
       failedCount: 0,
+      classifiedCount: 0,
       currentTitle: '正在扫描飞书全部 Wiki 知识库与云盘目录…',
       lastError: '',
+      autoClassifyEnabled: autoClassify,
       defaultScopeTag: scopeTag,
       defaultFolderId: folderId ?? null,
       defaultTags: tags
     };
 
-    void this.runBulkFeishuDocSyncWorker(scopeTag, folderId ?? null, tags, force);
+    void this.runBulkFeishuDocSyncWorker(scopeTag, folderId ?? null, tags, force, autoClassify);
     return { ...this.bulkSyncStatus };
   }
 
@@ -635,7 +654,8 @@ export class CompanionOrchestrator implements HandoffNotifier {
     scopeTag: string,
     rootFolderId: string | null,
     defaultTags: string[],
-    force: boolean
+    force: boolean,
+    autoClassify: boolean
   ): Promise<void> {
     try {
       const discovered = await this.feishuClient.discoverAllAccessibleDocs(300);
@@ -654,11 +674,22 @@ export class CompanionOrchestrator implements HandoffNotifier {
 
       const existingDocs = await this.knowledgeRepo.listDocs({ limit: 1000 });
       const existingByToken = new Map(existingDocs.map(d => [d.docToken, d]));
-      // All newly discovered docs go straight into 「未分类」 (no longer mirroring Feishu Drive/Wiki tree!)
-      const defaultTargetFolderId =
-        rootFolderId ?? (await this.knowledgeRepo.ensureUncategorizedFolder());
+      const uncategorizedFolderId = await this.knowledgeRepo.ensureUncategorizedFolder();
+      // Newly discovered docs initially land in 「未分类」 (unless caller explicitly pinned a rootFolderId),
+      // then get classified into existing Knowledge Base folders right after pulling if `autoClassify` is enabled.
+      const defaultTargetFolderId = rootFolderId ?? uncategorizedFolderId;
+
+      const discoveredTokenSet = new Set<string>();
+      const feishuPathByToken = new Map<string, string[]>();
+      const fetchedContentByToken = new Map<string, string>();
+      const syncedDocIds = new Set<string>();
 
       for (const item of discovered) {
+        discoveredTokenSet.add(item.docToken);
+        if (item.folderPath?.length) {
+          feishuPathByToken.set(item.docToken, item.folderPath);
+        }
+
         this.bulkSyncStatus.currentTitle = item.title;
         const prev =
           existingByToken.get(item.docToken) ??
@@ -686,7 +717,7 @@ export class CompanionOrchestrator implements HandoffNotifier {
           const specs = chunkMarkdownWithBreadcrumbs(fetched.title, fetched.contentMarkdown);
           const embeddings = await this.embedder.embedBatch(specs.map(s => s.content));
 
-          await this.knowledgeRepo.upsertDocWithChunks({
+          const savedDoc = await this.knowledgeRepo.upsertDocWithChunks({
             sourceId: null,
             folderId: defaultTargetFolderId,
             docToken: item.docToken,
@@ -701,6 +732,8 @@ export class CompanionOrchestrator implements HandoffNotifier {
             contentMarkdown: fetched.contentMarkdown,
             chunks: specs.map((s, idx) => ({ ...s, embedding: embeddings[idx]! }))
           });
+          fetchedContentByToken.set(item.docToken, fetched.contentMarkdown);
+          syncedDocIds.add(savedDoc.id);
           this.bulkSyncStatus.syncedCount += 1;
         } catch (err) {
           this.bulkSyncStatus.failedCount += 1;
@@ -709,6 +742,69 @@ export class CompanionOrchestrator implements HandoffNotifier {
               err instanceof Error ? err.message : '拉取失败'
             }`;
           }
+        }
+      }
+
+      // Phase 3: Auto-classify unclassified Feishu docs into the CURRENT existing folder hierarchy.
+      // INVARIANT: Docs already placed in a specific non-uncategorized folder (or archived) are NEVER moved.
+      if (autoClassify && !rootFolderId) {
+        try {
+          const currentFolders = await this.knowledgeRepo.listFolders();
+          const hasTargetFolders = currentFolders.some(
+            f => f.id !== uncategorizedFolderId && !(f.parentId === null && f.name.trim() === '未分类')
+          );
+
+          if (hasTargetFolders) {
+            const activeDocs = await this.knowledgeRepo.listDocs({ archived: false, limit: 1000 });
+            const unclassifiedDocs = activeDocs.filter(
+              d =>
+                (d.folderId === null || d.folderId === uncategorizedFolderId) &&
+                (syncedDocIds.has(d.id) || discoveredTokenSet.has(d.docToken))
+            );
+
+            if (unclassifiedDocs.length > 0) {
+              this.bulkSyncStatus.phase = 'classifying';
+              this.bulkSyncStatus.currentTitle = `正在分析 ${unclassifiedDocs.length} 篇未分类文档…`;
+
+              const classificationInputs: DocClassificationInput[] = [];
+              for (const doc of unclassifiedDocs) {
+                let content = fetchedContentByToken.get(doc.docToken);
+                if (!content) {
+                  const full = await this.knowledgeRepo.getDocById(doc.id);
+                  content = full?.contentMarkdown || doc.summary;
+                }
+                classificationInputs.push({
+                  id: doc.id,
+                  title: doc.title,
+                  contentMarkdown: content ?? '',
+                  feishuPath: feishuPathByToken.get(doc.docToken)
+                });
+              }
+
+              const assignments = await classifyDocsIntoFolders({
+                llmCfg: this.qaDistiller.getLlmConfig(),
+                docs: classificationInputs,
+                folders: currentFolders,
+                excludedFolderIds: new Set([uncategorizedFolderId]),
+                onBatchProgress: (done, total, lastTitle) => {
+                  this.bulkSyncStatus.currentTitle = `(${done}/${total}) ${lastTitle || '自动归类中…'}`;
+                }
+              });
+
+              for (const [docId, assignment] of assignments.entries()) {
+                try {
+                  await this.knowledgeRepo.updateDocMetadata(docId, {
+                    folderId: assignment.folderId
+                  });
+                  this.bulkSyncStatus.classifiedCount += 1;
+                } catch {
+                  // Ignore single-doc move error so the rest of classification completes cleanly
+                }
+              }
+            }
+          }
+        } catch {
+          // Classification is best-effort after sync; synced docs remain safely in 「未分类」
         }
       }
 
@@ -746,7 +842,8 @@ export class CompanionOrchestrator implements HandoffNotifier {
         scopeTag: autoAll.scopeTag,
         folderId: autoAll.folderId,
         tags: autoAll.tags,
-        force: false
+        force: false,
+        autoClassify: autoAll.autoClassify
       });
     }
   }

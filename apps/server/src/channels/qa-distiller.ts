@@ -434,6 +434,10 @@ function pickLatestIso(dates: Array<string | null | undefined>): string | null {
 export class QaDistiller {
   constructor(private readonly llmCfg: LlmConfig) {}
 
+  getLlmConfig(): LlmConfig {
+    return this.llmCfg;
+  }
+
   isLlmConfigured(): boolean {
     return Boolean(this.llmCfg.apiKey.trim() && this.llmCfg.baseUrl.trim());
   }
