@@ -146,35 +146,48 @@ export function KnowledgeDocReaderView() {
   }
 
   return (
-    <div ref={topAnchorRef} className="mx-auto max-w-4xl space-y-4 pb-10">
-      {/* Top Reader Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <Button variant="secondary" size="sm" onClick={handleBack}>
-            <ArrowLeft className="h-3.5 w-3.5" />
-            {isReturnToDoc ? '返回上一篇' : '返回文档库'}
-          </Button>
-          {isReturnToDoc ? (
-            <Button variant="ghost" size="sm" onClick={() => navigate('/knowledge')}>
-              全部文档
+    <div ref={topAnchorRef} className="-mt-4 pb-10">
+      {/* Sticky Top Reader Bar */}
+      <div className="sticky top-0 z-20 -mx-4 mb-5 border-b border-[var(--border-subtle)]/80 bg-[var(--surface-canvas)]/92 px-4 py-2.5 backdrop-blur-md sm:-mx-6 sm:px-6">
+        <div className="mx-auto flex max-w-4xl items-center justify-between gap-3">
+          <div className="flex min-w-0 items-center gap-2">
+            <Button variant="secondary" size="sm" onClick={handleBack} className="shrink-0">
+              <ArrowLeft className="h-3.5 w-3.5" />
+              {isReturnToDoc ? '返回上一篇' : '返回文档库'}
             </Button>
+            {isReturnToDoc ? (
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => navigate('/knowledge')}
+                className="shrink-0"
+              >
+                全部文档
+              </Button>
+            ) : null}
+            {doc?.title ? (
+              <span className="hidden truncate pl-1 text-xs font-medium text-[var(--text-muted)] md:inline">
+                {doc.title}
+              </span>
+            ) : null}
+          </div>
+
+          {doc?.url ? (
+            <a
+              href={doc.url}
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-card)] px-3 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--brand-border)] hover:text-[var(--brand)]"
+            >
+              <ExternalLink className="h-3.5 w-3.5" />
+              打开飞书原文档
+            </a>
           ) : null}
         </div>
-
-        {doc?.url ? (
-          <a
-            href={doc.url}
-            target="_blank"
-            rel="noreferrer"
-            className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-card)] px-3 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--brand-border)] hover:text-[var(--brand)]"
-          >
-            <ExternalLink className="h-3.5 w-3.5" />
-            打开飞书原文档
-          </a>
-        ) : null}
       </div>
 
       {/* Article Surface (Strictly Read-Only) */}
+      <div className="mx-auto max-w-4xl">
       {isLoading ? (
         <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-card)] p-6 shadow-[var(--shadow-sm)] sm:p-8 space-y-5">
           <div className="space-y-2.5 border-b border-[var(--border-subtle)] pb-5">
@@ -260,6 +273,7 @@ export function KnowledgeDocReaderView() {
               content={doc.contentMarkdown}
               className="md-prose-reader"
               baseOrigin={feishuBaseOrigin}
+              sourceUrl={doc.url}
               resolveTitleToUrl={resolveTitleToUrl}
               resolveInternalDoc={resolveInternalDoc}
               onOpenInternalDoc={handleOpenInternalDoc}
@@ -267,6 +281,7 @@ export function KnowledgeDocReaderView() {
           </div>
         </article>
       )}
+      </div>
     </div>
   );
 }

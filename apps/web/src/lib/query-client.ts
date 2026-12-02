@@ -24,6 +24,7 @@ export const queryKeys = {
   sources: ['knowledge', 'sources'] as const,
   feishuAuth: ['feishu', 'auth'] as const,
   feishuBulkSync: ['feishu', 'bulkSync'] as const,
+  feishuDiscoverDocs: ['feishu', 'discoverDocs'] as const,
   docReclassify: ['knowledge', 'docReclassify'] as const,
   conversations: (mode?: ConversationMode | 'all') => ['conversations', mode ?? 'all'] as const,
   conversation: (id: string) => ['conversation', id] as const,

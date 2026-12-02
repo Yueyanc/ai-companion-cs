@@ -21,6 +21,7 @@ import {
   type FeishuChatBackfillInput,
   type FeishuChatBackfillStatus,
   type FeishuChatGroupItem,
+  type FeishuDiscoverableDoc,
   type IngestQaTranscriptInput,
   type KnowledgeDoc,
   type MessageAttachment,
@@ -42,9 +43,14 @@ import {
   isDocClassifierLlmConfigured,
   type DocClassificationInput
 } from '../ai/doc-folder-classifier.js';
+import {
+  embedDocumentChunks,
+  prefetchDocumentMedia
+} from '../ai/doc-multimodal-embedder.js';
 import type { EmbeddingAndRerankClient } from '../ai/embedding-rerank.js';
 import { ActiveTurnRegistry } from '../ai/turn-steering.js';
 import type {
+  DiscoveredFeishuDocItem,
   FeishuSyncClient,
   FetchedFeishuChatMessage
 } from '../channels/feishu-sync-client.js';
@@ -73,6 +79,8 @@ export interface ProcessTurnResult {
 }
 
 const AUTO_SYNC_ALL_DOCS_KEY = 'feishu:auto_sync_all_docs';
+const FEISHU_DISCOVER_CACHE_KEY = 'feishu:discover_docs_cache';
+const FEISHU_DISCOVER_CACHE_TTL_MS = 5 * 60 * 1000;
 const QA_AUTOPILOT_CONFIG_KEY = 'system:qa_autopilot_config';
 const DOC_CLASSIFY_FAILED_KEY = 'knowledge:doc_classify_failed';
 
@@ -155,13 +163,35 @@ function buildRunSummary(counts: {
 export class CompanionOrchestrator implements HandoffNotifier {
   private debouncer: WeComMessageDebouncer | null = null;
   private readonly activeTurns = new ActiveTurnRegistry();
+  private discoverCacheMemory: { cachedAt: string; docs: DiscoveredFeishuDocItem[] } | null = null;
+  private discoverInFlight: Promise<{ cachedAt: string; docs: DiscoveredFeishuDocItem[] }> | null =
+    null;
   private bulkSyncStatus: FeishuBulkDocSyncStatus = {
     running: false,
+    mode: 'all',
     phase: 'idle',
     discoveredCount: 0,
-    syncedCount: 0,
+    fetchedCount: 0,
     skippedCount: 0,
+    fetchFailedCount: 0,
+    mediaTotalCount: 0,
+    mediaDownloadedCount: 0,
+    mediaCachedCount: 0,
+    mediaSkippedOverLimitCount: 0,
+    mediaFailedCount: 0,
+    embedTotalDocs: 0,
+    embedSkippedArchivedCount: 0,
+    embeddedDocsCount: 0,
+    embeddedChunksCount: 0,
+    multimodalChunksCount: 0,
+    embeddedImagesCount: 0,
+    embeddedVideosCount: 0,
+    embedFailedCount: 0,
+    multimodalEnabled: false,
+    syncedCount: 0,
     failedCount: 0,
+    classifyTotalDocs: 0,
+    classifyProcessedCount: 0,
     classifiedCount: 0,
     archivedCount: 0,
     classificationFailedCount: 0,
@@ -383,10 +413,20 @@ export class CompanionOrchestrator implements HandoffNotifier {
 
   // ==================== KNOWLEDGE INGESTION & QA MANAGEMENT ====================
 
+  private async embedDocChunks(chunks: Array<{ content: string }>): Promise<number[][]> {
+    const { embeddings } = await embedDocumentChunks({
+      chunks,
+      embedder: this.embedder,
+      feishuClient: this.feishuClient,
+      mediaStore: this.mediaStore
+    });
+    return embeddings;
+  }
+
   async ingestManualDoc(input: CreateManualDocInput): Promise<KnowledgeDoc> {
     const docToken = `manual_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
     const chunkSpecs = chunkMarkdownWithBreadcrumbs(input.title, input.contentMarkdown);
-    const embeddings = await this.embedder.embedBatch(chunkSpecs.map(c => c.content));
+    const embeddings = await this.embedDocChunks(chunkSpecs);
     const tags = input.tags ?? [];
     const scopeTag = input.scopeTag?.trim() || tags[0] || 'general';
     return this.knowledgeRepo.upsertDocWithChunks({
@@ -427,7 +467,7 @@ export class CompanionOrchestrator implements HandoffNotifier {
     const nextFolderId = patch.folderId !== undefined ? patch.folderId : existing.folderId;
     const nextScope = patch.tags !== undefined ? (nextTags[0] ?? 'general') : existing.scopeTag;
     const chunkSpecs = chunkMarkdownWithBreadcrumbs(nextTitle, nextMarkdown);
-    const embeddings = await this.embedder.embedBatch(chunkSpecs.map(c => c.content));
+    const embeddings = await this.embedDocChunks(chunkSpecs);
 
     return this.knowledgeRepo.upsertDocWithChunks({
       sourceId: existing.sourceId,
@@ -518,7 +558,7 @@ export class CompanionOrchestrator implements HandoffNotifier {
         const defaultFolderId =
           source.folderId ?? (await this.knowledgeRepo.ensureUncategorizedFolder());
         const specs = chunkMarkdownWithBreadcrumbs(fetched.title, fetched.contentMarkdown);
-        const embeddings = await this.embedder.embedBatch(specs.map(s => s.content));
+        const embeddings = await this.embedDocChunks(specs);
         const savedDoc = await this.knowledgeRepo.upsertDocWithChunks({
           sourceId: source.id,
           folderId: defaultFolderId,
@@ -557,7 +597,7 @@ export class CompanionOrchestrator implements HandoffNotifier {
           const existingDoc = await this.knowledgeRepo.getDocByToken(fetched.docToken);
           if (existingDoc?.archived) continue;
           const specs = chunkMarkdownWithBreadcrumbs(fetched.title, fetched.contentMarkdown);
-          const embeddings = await this.embedder.embedBatch(specs.map(s => s.content));
+          const embeddings = await this.embedDocChunks(specs);
           const savedDoc = await this.knowledgeRepo.upsertDocWithChunks({
             sourceId: source.id,
             folderId: defaultFolderId,
@@ -600,7 +640,122 @@ export class CompanionOrchestrator implements HandoffNotifier {
     this.bulkSyncStatus.defaultScopeTag = saved.scopeTag;
     this.bulkSyncStatus.defaultFolderId = saved.folderId;
     this.bulkSyncStatus.defaultTags = saved.tags;
+    this.bulkSyncStatus.multimodalEnabled = this.embedder.isMultimodalEmbeddingEnabled();
     return { ...this.bulkSyncStatus };
+  }
+
+  private async readDiscoverCache(): Promise<{
+    cachedAt: string;
+    docs: DiscoveredFeishuDocItem[];
+  } | null> {
+    if (this.discoverCacheMemory) return this.discoverCacheMemory;
+    const raw = await this.followupRepo.getCursor(FEISHU_DISCOVER_CACHE_KEY);
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw) as {
+        cachedAt?: string;
+        docs?: DiscoveredFeishuDocItem[];
+      };
+      if (typeof parsed.cachedAt === 'string' && Array.isArray(parsed.docs)) {
+        this.discoverCacheMemory = { cachedAt: parsed.cachedAt, docs: parsed.docs };
+        return this.discoverCacheMemory;
+      }
+    } catch {
+      // Ignore corrupt cache payload
+    }
+    return null;
+  }
+
+  private async writeDiscoverCache(
+    docs: DiscoveredFeishuDocItem[]
+  ): Promise<{ cachedAt: string; docs: DiscoveredFeishuDocItem[] }> {
+    const entry = { cachedAt: new Date().toISOString(), docs };
+    this.discoverCacheMemory = entry;
+    await this.followupRepo
+      .setCursor(FEISHU_DISCOVER_CACHE_KEY, JSON.stringify(entry))
+      .catch(() => {});
+    return entry;
+  }
+
+  async clearFeishuDiscoverCache(): Promise<void> {
+    this.discoverCacheMemory = null;
+    await this.followupRepo.setCursor(FEISHU_DISCOVER_CACHE_KEY, '').catch(() => {});
+  }
+
+  private refreshDiscoverCache(
+    limit = 300
+  ): Promise<{ cachedAt: string; docs: DiscoveredFeishuDocItem[] }> {
+    if (this.discoverInFlight) return this.discoverInFlight;
+    const task = (async () => {
+      const discovered = await this.feishuClient.discoverAllAccessibleDocs(limit);
+      return this.writeDiscoverCache(discovered);
+    })();
+    this.discoverInFlight = task;
+    task.finally(() => {
+      if (this.discoverInFlight === task) {
+        this.discoverInFlight = null;
+      }
+    });
+    return task;
+  }
+
+  async discoverFeishuDocs(options?: {
+    limit?: number;
+    refresh?: boolean;
+  }): Promise<{
+    docs: FeishuDiscoverableDoc[];
+    cachedAt: string | null;
+    fromCache: boolean;
+    refreshing: boolean;
+  }> {
+    const limit = options?.limit ?? 300;
+    const forceRefresh = Boolean(options?.refresh);
+
+    const enrichWithLocalState = async (
+      items: DiscoveredFeishuDocItem[]
+    ): Promise<FeishuDiscoverableDoc[]> => {
+      const existingDocs = await this.knowledgeRepo.listDocs({ limit: 5000 });
+      const existingByToken = new Map(existingDocs.map(d => [d.docToken, d]));
+      return items.slice(0, limit).map(item => {
+        const local = existingByToken.get(item.docToken);
+        return {
+          docToken: item.docToken,
+          docRef: item.docRef,
+          docType: item.docType,
+          title: item.title,
+          url: item.url,
+          remoteUpdatedAt: item.remoteUpdatedAt,
+          folderPath: item.folderPath ?? [],
+          alreadySynced: Boolean(local),
+          archived: Boolean(local?.archived)
+        };
+      });
+    };
+
+    if (!forceRefresh) {
+      const cached = await this.readDiscoverCache();
+      if (cached && cached.docs.length > 0) {
+        const ageMs = Date.now() - Date.parse(cached.cachedAt);
+        const isStale = !Number.isFinite(ageMs) || ageMs > FEISHU_DISCOVER_CACHE_TTL_MS;
+        if (isStale && !this.discoverInFlight) {
+          void this.refreshDiscoverCache(limit).catch(() => {});
+        }
+        return {
+          docs: await enrichWithLocalState(cached.docs),
+          cachedAt: cached.cachedAt,
+          fromCache: true,
+          refreshing: Boolean(this.discoverInFlight)
+        };
+      }
+    }
+
+    const fresh = await this.refreshDiscoverCache(limit);
+    return {
+      docs: await enrichWithLocalState(fresh.docs),
+      cachedAt: fresh.cachedAt,
+      fromCache: false,
+      refreshing: false
+    };
   }
 
   async setAutoSyncAllDocsConfig(
@@ -657,6 +812,8 @@ export class CompanionOrchestrator implements HandoffNotifier {
   }
 
   startBulkFeishuDocSync(options?: {
+    mode?: 'all' | 'selected';
+    docRefs?: string[];
     scopeTag?: string;
     folderId?: string | null;
     tags?: string[];
@@ -668,6 +825,21 @@ export class CompanionOrchestrator implements HandoffNotifier {
     }
     if (this.reclassifyStatus.running) {
       throw new Error('存量自动文档再识别正在进行中，请等待完成后再拉取飞书文档');
+    }
+
+    const mode: 'all' | 'selected' = options?.mode === 'selected' ? 'selected' : 'all';
+    const rawRefs = Array.isArray(options?.docRefs) ? options.docRefs : [];
+    const dedupedRefs: string[] = [];
+    const seenRefs = new Set<string>();
+    for (const raw of rawRefs) {
+      const clean = raw.trim();
+      if (!clean || seenRefs.has(clean)) continue;
+      seenRefs.add(clean);
+      dedupedRefs.push(clean);
+    }
+
+    if (mode === 'selected' && dedupedRefs.length === 0) {
+      throw new Error('请至少勾选或输入一篇要拉取的飞书文档');
     }
 
     const tags = options?.tags ?? this.bulkSyncStatus.defaultTags ?? [];
@@ -684,16 +856,38 @@ export class CompanionOrchestrator implements HandoffNotifier {
     this.bulkSyncStatus = {
       ...this.bulkSyncStatus,
       running: true,
-      phase: 'discovering',
-      discoveredCount: 0,
-      syncedCount: 0,
+      mode,
+      phase: mode === 'selected' ? 'fetching' : 'discovering',
+      discoveredCount: mode === 'selected' ? dedupedRefs.length : 0,
+      fetchedCount: 0,
       skippedCount: 0,
+      fetchFailedCount: 0,
+      mediaTotalCount: 0,
+      mediaDownloadedCount: 0,
+      mediaCachedCount: 0,
+      mediaSkippedOverLimitCount: 0,
+      mediaFailedCount: 0,
+      embedTotalDocs: 0,
+      embedSkippedArchivedCount: 0,
+      embeddedDocsCount: 0,
+      embeddedChunksCount: 0,
+      multimodalChunksCount: 0,
+      embeddedImagesCount: 0,
+      embeddedVideosCount: 0,
+      embedFailedCount: 0,
+      multimodalEnabled: this.embedder.isMultimodalEmbeddingEnabled(),
+      syncedCount: 0,
       failedCount: 0,
+      classifyTotalDocs: 0,
+      classifyProcessedCount: 0,
       classifiedCount: 0,
       archivedCount: 0,
       classificationFailedCount: 0,
       failedDocs: [],
-      currentTitle: '正在扫描飞书全部 Wiki 知识库与云盘目录…',
+      currentTitle:
+        mode === 'selected'
+          ? `准备拉取指定的 ${dedupedRefs.length} 篇飞书文档与媒体素材…`
+          : '正在扫描飞书全部 Wiki 知识库与云盘目录…',
       lastError: '',
       autoClassifyEnabled: autoClassify,
       defaultScopeTag: scopeTag,
@@ -701,45 +895,128 @@ export class CompanionOrchestrator implements HandoffNotifier {
       defaultTags: tags
     };
 
-    void this.runBulkFeishuDocSyncWorker(scopeTag, folderId ?? null, tags, force, autoClassify);
+    void this.runBulkFeishuDocSyncWorker({
+      mode,
+      docRefs: dedupedRefs,
+      scopeTag,
+      rootFolderId: folderId ?? null,
+      defaultTags: tags,
+      force,
+      autoClassify
+    });
     return { ...this.bulkSyncStatus };
   }
 
-  private async runBulkFeishuDocSyncWorker(
-    scopeTag: string,
-    rootFolderId: string | null,
-    defaultTags: string[],
-    force: boolean,
-    autoClassify: boolean
-  ): Promise<void> {
+  private async runBulkFeishuDocSyncWorker(params: {
+    mode: 'all' | 'selected';
+    docRefs: string[];
+    scopeTag: string;
+    rootFolderId: string | null;
+    defaultTags: string[];
+    force: boolean;
+    autoClassify: boolean;
+  }): Promise<void> {
+    const { mode, docRefs, scopeTag, rootFolderId, defaultTags, force, autoClassify } = params;
     try {
-      const discovered = await this.feishuClient.discoverAllAccessibleDocs(300);
-      this.bulkSyncStatus.discoveredCount = discovered.length;
-      this.bulkSyncStatus.phase = 'syncing';
+      const existingDocs = await this.knowledgeRepo.listDocs({ limit: 5000 });
+      const existingByToken = new Map(existingDocs.map(d => [d.docToken, d]));
 
-      if (discovered.length === 0) {
+      // ==================== STEP 1: DISCOVER + FETCH DOCS & MEDIA ====================
+      type TargetDocItem = {
+        docToken: string;
+        docRef: string;
+        docType: string;
+        title: string;
+        url: string;
+        remoteUpdatedAt: string | null;
+        folderPath: string[];
+      };
+
+      let targets: TargetDocItem[] = [];
+
+      if (mode === 'all') {
+        const discovered = await this.feishuClient.discoverAllAccessibleDocs(300);
+        if (discovered.length > 0) {
+          void this.writeDiscoverCache(discovered).catch(() => {});
+        }
+        targets = discovered;
+      } else {
+        const parseRefMeta = (rawRef: string): { docToken: string; docType: string; url: string } => {
+          const clean = rawRef.trim();
+          const m = clean.match(/^https?:\/\/[^/\s]+\/(docx|wiki|docs|sheets)\/([A-Za-z0-9_-]+)/i);
+          if (m?.[1] && m[2]) {
+            return {
+              docType: m[1].toLowerCase() === 'docs' ? 'doc' : m[1].toLowerCase(),
+              docToken: m[2],
+              url: clean.split('#')[0] ?? clean
+            };
+          }
+          return { docType: 'docx', docToken: clean, url: '' };
+        };
+
+        const seenToken = new Set<string>();
+        for (const rawRef of docRefs) {
+          const parsed = parseRefMeta(rawRef);
+          if (!parsed.docToken || seenToken.has(parsed.docToken)) continue;
+          seenToken.add(parsed.docToken);
+          const prev = existingByToken.get(parsed.docToken);
+          targets.push({
+            docToken: parsed.docToken,
+            docRef: rawRef,
+            docType: parsed.docType,
+            title: prev?.title || `飞书文档 ${parsed.docToken.slice(0, 10)}`,
+            url: parsed.url || prev?.url || '',
+            remoteUpdatedAt: null,
+            folderPath: []
+          });
+        }
+      }
+
+      this.bulkSyncStatus.discoveredCount = targets.length;
+      this.bulkSyncStatus.phase = 'fetching';
+
+      if (targets.length === 0) {
         this.bulkSyncStatus.running = false;
         this.bulkSyncStatus.phase = 'completed';
         this.bulkSyncStatus.currentTitle = '';
         this.bulkSyncStatus.lastFinishedAt = new Date().toISOString();
         this.bulkSyncStatus.lastError =
-          '未发现可读取的飞书文档，请先点击「飞书扫码授权」开通文档与知识库读取权限';
+          mode === 'selected'
+            ? '未解析到有效的飞书文档链接或 Token'
+            : '未发现可读取的飞书文档，请先点击「飞书扫码授权」开通文档与知识库读取权限';
         return;
       }
 
-      const existingDocs = await this.knowledgeRepo.listDocs({ limit: 5000 });
-      const existingByToken = new Map(existingDocs.map(d => [d.docToken, d]));
       const uncategorizedFolderId = await this.knowledgeRepo.ensureUncategorizedFolder();
-      // Newly discovered docs initially land in 「未分类」 (unless caller explicitly pinned a rootFolderId),
-      // then get classified into existing Knowledge Base folders right after pulling if `autoClassify` is enabled.
+      // Newly discovered docs initially target 「未分类」 (unless caller explicitly pinned a rootFolderId),
+      // then Step 2 classifies business docs & archives useless docs BEFORE Step 3 downloads media & embeds!
       const defaultTargetFolderId = rootFolderId ?? uncategorizedFolderId;
 
       const discoveredTokenSet = new Set<string>();
       const feishuPathByToken = new Map<string, string[]>();
-      const fetchedContentByToken = new Map<string, string>();
-      const syncedDocIds = new Set<string>();
 
-      for (const item of discovered) {
+      type FetchedCandidate = {
+        item: TargetDocItem;
+        prev: KnowledgeDoc | null;
+        title: string;
+        docToken: string;
+        docType: string;
+        url: string;
+        revisionId: string | null;
+        remoteUpdatedAt: string | null;
+        contentMarkdown: string;
+        shouldArchive: boolean;
+        classifiedFolderId: string | null;
+        classificationReason: string;
+        touchAutoClassified: boolean;
+        classificationError: string;
+      };
+
+      const fetchedBatch: FetchedCandidate[] = [];
+      const fetchedByToken = new Map<string, FetchedCandidate>();
+
+      // ==================== STEP 1: FETCH DOC MARKDOWN ====================
+      for (const item of targets) {
         discoveredTokenSet.add(item.docToken);
         if (item.folderPath?.length) {
           feishuPathByToken.set(item.docToken, item.folderPath);
@@ -750,8 +1027,9 @@ export class CompanionOrchestrator implements HandoffNotifier {
           existingByToken.get(item.docToken) ??
           (await this.knowledgeRepo.getDocByToken(item.docToken));
 
-        // INVARIANT: Archived docs are ALWAYS skipped automatically on future syncs
-        if (prev?.archived) {
+        // INVARIANT: In full sync mode, archived docs are ALWAYS skipped automatically.
+        // In explicit selected mode, allow pulling an archived doc only when `force` is enabled.
+        if (prev?.archived && (mode === 'all' || !force)) {
           this.bulkSyncStatus.skippedCount += 1;
           continue;
         }
@@ -769,30 +1047,35 @@ export class CompanionOrchestrator implements HandoffNotifier {
 
         try {
           const fetched = await this.feishuClient.fetchSingleDoc(item.docRef);
-          const specs = chunkMarkdownWithBreadcrumbs(fetched.title, fetched.contentMarkdown);
-          const embeddings = await this.embedder.embedBatch(specs.map(s => s.content));
+          const resolvedTitle =
+            mode === 'selected'
+              ? fetched.title || item.title
+              : item.title || fetched.title;
+          const resolvedToken = item.docToken || fetched.docToken;
+          discoveredTokenSet.add(resolvedToken);
+          this.bulkSyncStatus.currentTitle = resolvedTitle;
 
-          const savedDoc = await this.knowledgeRepo.upsertDocWithChunks({
-            sourceId: null,
-            folderId: defaultTargetFolderId,
-            docToken: item.docToken,
-            docType: item.docType,
-            origin: 'feishu_sync',
-            manuallyModified: Boolean(rootFolderId),
-            title: item.title || fetched.title,
+          const candidate: FetchedCandidate = {
+            item,
+            prev: prev ?? null,
+            title: resolvedTitle,
+            docToken: resolvedToken,
+            docType: item.docType || fetched.docType,
             url: item.url || fetched.url,
-            scopeTag,
-            tags: defaultTags,
-            preserveOrgOnUpdate: true,
             revisionId: fetched.revisionId,
             remoteUpdatedAt: item.remoteUpdatedAt ?? fetched.remoteUpdatedAt,
             contentMarkdown: fetched.contentMarkdown,
-            chunks: specs.map((s, idx) => ({ ...s, embedding: embeddings[idx]! }))
-          });
-          fetchedContentByToken.set(item.docToken, fetched.contentMarkdown);
-          syncedDocIds.add(savedDoc.id);
-          this.bulkSyncStatus.syncedCount += 1;
+            shouldArchive: false,
+            classifiedFolderId: null,
+            classificationReason: '',
+            touchAutoClassified: false,
+            classificationError: ''
+          };
+          fetchedBatch.push(candidate);
+          fetchedByToken.set(resolvedToken, candidate);
+          this.bulkSyncStatus.fetchedCount += 1;
         } catch (err) {
+          this.bulkSyncStatus.fetchFailedCount += 1;
           this.bulkSyncStatus.failedCount += 1;
           if (!this.bulkSyncStatus.lastError) {
             this.bulkSyncStatus.lastError = `${item.title}: ${
@@ -802,12 +1085,14 @@ export class CompanionOrchestrator implements HandoffNotifier {
         }
       }
 
-      // Phase 3: Screen unclassified Feishu docs strictly via configured LLM (NO heuristic fallback).
-      // - Business-relevant docs -> classified into the best matching existing folder.
-      // - Non-business / internal ops / empty docs -> archived automatically.
-      // - LLM errors or unconfigured LLM -> leave failed docs untouched in 「未分类」 and record for 1-click retry.
-      // INVARIANT: Docs already placed in a specific non-uncategorized folder (or already archived) are NEVER moved/archived.
-      let allClassificationFailed = false;
+      // ==================== STEP 2: LLM FOLDER CLASSIFICATION & ARCHIVING ====================
+      // Classify and archive useless/non-business docs BEFORE downloading media or calling Embedding APIs
+      // so archived docs never waste multimodal embedding tokens or video bandwidth.
+      // INVARIANT: Docs already placed in a specific non-uncategorized folder (or manually modified) are NEVER moved/archived.
+      let ranClassification = false;
+      const succeededIds = new Set<string>();
+      const newlyFailed: FailedDocClassification[] = [];
+
       if (autoClassify && !rootFolderId) {
         const [currentFolders, currentTags] = await Promise.all([
           this.knowledgeRepo.listFolders(),
@@ -818,36 +1103,59 @@ export class CompanionOrchestrator implements HandoffNotifier {
         );
 
         if (hasTargetFolders) {
-          const activeDocs = await this.knowledgeRepo.listDocs({ archived: false, limit: 5000 });
-          const unclassifiedDocs = activeDocs.filter(
-            d =>
-              d.origin === 'feishu_sync' &&
-              !d.manuallyModified &&
-              (d.folderId === null || d.folderId === uncategorizedFolderId) &&
-              (syncedDocIds.has(d.id) || discoveredTokenSet.has(d.docToken))
-          );
+          const classificationInputs: DocClassificationInput[] = [];
+          const pendingKeyToCandidate = new Map<string, FetchedCandidate>();
+          const existingCandidateById = new Map<string, KnowledgeDoc>();
 
-          if (unclassifiedDocs.length > 0) {
-            this.bulkSyncStatus.phase = 'classifying';
-            this.bulkSyncStatus.currentTitle = `正在筛选并归类 ${unclassifiedDocs.length} 篇未分类文档…`;
+          // 2a. Newly fetched candidates eligible for auto-classification
+          for (const candidate of fetchedBatch) {
+            const isProtected =
+              Boolean(candidate.prev?.manuallyModified) ||
+              (candidate.prev != null &&
+                candidate.prev.folderId !== null &&
+                candidate.prev.folderId !== uncategorizedFolderId);
+            if (isProtected) continue;
 
-            const classificationInputs: DocClassificationInput[] = [];
-            for (const doc of unclassifiedDocs) {
-              let content = fetchedContentByToken.get(doc.docToken);
-              if (!content) {
-                const full = await this.knowledgeRepo.getDocById(doc.id);
-                content = full?.contentMarkdown || doc.summary;
+            const key = `pending:${candidate.docToken}`;
+            pendingKeyToCandidate.set(key, candidate);
+            classificationInputs.push({
+              id: key,
+              title: candidate.title,
+              contentMarkdown: candidate.contentMarkdown,
+              feishuPath: feishuPathByToken.get(candidate.docToken)
+            });
+          }
+
+          // 2b. In full-sync mode, also pick up existing active unclassified docs skipped in Step 1
+          if (mode === 'all') {
+            const activeDocs = await this.knowledgeRepo.listDocs({ archived: false, limit: 5000 });
+            for (const doc of activeDocs) {
+              if (
+                doc.origin !== 'feishu_sync' ||
+                doc.manuallyModified ||
+                (doc.folderId !== null && doc.folderId !== uncategorizedFolderId) ||
+                fetchedByToken.has(doc.docToken) ||
+                !discoveredTokenSet.has(doc.docToken)
+              ) {
+                continue;
               }
+              const full = await this.knowledgeRepo.getDocById(doc.id);
+              existingCandidateById.set(doc.id, doc);
               classificationInputs.push({
                 id: doc.id,
                 title: doc.title,
-                contentMarkdown: content ?? '',
+                contentMarkdown: full?.contentMarkdown || doc.summary,
                 feishuPath: feishuPathByToken.get(doc.docToken)
               });
             }
+          }
 
-            const succeededIds = new Set<string>();
-            const newlyFailed: FailedDocClassification[] = [];
+          if (classificationInputs.length > 0) {
+            ranClassification = true;
+            this.bulkSyncStatus.phase = 'classifying';
+            this.bulkSyncStatus.classifyTotalDocs = classificationInputs.length;
+            this.bulkSyncStatus.classifyProcessedCount = 0;
+            this.bulkSyncStatus.currentTitle = `正在筛选并归类 ${classificationInputs.length} 篇文档…`;
 
             try {
               const { assignments, failed } = await classifyDocsIntoFolders({
@@ -857,66 +1165,218 @@ export class CompanionOrchestrator implements HandoffNotifier {
                 tags: currentTags.map(t => t.name),
                 excludedFolderIds: new Set([uncategorizedFolderId]),
                 onBatchProgress: (done, total, lastTitle) => {
+                  this.bulkSyncStatus.classifyProcessedCount = done;
                   this.bulkSyncStatus.currentTitle = `(${done}/${total}) ${lastTitle || '业务筛选与归类中…'}`;
                 }
               });
 
-              newlyFailed.push(...failed);
+              this.bulkSyncStatus.classifyProcessedCount = classificationInputs.length;
 
-              for (const [docId, assignment] of assignments.entries()) {
+              for (const fail of failed) {
+                const pending = pendingKeyToCandidate.get(fail.docId);
+                if (pending) {
+                  pending.classificationError = fail.error;
+                } else {
+                  newlyFailed.push(fail);
+                }
+              }
+
+              for (const [idKey, assignment] of assignments.entries()) {
+                const pending = pendingKeyToCandidate.get(idKey);
+                if (pending) {
+                  if (assignment.decision === 'classify' && assignment.folderId) {
+                    pending.classifiedFolderId = assignment.folderId;
+                    pending.classificationReason = assignment.reason;
+                    pending.touchAutoClassified = true;
+                    this.bulkSyncStatus.classifiedCount += 1;
+                  } else if (assignment.decision === 'archive') {
+                    try {
+                      // Persist archived doc shell with ZERO chunks (skip media download & embedding!)
+                      const archivedDoc = await this.knowledgeRepo.upsertDocWithChunks({
+                        sourceId: null,
+                        folderId: defaultTargetFolderId,
+                        docToken: pending.docToken,
+                        docType: pending.docType,
+                        origin: 'feishu_sync',
+                        manuallyModified: false,
+                        title: pending.title,
+                        url: pending.url,
+                        scopeTag,
+                        tags: defaultTags,
+                        preserveOrgOnUpdate: true,
+                        revisionId: pending.revisionId,
+                        remoteUpdatedAt: pending.remoteUpdatedAt,
+                        contentMarkdown: pending.contentMarkdown,
+                        chunks: []
+                      });
+                      await this.knowledgeRepo.updateDocMetadata(archivedDoc.id, {
+                        archived: true,
+                        markManual: false,
+                        touchAutoClassified: true,
+                        classificationReason: assignment.reason
+                      });
+                      pending.shouldArchive = true;
+                      this.bulkSyncStatus.archivedCount += 1;
+                      this.bulkSyncStatus.syncedCount += 1;
+                      this.bulkSyncStatus.embedSkippedArchivedCount += 1;
+                      succeededIds.add(archivedDoc.id);
+                    } catch (err) {
+                      pending.classificationError =
+                        err instanceof Error ? err.message : '写入归档结果失败';
+                    }
+                  }
+                  continue;
+                }
+
+                // Existing DB doc not re-fetched in Step 1
                 try {
                   if (assignment.decision === 'classify' && assignment.folderId) {
-                    await this.knowledgeRepo.updateDocMetadata(docId, {
+                    await this.knowledgeRepo.updateDocMetadata(idKey, {
                       folderId: assignment.folderId,
                       markManual: false,
                       touchAutoClassified: true,
                       classificationReason: assignment.reason
                     });
                     this.bulkSyncStatus.classifiedCount += 1;
-                    succeededIds.add(docId);
+                    succeededIds.add(idKey);
                   } else if (assignment.decision === 'archive') {
-                    await this.knowledgeRepo.updateDocMetadata(docId, {
+                    await this.knowledgeRepo.updateDocMetadata(idKey, {
                       archived: true,
                       markManual: false,
                       touchAutoClassified: true,
                       classificationReason: assignment.reason
                     });
                     this.bulkSyncStatus.archivedCount += 1;
-                    succeededIds.add(docId);
+                    succeededIds.add(idKey);
                   }
                 } catch (err) {
-                  const targetDoc = unclassifiedDocs.find(d => d.id === docId);
+                  const targetDoc = existingCandidateById.get(idKey);
                   newlyFailed.push({
-                    docId,
-                    title: targetDoc?.title ?? docId,
+                    docId: idKey,
+                    title: targetDoc?.title ?? idKey,
                     error: err instanceof Error ? err.message : '写入分类结果失败'
                   });
                 }
               }
             } catch (err) {
               const errMsg = err instanceof Error ? err.message : '大模型筛选分类失败';
-              for (const doc of unclassifiedDocs) {
-                newlyFailed.push({
-                  docId: doc.id,
-                  title: doc.title,
-                  error: errMsg
-                });
+              for (const input of classificationInputs) {
+                const pending = pendingKeyToCandidate.get(input.id);
+                if (pending) {
+                  pending.classificationError = errMsg;
+                } else {
+                  newlyFailed.push({
+                    docId: input.id,
+                    title: input.title,
+                    error: errMsg
+                  });
+                }
               }
             }
-
-            await this.mergePersistedFailedDocs(succeededIds, newlyFailed);
-            this.bulkSyncStatus.classificationFailedCount = newlyFailed.length;
-            this.bulkSyncStatus.failedDocs = newlyFailed.slice(0, 200);
-
-            if (newlyFailed.length > 0) {
-              const firstErr = newlyFailed[0]?.error || '大模型调用失败';
-              this.bulkSyncStatus.lastError =
-                succeededIds.size === 0
-                  ? `大模型自动筛选全部失败（${newlyFailed.length} 篇）：${firstErr}`
-                  : `${newlyFailed.length} 篇文档大模型筛选失败（已留在原位，可一键重试）：${firstErr}`;
-              allClassificationFailed = succeededIds.size === 0;
-            }
           }
+        }
+      }
+
+      // ==================== STEP 3: DOWNLOAD MEDIA + EMBEDDING (ACTIVE DOCS ONLY) ====================
+      const activeBatch = fetchedBatch.filter(c => !c.shouldArchive);
+      this.bulkSyncStatus.phase = 'embedding';
+      this.bulkSyncStatus.embedTotalDocs = activeBatch.length;
+      this.bulkSyncStatus.multimodalEnabled = this.embedder.isMultimodalEmbeddingEnabled();
+
+      for (const candidate of activeBatch) {
+        this.bulkSyncStatus.currentTitle = candidate.title;
+        try {
+          // Download & cache embedded images, whiteboards, and videos (<= 200MB) ONLY for active docs
+          await prefetchDocumentMedia({
+            contentMarkdown: candidate.contentMarkdown,
+            feishuClient: this.feishuClient,
+            mediaStore: this.mediaStore,
+            onMediaDelta: delta => {
+              if (delta.total) this.bulkSyncStatus.mediaTotalCount += delta.total;
+              if (delta.downloaded) this.bulkSyncStatus.mediaDownloadedCount += delta.downloaded;
+              if (delta.cached) this.bulkSyncStatus.mediaCachedCount += delta.cached;
+              if (delta.skippedOverLimit) {
+                this.bulkSyncStatus.mediaSkippedOverLimitCount += delta.skippedOverLimit;
+              }
+              if (delta.failed) this.bulkSyncStatus.mediaFailedCount += delta.failed;
+            }
+          });
+
+          const specs = chunkMarkdownWithBreadcrumbs(candidate.title, candidate.contentMarkdown);
+          const { embeddings, stats } = await embedDocumentChunks({
+            chunks: specs,
+            embedder: this.embedder,
+            feishuClient: this.feishuClient,
+            mediaStore: this.mediaStore
+          });
+
+          const targetFolderForDoc = candidate.classifiedFolderId ?? defaultTargetFolderId;
+          const savedDoc = await this.knowledgeRepo.upsertDocWithChunks({
+            sourceId: null,
+            folderId: targetFolderForDoc,
+            docToken: candidate.docToken,
+            docType: candidate.docType,
+            origin: 'feishu_sync',
+            manuallyModified: Boolean(rootFolderId),
+            title: candidate.title,
+            url: candidate.url,
+            scopeTag,
+            tags: defaultTags,
+            preserveOrgOnUpdate: true,
+            revisionId: candidate.revisionId,
+            remoteUpdatedAt: candidate.remoteUpdatedAt,
+            contentMarkdown: candidate.contentMarkdown,
+            chunks: specs.map((s, idx) => ({ ...s, embedding: embeddings[idx]! }))
+          });
+
+          if (candidate.touchAutoClassified && candidate.classifiedFolderId) {
+            await this.knowledgeRepo.updateDocMetadata(savedDoc.id, {
+              folderId: candidate.classifiedFolderId,
+              markManual: false,
+              touchAutoClassified: true,
+              classificationReason: candidate.classificationReason
+            });
+            succeededIds.add(savedDoc.id);
+          }
+
+          if (candidate.classificationError) {
+            newlyFailed.push({
+              docId: savedDoc.id,
+              title: savedDoc.title,
+              error: candidate.classificationError
+            });
+          }
+
+          this.bulkSyncStatus.embeddedDocsCount += 1;
+          this.bulkSyncStatus.syncedCount += 1;
+          this.bulkSyncStatus.embeddedChunksCount += specs.length;
+          this.bulkSyncStatus.multimodalChunksCount += stats.multimodalChunks;
+          this.bulkSyncStatus.embeddedImagesCount += stats.embeddedImages;
+          this.bulkSyncStatus.embeddedVideosCount += stats.embeddedVideos;
+        } catch (err) {
+          this.bulkSyncStatus.embedFailedCount += 1;
+          this.bulkSyncStatus.failedCount += 1;
+          if (!this.bulkSyncStatus.lastError) {
+            this.bulkSyncStatus.lastError = `${candidate.title}: ${
+              err instanceof Error ? err.message : '向量化失败'
+            }`;
+          }
+        }
+      }
+
+      let allClassificationFailed = false;
+      if (ranClassification) {
+        await this.mergePersistedFailedDocs(succeededIds, newlyFailed);
+        this.bulkSyncStatus.classificationFailedCount = newlyFailed.length;
+        this.bulkSyncStatus.failedDocs = newlyFailed.slice(0, 200);
+
+        if (newlyFailed.length > 0) {
+          const firstErr = newlyFailed[0]?.error || '大模型调用失败';
+          this.bulkSyncStatus.lastError =
+            succeededIds.size === 0
+              ? `大模型自动筛选全部失败（${newlyFailed.length} 篇）：${firstErr}`
+              : `${newlyFailed.length} 篇文档大模型筛选失败（已留在原位，可一键重试）：${firstErr}`;
+          allClassificationFailed = succeededIds.size === 0;
         }
       }
 
@@ -2345,7 +2805,7 @@ export class CompanionOrchestrator implements HandoffNotifier {
         const full = await this.knowledgeRepo.getDocById(summary.id);
         if (!full || full.archived) continue;
         const chunkSpecs = chunkMarkdownWithBreadcrumbs(full.title, full.contentMarkdown);
-        const embeddings = await this.embedder.embedBatch(chunkSpecs.map(c => c.content));
+        const embeddings = await this.embedDocChunks(chunkSpecs);
         await this.knowledgeRepo.upsertDocWithChunks({
           sourceId: full.sourceId,
           folderId: full.folderId,

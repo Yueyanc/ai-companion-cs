@@ -164,6 +164,8 @@ export async function describeMediaWithMultimodalLlm(params: {
   mediaStore: MediaStore;
   attachments: MessageAttachment[];
   contextText?: string;
+  instruction?: string;
+  maxOutputChars?: number;
 }): Promise<string> {
   if (!params.llmCfg.apiKey.trim() || !params.llmCfg.baseUrl.trim()) return '';
   if (params.attachments.length === 0) return '';
@@ -174,17 +176,19 @@ export async function describeMediaWithMultimodalLlm(params: {
     | { type: 'image'; image: string; mediaType?: string }
   > = [];
 
-  const promptIntro = [
-    '请仔细查看下面这张图片或这段视频（来自内部运营群通知/教程/报错截图或录屏）。',
-    '要求：',
-    '1. 准确提取画面中所有关键文字信息（项目名称、规则变化、单价/结算周期、具体日期与截止时间、操作步骤、报错文案）；',
-    '2. 去除个人隐私（手机号、微信号、具体姓名/UID）；',
-    '3. 若是纯表情包、无关寒暄图或无业务信息，直接回复「无业务信息」；',
-    '4. 用简洁纯文本输出（不要 Markdown 符号），控制在 300 字以内。',
-    params.contextText?.trim() ? `附带消息文字：${params.contextText.trim().slice(0, 300)}` : ''
-  ]
-    .filter(Boolean)
-    .join('\n');
+  const promptIntro =
+    params.instruction?.trim() ||
+    [
+      '请仔细查看下面这张图片或这段视频（来自内部运营群通知/教程/报错截图或录屏）。',
+      '要求：',
+      '1. 准确提取画面中所有关键文字信息（项目名称、规则变化、单价/结算周期、具体日期与截止时间、操作步骤、报错文案）；',
+      '2. 去除个人隐私（手机号、微信号、具体姓名/UID）；',
+      '3. 若是纯表情包、无关寒暄图或无业务信息，直接回复「无业务信息」；',
+      '4. 用简洁纯文本输出（不要 Markdown 符号），控制在 300 字以内。',
+      params.contextText?.trim() ? `附带消息文字：${params.contextText.trim().slice(0, 300)}` : ''
+    ]
+      .filter(Boolean)
+      .join('\n');
 
   parts.push({ type: 'text', text: promptIntro });
 
@@ -229,5 +233,6 @@ export async function describeMediaWithMultimodalLlm(params: {
 
   const summary = res.text.trim();
   if (!summary || /^无业务信息[。！!]*$/.test(summary)) return '';
-  return summary.slice(0, 1200);
+  const maxChars = params.maxOutputChars ?? 1200;
+  return summary.slice(0, maxChars);
 }

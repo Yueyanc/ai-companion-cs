@@ -15,8 +15,8 @@ export interface StoredMediaEntry {
   filePath: string;
 }
 
-const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
-const MAX_VIDEO_BYTES = 60 * 1024 * 1024;
+export const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
+export const MAX_VIDEO_BYTES = 200 * 1024 * 1024;
 const SAFE_MEDIA_ID_RE = /^[a-zA-Z0-9_-]{3,128}$/;
 
 let ffmpegPathCache: string | null | undefined;
@@ -423,6 +423,123 @@ export class MediaStore {
       mediaType: videoMediaType,
       filename: entry.filename,
       keyframeDataUrls
+    };
+  }
+
+  /**
+   * Prepares a stored video (up to 200MB) for native multimodal embedding models (e.g., DashScope
+   * `qwen3-vl-embedding`, whose upstream video cap is ~50MB). Videos already under `maxTargetBytes`
+   * are returned verbatim; larger videos are transparently transcoded via `ffmpeg` into a cached
+   * compact MP4 so visual content stays crisp while fitting inside the embedding API limit.
+   */
+  async prepareVideoForEmbedding(
+    entry: StoredMediaEntry,
+    maxTargetBytes = 45 * 1024 * 1024
+  ): Promise<{
+    buffer: Buffer;
+    mediaType: string;
+    filename: string;
+    sizeBytes: number;
+    transcoded: boolean;
+  }> {
+    if (entry.sizeBytes <= maxTargetBytes) {
+      const buffer = await readFile(entry.filePath);
+      return {
+        buffer,
+        mediaType: entry.mediaType,
+        filename: entry.filename,
+        sizeBytes: buffer.length,
+        transcoded: false
+      };
+    }
+
+    const compactPath = join(this.dir, `${entry.id}_emb.mp4`);
+    if (resolveFfmpegBinary()) {
+      if (!existsSync(compactPath)) {
+        await runFfmpeg(
+          [
+            '-y',
+            '-i',
+            entry.filePath,
+            '-vf',
+            "scale='min(720,iw)':-2",
+            '-r',
+            '1',
+            '-c:v',
+            'libx264',
+            '-preset',
+            'veryfast',
+            '-crf',
+            '30',
+            '-an',
+            '-movflags',
+            '+faststart',
+            compactPath
+          ],
+          120_000
+        );
+      }
+
+      if (existsSync(compactPath)) {
+        let st = await stat(compactPath).catch(() => null);
+        // Second tighter pass if a long high-motion 180MB+ video is still above target cap
+        if (st && st.size > maxTargetBytes) {
+          const tighterPath = join(this.dir, `${entry.id}_emb_lite.mp4`);
+          if (!existsSync(tighterPath)) {
+            await runFfmpeg(
+              [
+                '-y',
+                '-i',
+                entry.filePath,
+                '-vf',
+                "scale='min(480,iw)':-2",
+                '-r',
+                '0.5',
+                '-c:v',
+                'libx264',
+                '-preset',
+                'veryfast',
+                '-crf',
+                '34',
+                '-an',
+                '-movflags',
+                '+faststart',
+                tighterPath
+              ],
+              120_000
+            );
+          }
+          if (existsSync(tighterPath)) {
+            const tighterBuf = await readFile(tighterPath);
+            return {
+              buffer: tighterBuf,
+              mediaType: 'video/mp4',
+              filename: `${entry.id}_emb_lite.mp4`,
+              sizeBytes: tighterBuf.length,
+              transcoded: true
+            };
+          }
+        }
+        if (st && st.size > 0) {
+          const compactBuf = await readFile(compactPath);
+          return {
+            buffer: compactBuf,
+            mediaType: 'video/mp4',
+            filename: `${entry.id}_emb.mp4`,
+            sizeBytes: compactBuf.length,
+            transcoded: true
+          };
+        }
+      }
+    }
+
+    const buffer = await readFile(entry.filePath);
+    return {
+      buffer,
+      mediaType: entry.mediaType,
+      filename: entry.filename,
+      sizeBytes: buffer.length,
+      transcoded: false
     };
   }
 

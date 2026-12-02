@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 
 export interface EmbeddingConfig {
   baseUrl: string;
@@ -17,6 +17,7 @@ export interface MultimodalContentPart {
   text?: string;
   image?: string;
   video?: string;
+  multi_images?: string[];
 }
 
 export function isDashScopeMultimodalEmbedding(baseUrl: string, model: string): boolean {
@@ -45,6 +46,10 @@ export function resolveDashScopeMultimodalEmbeddingEndpoint(rawBaseUrl: string):
     return `${base}/services/embeddings/multimodal-embedding/multimodal-embedding`;
   }
   return `${extractOrigin(base)}/api/v1/services/embeddings/multimodal-embedding/multimodal-embedding`;
+}
+
+export function resolveDashScopeUploadsEndpoint(rawBaseUrl: string): string {
+  return `${extractOrigin(rawBaseUrl)}/api/v1/uploads`;
 }
 
 export function resolveRerankEndpoint(rawBaseUrl: string, model = ''): string {
@@ -199,6 +204,13 @@ export class EmbeddingAndRerankClient {
     return Boolean(this.embeddingCfg.apiKey && this.embeddingCfg.baseUrl);
   }
 
+  isMultimodalEmbeddingEnabled(): boolean {
+    return (
+      this.isEmbeddingApiConfigured() &&
+      isDashScopeMultimodalEmbedding(this.embeddingCfg.baseUrl, this.embeddingCfg.model)
+    );
+  }
+
   isRerankApiConfigured(): boolean {
     return Boolean(this.rerankCfg.apiKey && this.rerankCfg.baseUrl);
   }
@@ -343,7 +355,99 @@ export class EmbeddingAndRerankClient {
   }
 
   /**
-   * Native multimodal fused embedding helper (text + image URL + video URL) for DashScope
+   * Uploads a local media buffer to DashScope's temporary OSS staging storage
+   * (`GET /api/v1/uploads?action=getPolicy` -> multipart POST -> `oss://...` URI valid for 48h).
+   * Required for videos and large images when calling DashScope `qwen3-vl-embedding` without
+   * public HTTP URLs.
+   */
+  async uploadToDashScopeTempOss(params: {
+    buffer: Buffer;
+    filename: string;
+    mediaType: string;
+  }): Promise<string> {
+    if (!this.isEmbeddingApiConfigured()) {
+      throw new Error('未配置百炼 Embedding API Key，无法上传临时多模态素材');
+    }
+
+    const uploadsUrl = `${resolveDashScopeUploadsEndpoint(this.embeddingCfg.baseUrl)}?action=getPolicy&model=${encodeURIComponent(this.embeddingCfg.model)}`;
+    const policyRes = await fetch(uploadsUrl, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${this.embeddingCfg.apiKey}`,
+        'Content-Type': 'application/json'
+      }
+    });
+
+    const policyJson = (await policyRes.json().catch(() => ({}))) as {
+      data?: {
+        upload_host?: string;
+        upload_dir?: string;
+        oss_access_key_id?: string;
+        policy?: string;
+        signature?: string;
+        x_oss_object_acl?: string;
+        x_oss_forbid_overwrite?: string | boolean;
+      };
+      message?: string;
+      code?: string;
+    };
+
+    const policy = policyJson.data;
+    if (
+      !policyRes.ok ||
+      !policy?.upload_host ||
+      !policy.upload_dir ||
+      !policy.oss_access_key_id ||
+      !policy.policy ||
+      !policy.signature
+    ) {
+      throw new Error(
+        policyJson.message ||
+          `获取百炼临时文件上传凭证失败 (${policyRes.status}${policyJson.code ? `: ${policyJson.code}` : ''})`
+      );
+    }
+
+    const cleanName = params.filename
+      .trim()
+      .replace(/[\\/\s?#%]+/g, '_')
+      .replace(/[^a-zA-Z0-9._-]/g, '_')
+      .slice(-80) || 'media.bin';
+    const uniqueName = `${randomUUID().replace(/-/g, '').slice(0, 10)}_${cleanName}`;
+    const key = `${policy.upload_dir.replace(/\/+$/, '')}/${uniqueName}`;
+
+    const form = new FormData();
+    form.append('OSSAccessKeyId', policy.oss_access_key_id);
+    form.append('Signature', policy.signature);
+    form.append('policy', policy.policy);
+    form.append('x-oss-object-acl', policy.x_oss_object_acl || 'private');
+    form.append(
+      'x-oss-forbid-overwrite',
+      policy.x_oss_forbid_overwrite === undefined ? 'true' : String(policy.x_oss_forbid_overwrite)
+    );
+    form.append('key', key);
+    form.append('success_action_status', '200');
+    form.append(
+      'file',
+      new Blob([new Uint8Array(params.buffer)], {
+        type: params.mediaType || 'application/octet-stream'
+      }),
+      uniqueName
+    );
+
+    const uploadRes = await fetch(policy.upload_host, {
+      method: 'POST',
+      body: form
+    });
+    if (!uploadRes.ok) {
+      const errBody = (await uploadRes.text().catch(() => '')).slice(0, 240);
+      throw new Error(`百炼临时 OSS 上传失败 (${uploadRes.status})${errBody ? `: ${errBody}` : ''}`);
+    }
+
+    return `oss://${key}`;
+  }
+
+  /**
+   * Native multimodal fused embedding helper (text + image/whiteboard + video) for DashScope
    * `qwen3-vl-embedding` / `tongyi-embedding-vision-plus`.
    */
   async embedMultimodal(
@@ -358,29 +462,45 @@ export class EmbeddingAndRerankClient {
       return this.embedOne(fallbackText);
     }
 
+    const usesTempOss = contents.some(
+      part =>
+        Boolean(part.image?.startsWith('oss://')) ||
+        Boolean(part.video?.startsWith('oss://')) ||
+        Boolean(part.multi_images?.some(uri => uri.startsWith('oss://')))
+    );
+
     const endpoint = resolveDashScopeMultimodalEmbeddingEndpoint(this.embeddingCfg.baseUrl);
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${this.embeddingCfg.apiKey}`,
+      'Content-Type': 'application/json'
+    };
+    if (usesTempOss) {
+      headers['X-DashScope-OssResourceResolve'] = 'enable';
+    }
+
     const res = await fetch(endpoint, {
       method: 'POST',
-      headers: {
-        Authorization: `Bearer ${this.embeddingCfg.apiKey}`,
-        'Content-Type': 'application/json'
-      },
+      headers,
       body: JSON.stringify({
         model: this.embeddingCfg.model,
         input: { contents },
         parameters: {
           dimension: this.embeddingCfg.dimensions,
-          ...(enableFusion ? { enable_fusion: true } : {})
+          ...(enableFusion && contents.length > 1 ? { enable_fusion: true } : {})
         }
       })
     });
-    const json = (await res.json()) as {
+    const json = (await res.json().catch(() => ({}))) as {
       output?: { embeddings?: Array<{ embedding?: number[] }> };
       message?: string;
+      code?: string;
     };
     const first = json.output?.embeddings?.[0]?.embedding;
     if (!res.ok || !Array.isArray(first)) {
-      throw new Error(json.message || `多模态融合向量请求失败 (${res.status})`);
+      throw new Error(
+        json.message ||
+          `多模态融合向量请求失败 (${res.status}${json.code ? `: ${json.code}` : ''})`
+      );
     }
     return this.fitVectorDimensions(first, fallbackText);
   }
@@ -389,18 +509,37 @@ export class EmbeddingAndRerankClient {
    * Calls an OpenAI/SiliconFlow/DashScope/Jina/Voyage/Cohere-compatible `/rerank` (or `/reranks`
    * or DashScope native multimodal rerank) endpoint to re-score retrieved candidates.
    */
-  async rerank<T>(
+  async rerankWithMeta<T>(
     query: string,
     items: T[],
     getText: (item: T) => string,
-    topN = items.length
-  ): Promise<Array<{ item: T; score: number }>> {
-    if (items.length === 0) return [];
+    options?: {
+      topN?: number;
+      minScore?: number;
+      keepTop1Above?: number;
+    }
+  ): Promise<{
+    items: Array<{ item: T; score: number }>;
+    usedRerankApi: boolean;
+    filteredCount: number;
+    model: string;
+    error?: string;
+  }> {
+    const topN = options?.topN ?? items.length;
+    const model = this.rerankCfg.model;
+    if (items.length === 0) {
+      return { items: [], usedRerankApi: false, filteredCount: 0, model };
+    }
     if (!this.isRerankApiConfigured()) {
-      return items.slice(0, topN).map((item, idx) => ({
-        item,
-        score: Number(Math.max(0.1, 1 - idx * 0.08).toFixed(4))
-      }));
+      return {
+        items: items.slice(0, topN).map((item, idx) => ({
+          item,
+          score: Number(Math.max(0.1, 1 - idx * 0.08).toFixed(4))
+        })),
+        usedRerankApi: false,
+        filteredCount: 0,
+        model
+      };
     }
 
     try {
@@ -413,17 +552,55 @@ export class EmbeddingAndRerankClient {
         topN
       });
 
-      return results
+      const scored = results
         .filter(r => r.index >= 0 && r.index < items.length)
         .map(r => ({
           item: items[r.index]!,
           score: Number((r.relevance_score ?? r.score ?? 0.5).toFixed(4))
-        }));
-    } catch {
-      return items.slice(0, topN).map((item, idx) => ({
-        item,
-        score: Number(Math.max(0.1, 1 - idx * 0.08).toFixed(4))
-      }));
+        }))
+        .sort((a, b) => b.score - a.score);
+
+      const minScore = options?.minScore;
+      if (minScore !== undefined && minScore > 0) {
+        let kept = scored.filter(entry => entry.score >= minScore);
+        if (
+          kept.length === 0 &&
+          scored.length > 0 &&
+          options?.keepTop1Above !== undefined &&
+          scored[0]!.score >= options.keepTop1Above
+        ) {
+          kept = [scored[0]!];
+        }
+        return {
+          items: kept,
+          usedRerankApi: true,
+          filteredCount: Math.max(0, scored.length - kept.length),
+          model
+        };
+      }
+
+      return { items: scored, usedRerankApi: true, filteredCount: 0, model };
+    } catch (err) {
+      return {
+        items: items.slice(0, topN).map((item, idx) => ({
+          item,
+          score: Number(Math.max(0.1, 1 - idx * 0.08).toFixed(4))
+        })),
+        usedRerankApi: false,
+        filteredCount: 0,
+        model,
+        error: err instanceof Error ? err.message : 'Rerank 调用失败'
+      };
     }
+  }
+
+  async rerank<T>(
+    query: string,
+    items: T[],
+    getText: (item: T) => string,
+    topN = items.length
+  ): Promise<Array<{ item: T; score: number }>> {
+    const res = await this.rerankWithMeta(query, items, getText, { topN });
+    return res.items;
   }
 }

@@ -24,6 +24,7 @@ import {
 } from '../../components/ui/dialog';
 import { useInvalidateKnowledge } from '../../hooks/use-knowledge-queries';
 import { queryKeys } from '../../lib/query-client';
+import { FeishuPullDocsModal } from './FeishuPullDocsModal';
 
 export function FeishuAuthBar() {
   const qc = useQueryClient();
@@ -46,6 +47,7 @@ export function FeishuAuthBar() {
     refetchInterval: query => (query.state.data?.running ? 1200 : false)
   });
 
+  const [pullDialogOpen, setPullDialogOpen] = useState(false);
   const [bulkForce, setBulkForce] = useState(false);
   const [autoClassify, setAutoClassify] = useState(true);
   const [savingAutoSync, setSavingAutoSync] = useState(false);
@@ -162,22 +164,19 @@ export function FeishuAuthBar() {
     prevReclassifyRunningRef.current = isRunning;
   }, [reclassifyStatus, invalidateKnowledge, handleRetryFailedDocs]);
 
-  async function handleStartBulkSync() {
-    try {
-      const status = await companionApi.startFeishuBulkSync({
-        force: bulkForce,
-        autoClassify
-      });
-      qc.setQueryData(queryKeys.feishuBulkSync, status);
-      prevBulkRunningRef.current = status.running;
-      toast.info('已开始扫描飞书文档', {
-        description: autoClassify
-          ? '拉取完成后将由大模型严格筛选业务相关性：符合业务的按当前文件夹归类，非业务自动归档，异常则报错并支持一键重试'
-          : '新文档将统一放入「未分类」文件夹，已归档文档自动跳过'
-      });
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : '启动全量同步失败');
-    }
+  function handlePullStarted(status: NonNullable<typeof bulkStatus>) {
+    qc.setQueryData(queryKeys.feishuBulkSync, status);
+    prevBulkRunningRef.current = status.running;
+    toast.info(
+      status.mode === 'selected'
+        ? `已开始拉取指定的 ${status.discoveredCount} 篇飞书文档`
+        : '已开始全量拉取飞书文档',
+      {
+        description: status.autoClassifyEnabled
+          ? '按三步依次执行：拉取文档正文 → AI 分类存放与无用归档 → 有效文档图片/视频与 Embedding 向量化'
+          : '按两步依次执行：拉取文档正文 → 图片/视频下载与 Embedding 向量化（统一放入未分类）'
+      }
+    );
   }
 
   function handleOpenReclassifyDialog() {
@@ -234,17 +233,32 @@ export function FeishuAuthBar() {
     }
   }
 
-  const bulkProcessed = bulkStatus
-    ? bulkStatus.syncedCount + bulkStatus.skippedCount + bulkStatus.failedCount
+  const bulkFetchProcessed = bulkStatus
+    ? (bulkStatus.fetchedCount ?? 0) +
+      bulkStatus.skippedCount +
+      (bulkStatus.fetchFailedCount ?? 0)
+    : 0;
+  const bulkEmbedProcessed = bulkStatus
+    ? (bulkStatus.embeddedDocsCount ?? 0) + (bulkStatus.embedFailedCount ?? 0)
     : 0;
   const bulkPercent =
     bulkStatus?.phase === 'completed'
       ? 100
-      : bulkStatus?.phase === 'classifying'
-        ? 92
-        : bulkStatus && bulkStatus.discoveredCount > 0
-          ? Math.min(88, Math.round((bulkProcessed / bulkStatus.discoveredCount) * 88))
-          : 0;
+      : bulkStatus?.phase === 'embedding'
+        ? bulkStatus.embedTotalDocs > 0
+          ? 64 + Math.round((bulkEmbedProcessed / bulkStatus.embedTotalDocs) * 34)
+          : 70
+        : bulkStatus?.phase === 'classifying'
+          ? bulkStatus.classifyTotalDocs > 0
+            ? 38 + Math.round(((bulkStatus.classifyProcessedCount ?? 0) / bulkStatus.classifyTotalDocs) * 26)
+            : 45
+          : bulkStatus?.phase === 'fetching' || bulkStatus?.phase === 'syncing'
+            ? bulkStatus.discoveredCount > 0
+              ? 8 + Math.round((bulkFetchProcessed / bulkStatus.discoveredCount) * 30)
+              : 14
+            : bulkStatus?.phase === 'discovering'
+              ? 8
+              : 0;
 
   const reclassifyPercent =
     reclassifyStatus?.phase === 'completed'
@@ -334,29 +348,6 @@ export function FeishuAuthBar() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5 text-xs">
-            <label
-              className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-[var(--text-secondary)] select-none"
-              title="拉取完成后由大模型严格判断文档是否符合对外客服业务：符合业务的归类到当前对应文件夹，非业务自动归档；若模型异常直接报错并保留原位供重试（不降级规则猜测）"
-            >
-              <input
-                type="checkbox"
-                checked={autoClassify}
-                onChange={e => void handleToggleAutoClassify(e.target.checked)}
-                className="h-3.5 w-3.5 rounded accent-[var(--brand)]"
-              />
-              自动筛选归类
-            </label>
-
-            <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-[var(--text-secondary)] select-none">
-              <input
-                type="checkbox"
-                checked={bulkForce}
-                onChange={e => setBulkForce(e.target.checked)}
-                className="h-3.5 w-3.5 rounded accent-[var(--brand)]"
-              />
-              强制覆盖
-            </label>
-
             <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-[var(--text-secondary)] select-none">
               <input
                 type="checkbox"
@@ -410,11 +401,11 @@ export function FeishuAuthBar() {
               variant="primary"
               size="sm"
               disabled={
-                anyJobRunning ||
+                Boolean(reclassifyStatus?.running) ||
                 feishuAuth?.driver === 'disabled' ||
                 !feishuAuth?.connected
               }
-              onClick={() => void handleStartBulkSync()}
+              onClick={() => setPullDialogOpen(true)}
             >
               {bulkStatus?.running ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -422,9 +413,11 @@ export function FeishuAuthBar() {
                 <CloudDownload className="h-3.5 w-3.5" />
               )}
               {bulkStatus?.running
-                ? bulkStatus.phase === 'classifying'
-                  ? '筛选归类中…'
-                  : '同步中…'
+                ? bulkStatus.phase === 'embedding'
+                  ? '第 3/3 步 Embedding 中…'
+                  : bulkStatus.phase === 'classifying'
+                    ? '第 2/3 步 分类归档中…'
+                    : '第 1/3 步 拉取文档中…'
                 : '一键拉取文档'}
             </Button>
           </div>
@@ -444,16 +437,18 @@ export function FeishuAuthBar() {
                 )}
                 <span className="truncate">
                   {bulkStatus.phase === 'discovering'
-                    ? '正在扫描飞书文档…'
-                    : bulkStatus.phase === 'syncing'
-                      ? `正在同步：${bulkStatus.currentTitle || '解析中'}`
+                    ? '第 1/3 步 · 正在扫描飞书文档…'
+                    : bulkStatus.phase === 'fetching' || bulkStatus.phase === 'syncing'
+                      ? `第 1/3 步 · 拉取文档正文：${bulkStatus.currentTitle || '解析中'}`
                       : bulkStatus.phase === 'classifying'
-                        ? `正在大模型筛选归类：${bulkStatus.currentTitle || '分析中…'}`
-                        : bulkStatus.phase === 'failed'
-                          ? bulkStatus.lastError || '同步或大模型筛选失败'
-                          : (bulkStatus.classificationFailedCount ?? 0) > 0
-                            ? `同步已完成，但有 ${bulkStatus.classificationFailedCount} 篇大模型筛选失败`
-                            : '上次同步已完成'}
+                        ? `第 2/3 步 · AI 分类与归档：${bulkStatus.currentTitle || '分析中…'}`
+                        : bulkStatus.phase === 'embedding'
+                          ? `第 3/3 步 · 有效文档素材与 Embedding：${bulkStatus.currentTitle || '编码中…'}`
+                          : bulkStatus.phase === 'failed'
+                            ? bulkStatus.lastError || '同步或大模型筛选失败'
+                            : (bulkStatus.classificationFailedCount ?? 0) > 0
+                              ? `同步已完成，但有 ${bulkStatus.classificationFailedCount} 篇大模型筛选失败`
+                              : '上次同步已完成'}
                 </span>
               </div>
               <div className="flex flex-wrap items-center gap-3 text-[11px] tabular-nums text-[var(--text-muted)]">
@@ -461,6 +456,11 @@ export function FeishuAuthBar() {
                 <span className="text-emerald-600 dark:text-emerald-400">
                   更新 {bulkStatus.syncedCount}
                 </span>
+                {(bulkStatus.mediaTotalCount ?? 0) > 0 ? (
+                  <span>
+                    素材 {(bulkStatus.mediaDownloadedCount ?? 0) + (bulkStatus.mediaCachedCount ?? 0)}/{bulkStatus.mediaTotalCount}
+                  </span>
+                ) : null}
                 <span>跳过 {bulkStatus.skippedCount}</span>
                 {bulkStatus.classifiedCount > 0 ? (
                   <span className="text-[var(--brand)]">归类 {bulkStatus.classifiedCount}</span>
@@ -476,8 +476,15 @@ export function FeishuAuthBar() {
                   </span>
                 ) : null}
                 {bulkStatus.failedCount > 0 ? (
-                  <span className="text-rose-500">拉取失败 {bulkStatus.failedCount}</span>
+                  <span className="text-rose-500">失败 {bulkStatus.failedCount}</span>
                 ) : null}
+                <button
+                  type="button"
+                  onClick={() => setPullDialogOpen(true)}
+                  className="text-[var(--brand)] hover:underline"
+                >
+                  查看步骤详情
+                </button>
               </div>
             </div>
 
@@ -639,6 +646,20 @@ export function FeishuAuthBar() {
           </div>
         ) : null}
       </section>
+
+      {/* 3-Step Feishu Pull Docs Modal */}
+      <FeishuPullDocsModal
+        open={pullDialogOpen}
+        onOpenChange={setPullDialogOpen}
+        bulkStatus={bulkStatus}
+        autoClassify={autoClassify}
+        onToggleAutoClassify={next => void handleToggleAutoClassify(next)}
+        force={bulkForce}
+        onToggleForce={setBulkForce}
+        retryingFailed={retryingFailed}
+        onRetryFailed={handleRetryFailedDocs}
+        onStarted={handlePullStarted}
+      />
 
       {/* Stock Auto-Doc Re-Identification Confirmation Dialog */}
       <Dialog open={reclassifyDialogOpen} onOpenChange={setReclassifyDialogOpen}>

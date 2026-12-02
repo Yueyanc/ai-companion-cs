@@ -101,7 +101,8 @@ export async function createCompanionServer(
     embedder,
     orchestrator,
     config.agent,
-    mediaStore
+    mediaStore,
+    feishuClient
   );
 
   const debouncer = new WeComMessageDebouncer(config.wecom.debounceMs, async batch => {

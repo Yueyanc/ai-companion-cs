@@ -27,10 +27,18 @@ import type {
   KnowledgeRepository
 } from '@companion/db';
 import { z } from 'zod';
-import type { MediaStore } from '../services/media-store.js';
+import type { FeishuSyncClient } from '../channels/feishu-sync-client.js';
+import {
+  MAX_IMAGE_BYTES,
+  MAX_VIDEO_BYTES,
+  type MediaStore,
+  type StoredMediaEntry
+} from '../services/media-store.js';
+import { extractChunkMediaRefs } from './doc-multimodal-embedder.js';
 import type { EmbeddingAndRerankClient } from './embedding-rerank.js';
 import {
   createMultimodalOpenAICompatible,
+  describeMediaWithMultimodalLlm,
   type MultimodalVideoPayload
 } from './multimodal-provider.js';
 import {
@@ -155,7 +163,8 @@ export class CompanionAgent {
       customSystemPrompt: '',
       extraHandoffKeywords: ''
     },
-    private readonly mediaStore?: MediaStore
+    private readonly mediaStore?: MediaStore,
+    private readonly feishuClient?: Pick<FeishuSyncClient, 'downloadDocMedia'>
   ) {}
 
   private parseExtraHandoffKeywords(): string[] {
@@ -635,6 +644,126 @@ export class CompanionAgent {
       return result;
     };
 
+    const formatDocMediaRefs = (markdown: string) =>
+      extractChunkMediaRefs(markdown)
+        .slice(0, 20)
+        .map(ref => {
+          if (ref.source === 'feishu_doc') {
+            return {
+              url: `/api/media/feishu/doc/${encodeURIComponent(ref.token)}${ref.kindHint === 'video' ? '#video' : ''}`,
+              kind: ref.kindHint,
+              label: ref.alt || (ref.kindHint === 'video' ? '文档视频' : '文档图片')
+            };
+          }
+          if (ref.source === 'feishu_whiteboard') {
+            return {
+              url: `/api/media/feishu/whiteboard/${encodeURIComponent(ref.token)}`,
+              kind: 'image' as const,
+              label: ref.alt || '飞书画板'
+            };
+          }
+          if (ref.source === 'local_media') {
+            return {
+              url: `/api/media/${encodeURIComponent(ref.mediaId)}${ref.kindHint === 'video' ? '#video' : ''}`,
+              kind: ref.kindHint,
+              label: ref.alt || (ref.kindHint === 'video' ? '视频素材' : '图片素材')
+            };
+          }
+          return {
+            url: ref.url,
+            kind: ref.kindHint,
+            label: ref.alt || (ref.kindHint === 'video' ? '外链视频' : '外链图片')
+          };
+        });
+
+    const resolveDocMediaAttachment = async (rawUrl: string): Promise<MessageAttachment | null> => {
+      if (!this.mediaStore) return null;
+      const clean = rawUrl.trim();
+      if (!clean) return null;
+
+      const withoutHash = clean.replace(/#.*$/, '');
+      const hasVideoHash = /#video$/i.test(clean);
+
+      const feishuDocMatch =
+        withoutHash.match(/^\/api\/media\/feishu\/doc\/([a-zA-Z0-9_%-]+)$/i) ??
+        withoutHash.match(
+          /^https?:\/\/(?:[^/\s]+\.)?(?:feishu\.cn|larksuite\.com)\/file\/([a-zA-Z0-9_%-]+)(?:\?.*)?$/i
+        );
+      if (feishuDocMatch?.[1]) {
+        let token = feishuDocMatch[1];
+        try {
+          token = decodeURIComponent(token);
+        } catch {
+          // keep raw token
+        }
+        const cacheId = `fs_doc_${token}`;
+        let entry: StoredMediaEntry | null = await this.mediaStore.getById(cacheId);
+        if (!entry && this.feishuClient) {
+          try {
+            const downloaded = await this.feishuClient.downloadDocMedia(token, 'media', {
+              maxBytes: MAX_VIDEO_BYTES
+            });
+            entry = await this.mediaStore.saveBuffer({
+              buffer: downloaded.buffer,
+              mediaType: downloaded.contentType,
+              filename: downloaded.filename,
+              fixedId: cacheId
+            });
+          } catch {
+            return null;
+          }
+        }
+        return entry ? this.mediaStore.toAttachment(entry) : null;
+      }
+
+      const feishuWbMatch =
+        withoutHash.match(/^\/api\/media\/feishu\/whiteboard\/([a-zA-Z0-9_%-]+)$/i) ??
+        withoutHash.match(
+          /^https?:\/\/(?:[^/\s]+\.)?(?:feishu\.cn|larksuite\.com)\/board\/([a-zA-Z0-9_%-]+)(?:\?.*)?$/i
+        );
+      if (feishuWbMatch?.[1]) {
+        let token = feishuWbMatch[1];
+        try {
+          token = decodeURIComponent(token);
+        } catch {
+          // keep raw token
+        }
+        const cacheId = `fs_wb_${token}`;
+        let entry: StoredMediaEntry | null = await this.mediaStore.getById(cacheId);
+        if (!entry && this.feishuClient) {
+          try {
+            const downloaded = await this.feishuClient.downloadDocMedia(token, 'whiteboard', {
+              maxBytes: MAX_IMAGE_BYTES
+            });
+            entry = await this.mediaStore.saveBuffer({
+              buffer: downloaded.buffer,
+              mediaType: downloaded.contentType,
+              filename: downloaded.filename,
+              fixedId: cacheId
+            });
+          } catch {
+            return null;
+          }
+        }
+        return entry ? this.mediaStore.toAttachment(entry) : null;
+      }
+
+      const localEntry = await this.mediaStore.resolveLocalUrl(withoutHash);
+      if (localEntry) return this.mediaStore.toAttachment(localEntry);
+
+      if (/^https?:\/\//i.test(withoutHash)) {
+        const isVideo = hasVideoHash || /\.(mp4|mov|webm|m4v|mkv|avi)(?:$|\?)/i.test(withoutHash);
+        return {
+          kind: isVideo ? 'video' : 'image',
+          url: withoutHash,
+          mediaType: isVideo ? 'video/mp4' : 'image/jpeg',
+          filename: isVideo ? 'remote_video.mp4' : 'remote_image.jpg',
+          sizeBytes: 0
+        };
+      }
+      return null;
+    };
+
     return {
       search_qa: tool({
         description:
@@ -652,35 +781,53 @@ export class CompanionAgent {
                 query,
                 queryEmbedding: emb,
                 allowedScopes: client.allowedScopes,
-                limit: 6
+                limit: 8
               });
-              const reranked = await this.embedder.rerank(
+              const rerankRes = await this.embedder.rerankWithMeta(
                 query,
                 rawHits,
                 h => `${h.question}\n${h.answer}`,
-                4
+                {
+                  topN: 4,
+                  minScore: 0.25
+                }
               );
-              const hits = reranked.map(r => ({
+              const hits = rerankRes.items.map(r => ({
                 ...r.item,
-                score: this.embedder.isRerankApiConfigured() ? r.score : r.item.score
+                score: rerankRes.usedRerankApi ? r.score : r.item.score
               }));
               for (const h of hits.slice(0, 3)) {
                 if (!citations.some(c => c.kind === 'qa' && c.id === h.id)) {
                   citations.push({ kind: 'qa', id: h.id, title: h.question, score: h.score });
                 }
               }
-              return { hits };
+              return {
+                hits,
+                rerank: {
+                  applied: rerankRes.usedRerankApi,
+                  model: rerankRes.model,
+                  filteredCount: rerankRes.filteredCount,
+                  topScore: hits[0]?.score ?? 0
+                }
+              };
             },
-            res =>
-              res.hits.length > 0
-                ? `命中 ${res.hits.length} 条 Q&A（最高分 ${res.hits[0]?.score ?? 0}）`
-                : '未命中标准 Q&A'
+            res => {
+              if (res.hits.length === 0) {
+                return res.rerank.applied && res.rerank.filteredCount > 0
+                  ? `未命中高相关 Q&A（Rerank 已过滤 ${res.rerank.filteredCount} 条低分噪声）`
+                  : '未命中标准 Q&A';
+              }
+              const rerankHint = res.rerank.applied
+                ? ` · Rerank 精排 (最高 ${res.rerank.topScore.toFixed(2)}${res.rerank.filteredCount > 0 ? `，过滤 ${res.rerank.filteredCount} 条无关` : ''})`
+                : `（最高分 ${res.hits[0]?.score ?? 0}）`;
+              return `命中 ${res.hits.length} 条 Q&A${rerankHint}`;
+            }
           )
       }),
 
       search_docs: tool({
         description:
-          '混合检索飞书 SOP 文档与方法论知识库。若返回片段指向一篇很关键的 SOP，可进一步调用 read_full_doc 通读全文。',
+          '混合检索飞书 SOP 文档与方法论知识库。若返回片段指向一篇很关键的 SOP，可进一步调用 read_full_doc 通读全文；若片段或全文包含图片/画板/视频（mediaRefs），务必调用 inspect_doc_media 识别图/视频里的具体内容。',
         inputSchema: z.object({
           query: z.string().min(1).describe('检索词或具体问题'),
           limit: z.number().int().min(1).max(10).optional().describe('返回条数，默认 5')
@@ -695,35 +842,58 @@ export class CompanionAgent {
                 query,
                 queryEmbedding: emb,
                 allowedScopes: client.allowedScopes,
-                limit: Math.max((limit ?? 5) * 2, 8)
+                limit: Math.max((limit ?? 5) * 2, 10)
               });
-              const reranked = await this.embedder.rerank(
+              const rerankRes = await this.embedder.rerankWithMeta(
                 query,
                 rawHits,
                 h => `${h.headingPath}\n${h.content}`,
-                limit ?? 5
+                {
+                  topN: limit ?? 5,
+                  minScore: 0.15,
+                  keepTop1Above: 0.1
+                }
               );
-              const hits = reranked.map(r => ({
-                ...r.item,
-                score: this.embedder.isRerankApiConfigured() ? r.score : r.item.score
-              }));
+              const hits = rerankRes.items.map(r => {
+                const mediaRefs = formatDocMediaRefs(r.item.content);
+                return {
+                  ...r.item,
+                  score: rerankRes.usedRerankApi ? r.score : r.item.score,
+                  ...(mediaRefs.length > 0 ? { mediaRefs } : {})
+                };
+              });
               for (const h of hits.slice(0, 3)) {
                 if (!citations.some(c => c.kind === 'doc' && c.id === h.docId)) {
                   citations.push({ kind: 'doc', id: h.docId, title: h.docTitle, score: h.score });
                 }
               }
-              return { hits };
+              return {
+                hits,
+                rerank: {
+                  applied: rerankRes.usedRerankApi,
+                  model: rerankRes.model,
+                  filteredCount: rerankRes.filteredCount,
+                  topScore: hits[0]?.score ?? 0
+                }
+              };
             },
-            res =>
-              res.hits.length > 0
-                ? `命中 ${res.hits.length} 个文档片段（来自《${res.hits[0]?.docTitle ?? ''}》）`
-                : '未命中 SOP 文档'
+            res => {
+              if (res.hits.length === 0) {
+                return res.rerank.applied && res.rerank.filteredCount > 0
+                  ? `未命中高相关 SOP（Rerank 已过滤 ${res.rerank.filteredCount} 条低分噪声）`
+                  : '未命中 SOP 文档';
+              }
+              const rerankHint = res.rerank.applied
+                ? ` · Rerank 精排 (最高 ${res.rerank.topScore.toFixed(2)}${res.rerank.filteredCount > 0 ? `，过滤 ${res.rerank.filteredCount} 条无关` : ''})`
+                : '';
+              return `命中 ${res.hits.length} 个文档片段（来自《${res.hits[0]?.docTitle ?? ''}》${rerankHint}）`;
+            }
           )
       }),
 
       read_full_doc: tool({
         description:
-          '读取某篇飞书 SOP 文档的完整 Markdown 正文，避免只看切片导致遗漏关键步骤或前提条件。',
+          '读取某篇飞书 SOP 文档的完整 Markdown 正文，避免只看切片导致遗漏关键步骤或前提条件。若返回结果含 mediaRefs（内嵌图片/画板/视频）且纯文字里未覆盖用户问题的细节，请继续调用 inspect_doc_media 查看图/视频内容。',
         inputSchema: z.object({
           docId: z.string().min(1).describe('search_docs 返回的 docId')
         }),
@@ -742,15 +912,105 @@ export class CompanionAgent {
               if (!doc || !hasAccess) {
                 return { error: '文档不存在、已归档或当前学员无权访问该知识标签' };
               }
+              const mediaRefs = formatDocMediaRefs(doc.contentMarkdown);
               return {
                 docId: doc.id,
                 title: doc.title,
                 scopeTag: doc.scopeTag,
                 tags: doc.tags,
-                contentMarkdown: doc.contentMarkdown.slice(0, 12_000)
+                contentMarkdown: doc.contentMarkdown.slice(0, 12_000),
+                ...(mediaRefs.length > 0 ? { mediaRefs } : {})
               };
             },
-            res => ('title' in res ? `已通读《${res.title}》` : String(res.error))
+            res => {
+              if (!('title' in res)) return String(res.error);
+              const mediaCount = Array.isArray(res.mediaRefs) ? res.mediaRefs.length : 0;
+              return mediaCount > 0
+                ? `已通读《${res.title}》（含 ${mediaCount} 个图片/视频素材）`
+                : `已通读《${res.title}》`;
+            }
+          )
+      }),
+
+      inspect_doc_media: tool({
+        description:
+          '查看并逐字识别飞书 SOP 文档中内嵌的图片、截图、飞书画板或教学视频内容（包括图里的流程图、高亮问答、红框标注、注意事项、操作按钮文字等）。当 search_docs 或 read_full_doc 返回的内容带有 /api/media/feishu/... 媒体链接，且文字部分未能完整回答学员具体问题时，务必调用此工具看图后再回答！',
+        inputSchema: z.object({
+          mediaUrls: z
+            .array(z.string().min(1))
+            .min(1)
+            .max(4)
+            .describe('从 search_docs 或 read_full_doc 的正文/mediaRefs 中提取的媒体路径（最多 4 个）'),
+          question: z
+            .string()
+            .min(1)
+            .max(300)
+            .describe('学员当前关心的具体问题，帮助精准提取图/视频中的对应文字和步骤')
+        }),
+        execute: async ({ mediaUrls, question }) =>
+          recordTrace(
+            'inspect_doc_media',
+            { mediaUrls, question },
+            async () => {
+              if (!this.mediaStore) {
+                return { error: '当前服务未启用本地媒体存储，无法读取文档图片/视频' };
+              }
+              const uniqueUrls = Array.from(new Set(mediaUrls.map(u => u.trim()).filter(Boolean))).slice(
+                0,
+                4
+              );
+              const resolved: Array<{ url: string; attachment: MessageAttachment }> = [];
+              for (const url of uniqueUrls) {
+                const att = await resolveDocMediaAttachment(url);
+                if (att) resolved.push({ url, attachment: att });
+              }
+              if (resolved.length === 0) {
+                return {
+                  inspectedCount: 0,
+                  error: '未能加载对应的文档图片或视频素材（可能受飞书文档下载权限限制）'
+                };
+              }
+
+              const instruction = [
+                '你正在帮一线运营老师查阅一份业务 SOP 文档里的配图/截图/画板/教学视频。',
+                `学员当前具体问题：${question}`,
+                '请仔细查看下面所有图片/视频并严格按以下要求输出：',
+                '1. 优先、完整、逐字还原与学员问题直接相关的文字、高亮问答、注意事项、数字规则和每一步界面按钮/操作流程；',
+                '2. 把图中其他可见的标题、步骤标注、红框提示、条件限制也完整提取出来，绝不遗漏细节或自行编造；',
+                '3. 使用清晰纯文本输出（不要 Markdown 符号）。'
+              ].join('\n');
+
+              try {
+                const visualContent = await describeMediaWithMultimodalLlm({
+                  llmCfg: this.llmCfg,
+                  mediaStore: this.mediaStore,
+                  attachments: resolved.map(r => r.attachment),
+                  instruction,
+                  maxOutputChars: 3500
+                });
+
+                return {
+                  inspectedCount: resolved.length,
+                  items: resolved.map(r => ({
+                    url: r.url,
+                    kind: r.attachment.kind,
+                    filename: r.attachment.filename
+                  })),
+                  visualContent:
+                    visualContent || '已查看媒体，但画面中未识别到与该问题相关的可读文字或操作信息。'
+                };
+              } catch (err) {
+                return {
+                  inspectedCount: 0,
+                  error: `识别文档图片/视频失败：${err instanceof Error ? err.message : '模型暂不支持多模态视觉输入'}`
+                };
+              }
+            },
+            res => {
+              if ('error' in res && res.error) return String(res.error);
+              const count = Number(res.inspectedCount ?? 0);
+              return count > 0 ? `已识别 ${count} 个文档图片/视频内容` : '未识别到有效画面信息';
+            }
           )
       }),
 
@@ -947,7 +1207,7 @@ export class CompanionAgent {
       '2. 需要分点或写步骤时，直接用普通文本的换行和 1、 2、 3、 或 第一步： 第二步： 即可；发网址直接放纯链接文字。',
       '',
       '【业务与工具原则】',
-      '1. 先查再答，绝不瞎编：涉及项目单价、报备开白流程、发视频教程、违规词、回填与结算规则时，先调 search_qa，不够再调 search_docs；若某篇教程很关键，调 read_full_doc 看全文后再用通俗易懂的普通文本详细讲清楚，绝不直接照搬文档里的 Markdown 符号。',
+      '1. 先查再答，绝不瞎编：涉及项目单价、报备开白流程、发视频教程、违规词、回填与结算规则时，先调 search_qa，不够再调 search_docs；若某篇教程很关键，调 read_full_doc 看全文后再用通俗易懂的普通文本详细讲清楚，绝不直接照搬文档里的 Markdown 符号。特别注意：如果 search_docs 或 read_full_doc 返回的 SOP 正文里包含内嵌图片、画板或视频（如 ![文档图片](/api/media/feishu/...) 或 mediaRefs），且纯文字里没有直接覆盖学员的具体问题/细节（尤其是流程图、截图里的高亮问答、注意事项、按钮步骤），必须立刻调用 inspect_doc_media 识别对应图片或视频里的完整内容后再回答，严禁略过配图只靠周围文字猜测！',
       '2. 顺手沉淀档案与跟进：学员说出主推项目、发布平台（抖音/小红书/TikTok/快手等）、当前卡点或出单进度时，调 update_client_memory 记下来；约定交作业或复盘时间时调 schedule_followup。',
       `3. 严格边界，查单/财务/客诉立刻转交同事：遇到客户要求找人工/负责人，或涉及具体漏单核查、审核驳回申诉、结算金额异议、提现异常、退款/投诉、情绪激动${extraKeywords.length > 0 ? `，或提及以下敏感词（${extraKeywords.join(' / ')}）` : ''}，或查完资料仍无确切依据时，立即调用 handoff_to_human，绝不编造补款或承诺保底收益。调用后像真人同事内部转单一样自然回复（如“这块后台明细我这边查不到，我让负责核单的同事直接来帮你查一下，稍等哈”），不要说“已为您转接人工客服”。`,
       '4. 绝对隐私隔离：绝不提及任何其他学员的收益数据或公司内部未公开运营信息。',

@@ -476,13 +476,58 @@ export const FailedDocClassificationSchema = z.object({
 });
 export type FailedDocClassification = z.infer<typeof FailedDocClassificationSchema>;
 
+export const FeishuDiscoverableDocSchema = z.object({
+  docToken: z.string(),
+  docRef: z.string(),
+  docType: z.string(),
+  title: z.string(),
+  url: z.string().default(''),
+  remoteUpdatedAt: z.string().nullable().default(null),
+  folderPath: z.array(z.string()).default([]),
+  alreadySynced: z.boolean().default(false),
+  archived: z.boolean().default(false)
+});
+export type FeishuDiscoverableDoc = z.infer<typeof FeishuDiscoverableDocSchema>;
+
 export const FeishuBulkDocSyncStatusSchema = z.object({
   running: z.boolean(),
-  phase: z.enum(['idle', 'discovering', 'syncing', 'classifying', 'completed', 'failed']),
+  mode: z.enum(['all', 'selected']).default('all'),
+  phase: z.enum([
+    'idle',
+    'discovering',
+    'fetching',
+    'syncing',
+    'embedding',
+    'classifying',
+    'completed',
+    'failed'
+  ]),
   discoveredCount: z.number().int().min(0),
-  syncedCount: z.number().int().min(0),
+  // Step 1: Fetch docs + embedded images/whiteboards/videos
+  fetchedCount: z.number().int().min(0).default(0),
   skippedCount: z.number().int().min(0),
+  fetchFailedCount: z.number().int().min(0).default(0),
+  mediaTotalCount: z.number().int().min(0).default(0),
+  mediaDownloadedCount: z.number().int().min(0).default(0),
+  mediaCachedCount: z.number().int().min(0).default(0),
+  mediaSkippedOverLimitCount: z.number().int().min(0).default(0),
+  mediaFailedCount: z.number().int().min(0).default(0),
+  // Step 3: Embedding (native multimodal or text) for active non-archived docs only
+  embedTotalDocs: z.number().int().min(0).default(0),
+  embedSkippedArchivedCount: z.number().int().min(0).default(0),
+  embeddedDocsCount: z.number().int().min(0).default(0),
+  embeddedChunksCount: z.number().int().min(0).default(0),
+  multimodalChunksCount: z.number().int().min(0).default(0),
+  embeddedImagesCount: z.number().int().min(0).default(0),
+  embeddedVideosCount: z.number().int().min(0).default(0),
+  embedFailedCount: z.number().int().min(0).default(0),
+  multimodalEnabled: z.boolean().default(false),
+  // Backwards-compatible summary counters
+  syncedCount: z.number().int().min(0),
   failedCount: z.number().int().min(0),
+  // Step 3: LLM folder classification & useless doc archiving
+  classifyTotalDocs: z.number().int().min(0).default(0),
+  classifyProcessedCount: z.number().int().min(0).default(0),
   classifiedCount: z.number().int().min(0).default(0),
   archivedCount: z.number().int().min(0).default(0),
   classificationFailedCount: z.number().int().min(0).default(0),
@@ -499,6 +544,8 @@ export const FeishuBulkDocSyncStatusSchema = z.object({
 export type FeishuBulkDocSyncStatus = z.infer<typeof FeishuBulkDocSyncStatusSchema>;
 
 export const StartFeishuBulkSyncInputSchema = z.object({
+  mode: z.enum(['all', 'selected']).default('all'),
+  docRefs: z.array(z.string().trim().min(1).max(500)).max(300).optional().default([]),
   scopeTag: z.string().trim().min(1).max(64).optional(),
   folderId: z.string().nullable().optional(),
   tags: z.array(z.string().trim().min(1).max(64)).max(20).optional().default([]),

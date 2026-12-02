@@ -1,11 +1,12 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, readdirSync } from 'node:fs';
-import { readFile, rm } from 'node:fs/promises';
+import { readFile, rm, stat } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { basename, delimiter, join } from 'node:path';
 import type { Readable } from 'node:stream';
 import * as Lark from '@larksuiteoapi/node-sdk';
+import { convertFeishuBlocksToMarkdown, type FeishuDocxBlock } from './feishu-docx-markdown.js';
 
 export interface FeishuSyncConfig {
   mode: 'auto' | 'openapi' | 'lark-cli' | 'disabled';
@@ -173,10 +174,56 @@ function resolveLarkCliTmpDir(): string {
   return existsSync('/tmp') ? '/tmp' : tmpdir();
 }
 
-async function readableToBuffer(stream: Readable): Promise<Buffer> {
+const DEFAULT_DOC_MEDIA_MAX_BYTES = 200 * 1024 * 1024;
+
+async function runDynamicQueue<T>(
+  initialItems: T[],
+  concurrency: number,
+  worker: (item: T, enqueue: (next: T) => void) => Promise<void>
+): Promise<void> {
+  if (initialItems.length === 0) return;
+  const queue: T[] = [...initialItems];
+  let active = 0;
+
+  await new Promise<void>(resolve => {
+    const pump = () => {
+      if (queue.length === 0 && active === 0) {
+        resolve();
+        return;
+      }
+      while (active < concurrency && queue.length > 0) {
+        const nextItem = queue.shift()!;
+        active += 1;
+        void worker(nextItem, child => queue.push(child))
+          .catch(() => {})
+          .finally(() => {
+            active -= 1;
+            pump();
+          });
+      }
+    };
+    pump();
+  });
+}
+
+function buildMediaTooLargeError(maxBytes: number): Error & { code: string } {
+  const mb = Math.round(maxBytes / (1024 * 1024));
+  const err = new Error(`飞书素材体积超过 ${mb}MB 限制，已跳过下载`) as Error & { code: string };
+  err.code = 'MEDIA_TOO_LARGE';
+  return err;
+}
+
+async function readableToBuffer(stream: Readable, maxBytes?: number): Promise<Buffer> {
   const chunks: Buffer[] = [];
+  let totalBytes = 0;
   for await (const chunk of stream) {
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    totalBytes += buf.length;
+    if (maxBytes && totalBytes > maxBytes) {
+      stream.destroy();
+      throw buildMediaTooLargeError(maxBytes);
+    }
+    chunks.push(buf);
   }
   return Buffer.concat(chunks);
 }
@@ -408,7 +455,19 @@ export class FeishuSyncClient {
       const rawMd = String(docObj.content ?? '').trim();
       const xmlTitleMatch = rawMd.match(/<title>([\s\S]*?)<\/title>/i);
       const xmlTitle = xmlTitleMatch?.[1]?.replace(/&amp;/g, '&').trim() || '';
-      const md = rawMd.replace(/^\s*<title>[\s\S]*?<\/title>\s*/i, '').trim();
+      const md = rawMd
+        .replace(/^\s*<title>[\s\S]*?<\/title>\s*/i, '')
+        .replace(
+          /!\[([^\]]*)\]\(https?:\/\/(?:[^/\s]+\.)?(?:feishu\.cn|larksuite\.com)\/file\/([a-zA-Z0-9_%-]+)(?:\?[^)#\s]*)?(#video)?\)/gi,
+          (_m, alt: string, token: string, hash?: string) =>
+            `![${alt}](/api/media/feishu/doc/${encodeURIComponent(token)}${hash ?? ''})`
+        )
+        .replace(
+          /!\[([^\]]*)\]\(https?:\/\/(?:[^/\s]+\.)?(?:feishu\.cn|larksuite\.com)\/board\/([a-zA-Z0-9_%-]+)(?:\?[^)\s]*)?\)/gi,
+          (_m, alt: string, token: string) =>
+            `![${alt}](/api/media/feishu/whiteboard/${encodeURIComponent(token)})`
+        )
+        .trim();
       const firstH1 = md.match(/^#\s+(.+)$/m)?.[1]?.replace(/\*+/g, '').trim();
       const resolvedTitle =
         String(docObj.title || '').trim() ||
@@ -448,14 +507,46 @@ export class FeishuSyncClient {
       docType = node.obj_type ?? 'docx';
     }
 
-    const [metaRes, rawRes] = await Promise.all([
-      client.docx.document.get({ path: { document_id: targetDocId } }, userAuth),
-      client.docx.document.rawContent({ path: { document_id: targetDocId } }, userAuth)
-    ]);
+    const metaRes = await client.docx.document.get({ path: { document_id: targetDocId } }, userAuth);
 
-    const contentMarkdown = String(rawRes.data?.content ?? '').trim();
-    if (!contentMarkdown && rawRes.code !== 0) {
-      throw new Error(rawRes.msg || '读取飞书文档正文失败，请检查 docx:document:readonly 权限');
+    // Fetch full structured Docx blocks (preserving headings, bold/italic, lists, callouts, tables, links, and image tokens)
+    let contentMarkdown = '';
+    try {
+      const allBlocks: FeishuDocxBlock[] = [];
+      let pageToken: string | undefined;
+      for (let page = 0; page < 20; page += 1) {
+        const blocksRes = await client.docx.documentBlock.list(
+          {
+            path: { document_id: targetDocId },
+            params: {
+              page_size: 500,
+              ...(pageToken ? { page_token: pageToken } : {})
+            }
+          },
+          userAuth
+        );
+        if (blocksRes.code !== 0) break;
+        const items = (blocksRes.data?.items ?? []) as FeishuDocxBlock[];
+        allBlocks.push(...items);
+        if (!blocksRes.data?.has_more || !blocksRes.data?.page_token) break;
+        pageToken = blocksRes.data.page_token;
+      }
+      if (allBlocks.length > 0) {
+        contentMarkdown = convertFeishuBlocksToMarkdown(allBlocks);
+      }
+    } catch {
+      // Fall through to rawContent below if structured block listing fails (e.g., legacy doc format)
+    }
+
+    if (!contentMarkdown) {
+      const rawRes = await client.docx.document.rawContent(
+        { path: { document_id: targetDocId } },
+        userAuth
+      );
+      contentMarkdown = String(rawRes.data?.content ?? '').trim();
+      if (!contentMarkdown && rawRes.code !== 0) {
+        throw new Error(rawRes.msg || '读取飞书文档正文失败，请检查 docx:document:readonly 权限');
+      }
     }
 
     const resolvedTitle =
@@ -592,7 +683,10 @@ export class FeishuSyncClient {
       const bin = resolveLarkCliBinary();
       if (!bin) throw new Error('本机未找到 lark-cli');
 
-      // 1. Discover all Wiki spaces -> recursively traverse nodes
+      type CliTask =
+        | { kind: 'wiki'; spaceId: string; pathPrefix: string[]; parentNodeToken?: string; depth: number }
+        | { kind: 'drive'; folderToken?: string; pathPrefix: string[]; depth: number };
+
       const spacesRes = await runLarkCli(
         bin,
         this.config.larkCliProfile,
@@ -602,65 +696,69 @@ export class FeishuSyncClient {
       const spacesData = (spacesRes.json?.data as Record<string, unknown> | undefined) ?? {};
       const spaces = (spacesData.items ?? spacesData.spaces ?? []) as Array<Record<string, unknown>>;
 
-      const walkCliWiki = async (
-        spaceId: string,
-        pathPrefix: string[],
-        parentNodeToken?: string,
-        depth = 0
-      ) => {
-        if (depth > 5 || discovered.size >= maxDocs) return;
-        const args = ['wiki', '+node-list', '--space-id', spaceId, '--as', 'user'];
-        if (parentNodeToken) args.push('--parent-node-token', parentNodeToken);
-        const res = await runLarkCli(bin, this.config.larkCliProfile, args, 20_000);
-        if (!res.ok) return;
-        const data = (res.json?.data as Record<string, unknown> | undefined) ?? {};
-        const nodes = (data.items ?? data.nodes ?? []) as Array<Record<string, unknown>>;
-        for (const node of nodes) {
-          const objType = String(node.obj_type ?? 'docx').toLowerCase();
-          const nodeToken = String(node.node_token ?? '').trim();
-          const objToken = String(node.obj_token ?? nodeToken).trim();
-          const title = String(node.title ?? objToken).trim();
-          if (nodeToken && (objType === 'docx' || objType === 'doc')) {
-            addDoc({
-              docToken: nodeToken,
-              docRef: `https://feishu.cn/wiki/${nodeToken}`,
-              docType: 'wiki',
-              title,
-              url: String(node.url || `https://feishu.cn/wiki/${nodeToken}`),
-              remoteUpdatedAt: node.obj_edit_time
-                ? new Date(Number(node.obj_edit_time) * 1000).toISOString()
-                : null,
-              folderPath: pathPrefix
-            });
-          }
-          if (node.has_child && nodeToken) {
-            await walkCliWiki(spaceId, [...pathPrefix, title || '子节点'], nodeToken, depth + 1);
-          }
-        }
-      };
-
+      const initialTasks: CliTask[] = [];
       for (const space of spaces) {
         const spaceId = String(space.space_id ?? '').trim();
         const spaceName = String(space.name ?? '').trim() || `知识库 ${spaceId.slice(0, 6)}`;
-        if (spaceId) await walkCliWiki(spaceId, [spaceName]);
+        if (spaceId) {
+          initialTasks.push({ kind: 'wiki', spaceId, pathPrefix: [spaceName], depth: 0 });
+        }
       }
+      initialTasks.push({ kind: 'drive', pathPrefix: ['飞书云盘'], depth: 0 });
 
-      // 2. Recursively walk Drive root and subfolders
       const visitedFolders = new Set<string>();
-      const walkCliDrive = async (
-        folderToken?: string,
-        pathPrefix: string[] = ['飞书云盘'],
-        depth = 0
-      ) => {
-        if (depth > 5 || discovered.size >= maxDocs) return;
-        const key = folderToken || '__root__';
+
+      // Parallel traversal (6 concurrent lark-cli workers) cuts 40s+ serial scans down to ~5-7s
+      await runDynamicQueue<CliTask>(initialTasks, 6, async (task, enqueue) => {
+        if (task.depth > 5 || discovered.size >= maxDocs) return;
+
+        if (task.kind === 'wiki') {
+          const args = ['wiki', '+node-list', '--space-id', task.spaceId, '--as', 'user'];
+          if (task.parentNodeToken) args.push('--parent-node-token', task.parentNodeToken);
+          const res = await runLarkCli(bin, this.config.larkCliProfile, args, 20_000);
+          if (!res.ok) return;
+          const data = (res.json?.data as Record<string, unknown> | undefined) ?? {};
+          const nodes = (data.items ?? data.nodes ?? []) as Array<Record<string, unknown>>;
+          for (const node of nodes) {
+            const objType = String(node.obj_type ?? 'docx').toLowerCase();
+            const nodeToken = String(node.node_token ?? '').trim();
+            const objToken = String(node.obj_token ?? nodeToken).trim();
+            const title = String(node.title ?? objToken).trim();
+            if (nodeToken && (objType === 'docx' || objType === 'doc')) {
+              addDoc({
+                docToken: nodeToken,
+                docRef: `https://feishu.cn/wiki/${nodeToken}`,
+                docType: 'wiki',
+                title,
+                url: String(node.url || `https://feishu.cn/wiki/${nodeToken}`),
+                remoteUpdatedAt: node.obj_edit_time
+                  ? new Date(Number(node.obj_edit_time) * 1000).toISOString()
+                  : null,
+                folderPath: task.pathPrefix
+              });
+            }
+            if (node.has_child && nodeToken && task.depth + 1 <= 5 && discovered.size < maxDocs) {
+              enqueue({
+                kind: 'wiki',
+                spaceId: task.spaceId,
+                pathPrefix: [...task.pathPrefix, title || '子节点'],
+                parentNodeToken: nodeToken,
+                depth: task.depth + 1
+              });
+            }
+          }
+          return;
+        }
+
+        // Drive folder task
+        const key = task.folderToken || '__root__';
         if (visitedFolders.has(key)) return;
         visitedFolders.add(key);
 
         let pageToken = '';
         for (let page = 0; page < 5 && discovered.size < maxDocs; page += 1) {
           const params: Record<string, unknown> = { page_size: 50 };
-          if (folderToken) params.folder_token = folderToken;
+          if (task.folderToken) params.folder_token = task.folderToken;
           if (pageToken) params.page_token = pageToken;
           const res = await runLarkCli(
             bin,
@@ -677,7 +775,14 @@ export class FeishuSyncClient {
             const title = String(file.name ?? token).trim();
             if (!token) continue;
             if (typeRaw === 'folder') {
-              await walkCliDrive(token, [...pathPrefix, title || '未命名文件夹'], depth + 1);
+              if (task.depth + 1 <= 5 && discovered.size < maxDocs) {
+                enqueue({
+                  kind: 'drive',
+                  folderToken: token,
+                  pathPrefix: [...task.pathPrefix, title || '未命名文件夹'],
+                  depth: task.depth + 1
+                });
+              }
             } else if (typeRaw === 'docx' || typeRaw === 'doc') {
               const url = String(file.url || `https://feishu.cn/docx/${token}`);
               addDoc({
@@ -689,16 +794,15 @@ export class FeishuSyncClient {
                 remoteUpdatedAt: file.modified_time
                   ? new Date(Number(file.modified_time) * 1000).toISOString()
                   : null,
-                folderPath: pathPrefix
+                folderPath: task.pathPrefix
               });
             }
           }
           pageToken = String(data.next_page_token ?? '');
           if (!data.has_more || !pageToken) break;
         }
-      };
+      });
 
-      await walkCliDrive();
       return [...discovered.values()];
     }
 
@@ -706,63 +810,72 @@ export class FeishuSyncClient {
     const client = this.sdkClient!;
     const userAuth = await this.withOptionalUserToken();
 
-    // 1. All Wiki spaces -> recursive nodes
+    type OpenApiTask =
+      | { kind: 'wiki'; spaceId: string; pathPrefix: string[]; parentNodeToken?: string; depth: number }
+      | { kind: 'drive'; folderToken?: string; pathPrefix: string[]; depth: number };
+
+    const initialTasks: OpenApiTask[] = [];
     try {
       const spacesRes = await client.wiki.space.list({ params: { page_size: 50 } }, userAuth);
-      const walkOpenApiWiki = async (
-        spaceId: string,
-        pathPrefix: string[],
-        parentNodeToken?: string,
-        depth = 0
-      ) => {
-        if (depth > 5 || discovered.size >= maxDocs) return;
-        const res = await client.wiki.spaceNode.list(
-          {
-            path: { space_id: spaceId },
-            params: { page_size: 50, parent_node_token: parentNodeToken }
-          },
-          userAuth
-        );
-        for (const node of res.data?.items ?? []) {
-          const objType = String(node.obj_type ?? '').toLowerCase();
-          const title = node.title || node.node_token || '未命名文档';
-          if (node.node_token && (objType === 'docx' || objType === 'doc')) {
-            addDoc({
-              docToken: node.node_token,
-              docRef: `https://feishu.cn/wiki/${node.node_token}`,
-              docType: 'wiki',
-              title,
-              url: `https://feishu.cn/wiki/${node.node_token}`,
-              remoteUpdatedAt: node.obj_edit_time
-                ? new Date(Number(node.obj_edit_time) * 1000).toISOString()
-                : null,
-              folderPath: pathPrefix
-            });
-          }
-          if (node.has_child && node.node_token) {
-            await walkOpenApiWiki(spaceId, [...pathPrefix, title], node.node_token, depth + 1);
-          }
-        }
-      };
       for (const space of spacesRes.data?.items ?? []) {
         if (space.space_id) {
           const spaceName = space.name?.trim() || `知识库 ${space.space_id.slice(0, 6)}`;
-          await walkOpenApiWiki(space.space_id, [spaceName]);
+          initialTasks.push({ kind: 'wiki', spaceId: space.space_id, pathPrefix: [spaceName], depth: 0 });
         }
       }
     } catch {
       // Continue to Drive scan even if Wiki permission isn't enabled
     }
+    initialTasks.push({ kind: 'drive', pathPrefix: ['飞书云盘'], depth: 0 });
 
-    // 2. Drive root & recursive folders
     const visitedFolders = new Set<string>();
-    const walkOpenApiDrive = async (
-      folderToken?: string,
-      pathPrefix: string[] = ['飞书云盘'],
-      depth = 0
-    ) => {
-      if (depth > 5 || discovered.size >= maxDocs) return;
-      const key = folderToken || '__root__';
+
+    // Parallel OpenAPI traversal (8 concurrent workers) across Wiki spaces & Drive folders
+    await runDynamicQueue<OpenApiTask>(initialTasks, 8, async (task, enqueue) => {
+      if (task.depth > 5 || discovered.size >= maxDocs) return;
+
+      if (task.kind === 'wiki') {
+        try {
+          const res = await client.wiki.spaceNode.list(
+            {
+              path: { space_id: task.spaceId },
+              params: { page_size: 50, parent_node_token: task.parentNodeToken }
+            },
+            userAuth
+          );
+          for (const node of res.data?.items ?? []) {
+            const objType = String(node.obj_type ?? '').toLowerCase();
+            const title = node.title || node.node_token || '未命名文档';
+            if (node.node_token && (objType === 'docx' || objType === 'doc')) {
+              addDoc({
+                docToken: node.node_token,
+                docRef: `https://feishu.cn/wiki/${node.node_token}`,
+                docType: 'wiki',
+                title,
+                url: `https://feishu.cn/wiki/${node.node_token}`,
+                remoteUpdatedAt: node.obj_edit_time
+                  ? new Date(Number(node.obj_edit_time) * 1000).toISOString()
+                  : null,
+                folderPath: task.pathPrefix
+              });
+            }
+            if (node.has_child && node.node_token && task.depth + 1 <= 5 && discovered.size < maxDocs) {
+              enqueue({
+                kind: 'wiki',
+                spaceId: task.spaceId,
+                pathPrefix: [...task.pathPrefix, title],
+                parentNodeToken: node.node_token,
+                depth: task.depth + 1
+              });
+            }
+          }
+        } catch {
+          // Ignore inaccessible wiki branch
+        }
+        return;
+      }
+
+      const key = task.folderToken || '__root__';
       if (visitedFolders.has(key)) return;
       visitedFolders.add(key);
 
@@ -772,7 +885,7 @@ export class FeishuSyncClient {
           const res = await client.drive.file.list(
             {
               params: {
-                folder_token: folderToken,
+                folder_token: task.folderToken,
                 page_size: 50,
                 page_token: pageToken
               }
@@ -783,11 +896,14 @@ export class FeishuSyncClient {
             const typeRaw = String(file.type ?? '').toLowerCase();
             if (!file.token) continue;
             if (typeRaw === 'folder') {
-              await walkOpenApiDrive(
-                file.token,
-                [...pathPrefix, file.name?.trim() || '未命名文件夹'],
-                depth + 1
-              );
+              if (task.depth + 1 <= 5 && discovered.size < maxDocs) {
+                enqueue({
+                  kind: 'drive',
+                  folderToken: file.token,
+                  pathPrefix: [...task.pathPrefix, file.name?.trim() || '未命名文件夹'],
+                  depth: task.depth + 1
+                });
+              }
             } else if (typeRaw === 'docx' || typeRaw === 'doc') {
               const url = file.url || `https://feishu.cn/docx/${file.token}`;
               addDoc({
@@ -799,7 +915,7 @@ export class FeishuSyncClient {
                 remoteUpdatedAt: file.modified_time
                   ? new Date(Number(file.modified_time) * 1000).toISOString()
                   : null,
-                folderPath: pathPrefix
+                folderPath: task.pathPrefix
               });
             }
           }
@@ -809,9 +925,8 @@ export class FeishuSyncClient {
       } catch {
         // Ignore inaccessible folder
       }
-    };
+    });
 
-    await walkOpenApiDrive();
     return [...discovered.values()];
   }
 
@@ -1164,11 +1279,14 @@ export class FeishuSyncClient {
 
   /**
    * Downloads an embedded image, video, or whiteboard thumbnail from a Feishu document.
+   * Enforces a maximum byte limit (default 200MB) to prevent OOM on oversized attachments.
    */
   async downloadDocMedia(
     token: string,
-    type: 'media' | 'whiteboard' = 'media'
+    type: 'media' | 'whiteboard' = 'media',
+    options?: { maxBytes?: number }
   ): Promise<{ buffer: Buffer; contentType: string; filename: string }> {
+    const maxBytes = options?.maxBytes ?? DEFAULT_DOC_MEDIA_MAX_BYTES;
     const driver = this.resolveDriver();
     if (driver === 'disabled') {
       throw new Error('飞书通道未启用，无法拉取文档素材');
@@ -1191,9 +1309,18 @@ export class FeishuSyncClient {
         tmpBase,
         '--overwrite'
       ];
-      let res = await runLarkCli(bin, this.config.larkCliProfile, [...args, '--as', 'user'], 45_000);
+      let res = await runLarkCli(bin, this.config.larkCliProfile, [...args, '--as', 'user'], 90_000);
+      if (!res.ok && type === 'media') {
+        // View-only Feishu docs restrict `+media-download` (export permission); fall back to official `+media-preview`
+        res = await runLarkCli(
+          bin,
+          this.config.larkCliProfile,
+          ['docs', '+media-preview', '--token', token, '--output', tmpBase, '--overwrite', '--as', 'user'],
+          90_000
+        );
+      }
       if (!res.ok) {
-        res = await runLarkCli(bin, this.config.larkCliProfile, [...args, '--as', 'bot'], 45_000);
+        res = await runLarkCli(bin, this.config.larkCliProfile, [...args, '--as', 'bot'], 90_000);
       }
       if (!res.ok) {
         const errObj = res.json?.error as { message?: string } | undefined;
@@ -1202,6 +1329,10 @@ export class FeishuSyncClient {
       const data = (res.json?.data as Record<string, unknown> | undefined) ?? {};
       const savedPath = String(data.saved_path ?? '').trim() || tmpBase;
       try {
+        const fileStat = await stat(savedPath);
+        if (maxBytes && fileStat.size > maxBytes) {
+          throw buildMediaTooLargeError(maxBytes);
+        }
         const buffer = await readFile(savedPath);
         return {
           buffer,
@@ -1215,14 +1346,43 @@ export class FeishuSyncClient {
 
     const client = this.sdkClient!;
     const userAuth = await this.withOptionalUserToken();
-    const res = await client.drive.media.download({ path: { file_token: token } }, userAuth);
-    const buffer = await readableToBuffer(res.getReadableStream());
-    const headers = (res.headers ?? {}) as Record<string, string | undefined>;
-    return {
-      buffer,
-      contentType: headers['content-type'] ?? 'application/octet-stream',
-      filename: `feishu_${token.slice(0, 12)}`
-    };
+    try {
+      const res =
+        type === 'whiteboard'
+          ? await client.board.v1.whiteboard.downloadAsImage(
+              { path: { whiteboard_id: token } },
+              userAuth
+            )
+          : await client.drive.media.download({ path: { file_token: token } }, userAuth);
+      const headers = (res.headers ?? {}) as Record<string, string | undefined>;
+      const rawLength = Number(headers['content-length'] ?? headers['Content-Length'] ?? 0);
+      const stream = res.getReadableStream();
+      if (maxBytes && Number.isFinite(rawLength) && rawLength > maxBytes) {
+        stream.destroy();
+        throw buildMediaTooLargeError(maxBytes);
+      }
+      const buffer = await readableToBuffer(stream, maxBytes);
+      return {
+        buffer,
+        contentType:
+          headers['content-type'] ??
+          (type === 'whiteboard' ? 'image/png' : 'application/octet-stream'),
+        filename: `feishu_${type}_${token.slice(0, 12)}`
+      };
+    } catch (err) {
+      const rawStatus =
+        (err as { response?: { status?: number }; statusCode?: number })?.response?.status ??
+        (err as { statusCode?: number })?.statusCode;
+      const errMsg = err instanceof Error ? err.message : String(err);
+      if (rawStatus === 403 || /\b403\b/.test(errMsg)) {
+        const forbidden = new Error(
+          '飞书原文档限制了该图片的下载权限（通常为文档仅允许编辑者下载/复制），请点击右上角「打开飞书原文档」查看'
+        ) as Error & { statusCode?: number };
+        forbidden.statusCode = 403;
+        throw forbidden;
+      }
+      throw err;
+    }
   }
 
   /**

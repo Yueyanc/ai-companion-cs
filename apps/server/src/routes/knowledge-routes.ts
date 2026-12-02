@@ -67,6 +67,7 @@ export function registerKnowledgeRoutes(
     }
     try {
       const status = await deps.feishuAuthManager.switchAccount(parsed.data.accountId);
+      await deps.orchestrator.clearFeishuDiscoverCache();
       return { status };
     } catch (err) {
       return reply.code(400).send({
@@ -102,6 +103,21 @@ export function registerKnowledgeRoutes(
     const { sessionId } = request.params as { sessionId: string };
     const ok = deps.feishuAuthManager.cancelQrAuthSession(sessionId);
     return { ok };
+  });
+
+  app.get('/api/knowledge/feishu/discover', async (request, reply) => {
+    const q = request.query as { limit?: string; refresh?: string };
+    const limit = Math.min(Math.max(Number(q.limit) || 300, 1), 300);
+    const refresh = q.refresh === 'true' || q.refresh === '1';
+    try {
+      const result = await deps.orchestrator.discoverFeishuDocs({ limit, refresh });
+      return result;
+    } catch (err) {
+      return reply.code(400).send({
+        error: 'FEISHU_DISCOVER_FAILED',
+        message: err instanceof Error ? err.message : '扫描飞书可访问文档失败'
+      });
+    }
   });
 
   app.get('/api/knowledge/feishu/sync-all/status', async () => {

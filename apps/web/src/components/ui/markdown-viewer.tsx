@@ -15,23 +15,31 @@ const VIDEO_SRC_RE = /#video$|\.(mp4|mov|webm|m4v|mkv|avi)(?:$|\?)/i;
 function MarkdownMediaBlock({
   src,
   alt,
+  sourceUrl,
   onOpenImage
 }: {
   src: string;
   alt: string;
+  sourceUrl?: string;
   onOpenImage: (media: { url: string; alt: string }) => void;
 }) {
   const [failed, setFailed] = useState(false);
   const isVideo = VIDEO_SRC_RE.test(src);
   const cleanSrc = src.replace(/#video$/i, '');
+  const isFeishuMedia = cleanSrc.startsWith('/api/media/feishu/');
 
   if (isVideo) {
     if (failed) {
       return (
-        <span className="my-2 inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-muted)]">
+        <span className="my-2 inline-flex flex-wrap items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-muted)]">
           <Film className="h-3.5 w-3.5 shrink-0" />
-          <a href={cleanSrc} target="_blank" rel="noreferrer" className="underline">
-            {alt || '查看视频文件'}
+          <a
+            href={isFeishuMedia && sourceUrl ? sourceUrl : cleanSrc}
+            target="_blank"
+            rel="noreferrer"
+            className="underline"
+          >
+            {isFeishuMedia && sourceUrl ? '在飞书原文档中查看视频' : alt || '查看视频文件'}
           </a>
         </span>
       );
@@ -55,12 +63,22 @@ function MarkdownMediaBlock({
 
   if (failed) {
     return (
-      <span className="my-2 inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-muted)]">
-        <ImageOff className="h-3.5 w-3.5 shrink-0" />
-        <span>{alt || '图片加载失败'}</span>
-        <a href={cleanSrc} target="_blank" rel="noreferrer" className="underline">
-          尝试打开
-        </a>
+      <span className="my-2.5 inline-flex flex-wrap items-center gap-2 rounded-xl border border-amber-500/25 bg-amber-500/8 px-3 py-2 text-xs text-amber-800 dark:text-amber-300">
+        <ImageOff className="h-3.5 w-3.5 shrink-0 opacity-80" />
+        <span>
+          {isFeishuMedia
+            ? '图片暂无法加载（飞书原文档可能限制了查看者下载权限）'
+            : alt || '图片加载失败'}
+        </span>
+        {isFeishuMedia && sourceUrl ? (
+          <a href={sourceUrl} target="_blank" rel="noreferrer" className="font-medium underline">
+            去飞书原文档查看
+          </a>
+        ) : (
+          <a href={cleanSrc} target="_blank" rel="noreferrer" className="underline">
+            尝试打开
+          </a>
+        )}
       </span>
     );
   }
@@ -93,6 +111,7 @@ export function MarkdownViewer({
   content,
   className,
   baseOrigin,
+  sourceUrl,
   resolveTitleToUrl,
   resolveInternalDoc,
   onOpenInternalDoc
@@ -101,6 +120,8 @@ export function MarkdownViewer({
   className?: string;
   /** Tenant origin (e.g. https://xxx.feishu.cn) used when resolving token-only Feishu <cite> tags */
   baseOrigin?: string;
+  /** Original Feishu doc URL shown as a fallback action when an embedded image is download-restricted */
+  sourceUrl?: string;
   /** Optional fallback mapping a token-less <cite title="..."> to a URL */
   resolveTitleToUrl?: (title: string) => string | null;
   /** Optional resolver mapping a Feishu link href to an already-synced internal doc */
@@ -124,12 +145,19 @@ export function MarkdownViewer({
         <ReactMarkdown
           remarkPlugins={[remarkGfm]}
           components={{
+            table: ({ children }) => (
+              <div className="md-table-wrap">
+                <table>{children}</table>
+              </div>
+            ),
             img: ({ src, alt }) => {
               if (!src) return null;
               return (
                 <MarkdownMediaBlock
+                  key={src}
                   src={src}
                   alt={alt ?? ''}
+                  sourceUrl={sourceUrl}
                   onOpenImage={setPreviewImage}
                 />
               );

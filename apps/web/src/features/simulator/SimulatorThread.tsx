@@ -37,6 +37,7 @@ import {
   ChevronRight,
   Copy,
   CornerDownRight,
+  Eye,
   FileText,
   Film,
   ImagePlus,
@@ -394,6 +395,11 @@ const TOOL_META: Record<
   search_qa: { label: '检索精选 Q&A', runningLabel: '正在检索精选 Q&A…', icon: Search },
   search_docs: { label: '检索飞书知识库', runningLabel: '正在检索飞书知识库…', icon: BookOpen },
   read_full_doc: { label: '通读完整 SOP', runningLabel: '正在通读完整 SOP…', icon: FileText },
+  inspect_doc_media: {
+    label: '识别文档图片/视频',
+    runningLabel: '正在看图识别 SOP 内容…',
+    icon: Eye
+  },
   update_client_memory: {
     label: '更新学员长期记忆',
     runningLabel: '正在更新学员记忆…',
@@ -500,6 +506,9 @@ function summarizeToolResult(toolName: string, result: unknown): {
   }
   if ((toolName === 'search_docs' || toolName === 'search_qa') && Array.isArray(obj.hits)) {
     const hits = obj.hits as Array<Record<string, unknown>>;
+    const rerank = obj.rerank as
+      | { applied?: boolean; filteredCount?: number; topScore?: number }
+      | undefined;
     const titles = Array.from(
       new Set(
         hits
@@ -507,14 +516,39 @@ function summarizeToolResult(toolName: string, result: unknown): {
           .filter(Boolean)
       )
     ).slice(0, 4);
-    if (hits.length === 0) return { summary: '未命中相关条目', docTitles: [] };
+    if (hits.length === 0) {
+      if (rerank?.applied && (rerank.filteredCount ?? 0) > 0) {
+        return {
+          summary: `未命中高相关条目（Rerank 已过滤 ${rerank.filteredCount} 条无关结果）`,
+          docTitles: []
+        };
+      }
+      return { summary: '未命中相关条目', docTitles: [] };
+    }
+    const rerankSuffix = rerank?.applied
+      ? ` · Rerank 精排 (最高 ${Number(rerank.topScore ?? 0).toFixed(2)}${(rerank.filteredCount ?? 0) > 0 ? `，过滤 ${rerank.filteredCount} 条无关` : ''})`
+      : '';
     return {
-      summary: `命中 ${hits.length} 条`,
+      summary: `命中 ${hits.length} 条${rerankSuffix}`,
       docTitles: titles
     };
   }
   if (toolName === 'read_full_doc' && typeof obj.title === 'string') {
-    return { summary: `已通读《${obj.title}》`, docTitles: [] };
+    const mediaCount = Array.isArray(obj.mediaRefs) ? obj.mediaRefs.length : 0;
+    return {
+      summary:
+        mediaCount > 0
+          ? `已通读《${obj.title}》（含 ${mediaCount} 个图片/视频）`
+          : `已通读《${obj.title}》`,
+      docTitles: []
+    };
+  }
+  if (toolName === 'inspect_doc_media') {
+    const count = Number(obj.inspectedCount ?? 0);
+    return {
+      summary: count > 0 ? `已看图识别 ${count} 个文档素材` : '未识别到有效画面信息',
+      docTitles: []
+    };
   }
   if (toolName === 'update_client_memory') {
     const added = Number(obj.addedCount ?? 0);
@@ -740,7 +774,7 @@ function SimulatorToolCall({
 
   const queryPreview =
     args && typeof args === 'object'
-      ? String(args.query ?? args.topic ?? args.reason ?? args.code ?? '').trim()
+      ? String(args.query ?? args.question ?? args.topic ?? args.reason ?? args.code ?? '').trim()
       : '';
 
   return (

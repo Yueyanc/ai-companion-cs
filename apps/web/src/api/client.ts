@@ -22,6 +22,7 @@ import type {
   FeishuChatBackfillInput,
   FeishuChatBackfillStatus,
   FeishuChatGroupItem,
+  FeishuDiscoverableDoc,
   FeishuQrAuthSession,
   FeishuQrScopePreset,
   FetchModelsInput,
@@ -186,6 +187,24 @@ export const companionApi = {
       method: 'POST',
       body: '{}'
     });
+  },
+  async discoverFeishuDocs(
+    options: { limit?: number; refresh?: boolean } = {}
+  ): Promise<{
+    docs: FeishuDiscoverableDoc[];
+    cachedAt: string | null;
+    fromCache: boolean;
+    refreshing: boolean;
+  }> {
+    const params = new URLSearchParams();
+    params.set('limit', String(options.limit ?? 300));
+    if (options.refresh) params.set('refresh', 'true');
+    return req<{
+      docs: FeishuDiscoverableDoc[];
+      cachedAt: string | null;
+      fromCache: boolean;
+      refreshing: boolean;
+    }>(`/api/knowledge/feishu/discover?${params.toString()}`);
   },
   async getFeishuBulkSyncStatus(): Promise<FeishuBulkDocSyncStatus> {
     const data = await req<{ status: FeishuBulkDocSyncStatus }>(

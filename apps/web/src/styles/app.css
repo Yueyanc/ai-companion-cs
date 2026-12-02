@@ -294,8 +294,91 @@ body {
   word-break: break-word;
 }
 .md-prose.md-prose-reader {
-  font-size: 14.5px;
+  font-size: 15px;
   line-height: 1.85;
+  color: var(--text-primary);
+}
+.md-prose.md-prose-reader h1 {
+  font-size: 1.5rem;
+  font-weight: 700;
+  line-height: 1.35;
+  margin: 1.75rem 0 0.75rem;
+  padding-bottom: 0.4rem;
+  border-bottom: 1px solid var(--border-subtle);
+  letter-spacing: -0.015em;
+}
+.md-prose.md-prose-reader h2 {
+  font-size: 1.22rem;
+  font-weight: 650;
+  line-height: 1.4;
+  margin: 1.45rem 0 0.65rem;
+  padding-bottom: 0.3rem;
+  border-bottom: 1px solid color-mix(in srgb, var(--border-subtle) 70%, transparent);
+}
+.md-prose.md-prose-reader h3 {
+  font-size: 1.06rem;
+  font-weight: 650;
+  line-height: 1.45;
+  margin: 1.2rem 0 0.5rem;
+}
+.md-prose.md-prose-reader h4,
+.md-prose.md-prose-reader h5,
+.md-prose.md-prose-reader h6 {
+  font-size: 0.96rem;
+  font-weight: 600;
+  line-height: 1.5;
+  margin: 1rem 0 0.4rem;
+}
+.md-prose.md-prose-reader p {
+  margin: 0.68rem 0;
+}
+.md-prose.md-prose-reader strong {
+  font-weight: 650;
+  color: var(--text-primary);
+}
+.md-prose.md-prose-reader ul,
+.md-prose.md-prose-reader ol {
+  margin: 0.65rem 0;
+  padding-left: 1.5rem;
+}
+.md-prose.md-prose-reader li {
+  margin: 0.3rem 0;
+}
+.md-prose.md-prose-reader li > ul,
+.md-prose.md-prose-reader li > ol {
+  margin: 0.25rem 0;
+}
+.md-prose.md-prose-reader blockquote {
+  margin: 0.95rem 0;
+  padding: 0.8rem 1rem;
+  border: 1px solid var(--border-subtle);
+  border-left: 3.5px solid var(--brand);
+  background: color-mix(in srgb, var(--surface-subtle) 72%, transparent);
+  border-radius: 0.65rem;
+  color: var(--text-secondary);
+}
+.md-prose .md-table-wrap {
+  margin: 0.85rem 0;
+  overflow-x: auto;
+  border-radius: 0.5rem;
+  border: 1px solid var(--border-subtle);
+}
+.md-prose .md-table-wrap table {
+  display: table;
+  width: 100%;
+  margin: 0;
+}
+.md-prose.md-prose-reader table {
+  font-size: 13.5px;
+}
+.md-prose.md-prose-reader th,
+.md-prose.md-prose-reader td {
+  padding: 0.55rem 0.75rem;
+}
+.md-prose.md-prose-reader input[type='checkbox'] {
+  margin-right: 0.45rem;
+  accent-color: var(--brand);
+  vertical-align: middle;
 }
 .md-prose > *:first-child {
   margin-top: 0;

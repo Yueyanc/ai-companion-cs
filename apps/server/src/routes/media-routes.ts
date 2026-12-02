@@ -155,8 +155,10 @@ export function registerMediaRoutes(app: FastifyInstance, deps: MediaRouteDeps):
       try {
         entry = await pending;
       } catch (err) {
-        return reply.code(502).send({
-          error: 'FEISHU_MEDIA_FETCH_FAILED',
+        const status =
+          (err as { statusCode?: number })?.statusCode === 403 ? 403 : 502;
+        return reply.code(status).send({
+          error: status === 403 ? 'FEISHU_MEDIA_FORBIDDEN' : 'FEISHU_MEDIA_FETCH_FAILED',
           message: err instanceof Error ? err.message : '拉取飞书素材失败'
         });
       }
