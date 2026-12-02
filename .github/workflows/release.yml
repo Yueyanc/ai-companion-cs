@@ -120,13 +120,38 @@ jobs:
             sha256sum docker-compose.prod.yml companion-ctl.sh install.sh .env.example > checksums.txt
           )
 
-          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
-            gh release upload "${RELEASE_TAG}" .release/* --clobber
-          else
-            CREATE_ARGS=(--verify-tag --title "${RELEASE_TAG}" --generate-notes)
+          ASSETS=(
+            .release/docker-compose.prod.yml
+            .release/companion-ctl.sh
+            .release/install.sh
+            .release/.env.example
+            .release/checksums.txt
+          )
+
+          retry() {
+            local attempt=1
+            local max_attempts=3
+            until "$@"; do
+              if (( attempt >= max_attempts )); then
+                return 1
+              fi
+              echo "Command failed (attempt ${attempt}/${max_attempts}), retrying in $((attempt * 5))s..."
+              sleep $((attempt * 5))
+              attempt=$((attempt + 1))
+            done
+          }
+
+          if ! gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            CREATE_ARGS=(--verify-tag --draft --title "${RELEASE_TAG}" --generate-notes)
             if [[ "${IS_PRERELEASE}" == "true" ]]; then
               CREATE_ARGS+=(--prerelease)
             fi
-            gh release create "${RELEASE_TAG}" .release/* "${CREATE_ARGS[@]}"
+            retry gh release create "${RELEASE_TAG}" "${CREATE_ARGS[@]}"
           fi
+
+          for asset in "${ASSETS[@]}"; do
+            retry gh release upload "${RELEASE_TAG}" "${asset}" --clobber
+          done
+
+          retry gh release edit "${RELEASE_TAG}" --draft=false
           rm -rf .release
