@@ -169,13 +169,15 @@ export function FeishuTopBarAuth() {
   }, [startQrFlow]);
 
   // Poll QR status every 2s while pending
+  const qrSessionId = qrSession?.sessionId ?? null;
+  const qrStatus = qrSession?.status ?? null;
   useEffect(() => {
-    if (!qrModalOpen || !qrSession || qrSession.status !== 'pending') return;
+    if (!qrModalOpen || !qrSessionId || qrStatus !== 'pending') return;
     let cancelled = false;
     const timer = window.setInterval(() => {
       void (async () => {
         try {
-          const latest = await companionApi.pollFeishuQrAuth(qrSession.sessionId);
+          const latest = await companionApi.pollFeishuQrAuth(qrSessionId);
           if (cancelled) return;
           setQrSession(latest);
           if (latest.status === 'authorized') {
@@ -184,8 +186,14 @@ export function FeishuTopBarAuth() {
               `飞书账号${latest.userName ? `「${latest.userName}」` : ''}授权成功`
             );
           }
-        } catch {
-          // ignore transient poll error
+        } catch (err) {
+          if (cancelled) return;
+          const msg = err instanceof Error ? err.message : '';
+          if (msg.includes('不存在') || msg.includes('已清理')) {
+            setQrSession(prev =>
+              prev ? { ...prev, status: 'expired', message: '扫码会话已失效，请点击刷新重试' } : prev
+            );
+          }
         }
       })();
     }, 2000);
@@ -193,7 +201,7 @@ export function FeishuTopBarAuth() {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [qrModalOpen, qrSession, invalidateFeishuQueries]);
+  }, [qrModalOpen, qrSessionId, qrStatus, invalidateFeishuQueries]);
 
   function handleCloseQrModal(open: boolean) {
     if (!open) {

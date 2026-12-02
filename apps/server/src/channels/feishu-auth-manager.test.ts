@@ -1,10 +1,14 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { FollowupRepository } from '@companion/db';
 import {
   buildLarkCliLoginArgs,
   FEISHU_CORE_DOCS_READONLY_SCOPES,
+  FEISHU_DEVICE_AUTHORIZATION_ENDPOINT,
   FEISHU_DOCS_MEDIA_DOWNLOAD_SCOPES,
   FEISHU_GROUP_CHAT_READONLY_SCOPES,
   FEISHU_GROUP_MEDIA_DOWNLOAD_SCOPES,
+  FEISHU_OAUTH_TOKEN_ENDPOINT,
+  FeishuAuthManager,
   OPENAPI_SCOPES_BY_PRESET,
   resolveFeishuPresetScopes
 } from './feishu-auth-manager.js';
@@ -150,5 +154,112 @@ describe('Feishu minimal QR OAuth scopes', () => {
       'im:message.group_msg:get_as_user',
       'im:resource'
     ]);
+  });
+});
+
+describe('Feishu OpenAPI device QR authorization flow', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it('polls open.feishu.cn/open-apis/authen/v2/oauth/token and saves account upon authorization', async () => {
+    vi.useFakeTimers();
+
+    const kv = new Map<string, string>();
+    const kvStore = {
+      getCursor: async (k: string) => kv.get(k) ?? null,
+      setCursor: async (k: string, v: string) => {
+        kv.set(k, v);
+      }
+    } as unknown as FollowupRepository;
+
+    const calledUrls: string[] = [];
+    let tokenPollCount = 0;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async input => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      calledUrls.push(url);
+
+      if (url === FEISHU_DEVICE_AUTHORIZATION_ENDPOINT) {
+        return new Response(
+          JSON.stringify({
+            device_code: 'dev_code_123',
+            user_code: 'ABCD-1234',
+            verification_uri_complete: 'https://accounts.feishu.cn/oauth/v1/user_code?user_code=ABCD-1234',
+            expires_in: 600,
+            interval: 3
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      if (url === FEISHU_OAUTH_TOKEN_ENDPOINT) {
+        tokenPollCount += 1;
+        if (tokenPollCount === 1) {
+          return new Response(
+            JSON.stringify({ error: 'authorization_pending', error_description: 'pending' }),
+            { status: 400, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            code: 0,
+            access_token: 'u-access-token',
+            refresh_token: 'u-refresh-token',
+            expires_in: 7200,
+            refresh_token_expires_in: 604800,
+            scope: 'offline_access docx:document:readonly'
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      if (url === 'https://open.feishu.cn/open-apis/authen/v1/user_info') {
+        return new Response(
+          JSON.stringify({
+            data: { name: '张三', open_id: 'ou_zhangsan', avatar_url: 'https://example.com/a.png' }
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      return new Response('Not Found', { status: 404 });
+    });
+
+    const mgr = new FeishuAuthManager(
+      {
+        mode: 'openapi',
+        larkCliProfile: '',
+        appId: 'cli_test_app',
+        appSecret: 'secret_test',
+        alertChatId: ''
+      },
+      () => 'openapi',
+      kvStore
+    );
+
+    const session = await mgr.startQrAuthSession('docs_only');
+    expect(session.status).toBe('pending');
+    expect(session.userCode).toBe('ABCD-1234');
+
+    // First poll -> authorization_pending
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(mgr.getQrAuthSession(session.sessionId)?.status).toBe('pending');
+
+    // Second poll -> authorized + saved to vault
+    await vi.advanceTimersByTimeAsync(3000);
+    const done = mgr.getQrAuthSession(session.sessionId);
+    expect(done?.status).toBe('authorized');
+    expect(done?.userName).toBe('张三');
+
+    const status = await mgr.getAuthStatus();
+    expect(status.userAuthorized).toBe(true);
+    expect(status.userName).toBe('张三');
+    expect(status.accounts).toHaveLength(1);
+    expect(calledUrls).toContain(FEISHU_OAUTH_TOKEN_ENDPOINT);
+    expect(calledUrls).not.toContain('https://accounts.feishu.cn/oauth/v1/token');
+
+    mgr.stopAll();
   });
 });

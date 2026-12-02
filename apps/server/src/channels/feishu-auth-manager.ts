@@ -44,6 +44,11 @@ interface ActiveQrSession {
 const LEGACY_FEISHU_USER_TOKEN_KEY = 'feishu:oauth:user_token';
 const FEISHU_ACCOUNTS_VAULT_KEY = 'feishu:oauth:accounts_v2';
 
+export const FEISHU_DEVICE_AUTHORIZATION_ENDPOINT =
+  'https://accounts.feishu.cn/oauth/v1/device_authorization';
+export const FEISHU_OAUTH_TOKEN_ENDPOINT =
+  'https://open.feishu.cn/open-apis/authen/v2/oauth/token';
+
 /**
  * Minimal read-only Feishu scopes — strictly excludes write/create/edit/delete/upload/permission/send/p2p scopes.
  *
@@ -419,7 +424,7 @@ export class FeishuAuthManager {
     if (!active.refreshToken || active.refreshExpiresAtMs <= now) return null;
 
     try {
-      const res = await fetch('https://open.feishu.cn/open-apis/authen/v2/oauth/token', {
+      const res = await fetch(FEISHU_OAUTH_TOKEN_ENDPOINT, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -643,7 +648,7 @@ export class FeishuAuthManager {
     }
 
     const requestedScopes = OPENAPI_SCOPES_BY_PRESET[scopePreset];
-    const res = await fetch('https://accounts.feishu.cn/oauth/v1/device_authorization', {
+    const res = await fetch(FEISHU_DEVICE_AUTHORIZATION_ENDPOINT, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -676,7 +681,7 @@ export class FeishuAuthManager {
     });
     const sessionId = `fsqr_${randomUUID().replace(/-/g, '').slice(0, 14)}`;
     const expiresAtMs = Date.now() + Number(json.expires_in ?? 600) * 1000;
-    const intervalMs = Math.max(Number(json.interval ?? 5), 3) * 1000;
+    let currentIntervalMs = Math.max(Number(json.interval ?? 5), 3) * 1000;
 
     const session: FeishuQrAuthSession = {
       sessionId,
@@ -698,6 +703,8 @@ export class FeishuAuthManager {
     this.sessions.set(sessionId, entry);
 
     const deviceCode = json.device_code;
+    let consecutiveErrors = 0;
+
     const pollOnce = async () => {
       if (entry.cancelled || entry.session.status !== 'pending') return;
       if (Date.now() > entry.expiresAtMs) {
@@ -707,7 +714,7 @@ export class FeishuAuthManager {
       }
 
       try {
-        const tokenRes = await fetch('https://accounts.feishu.cn/oauth/v1/token', {
+        const tokenRes = await fetch(FEISHU_OAUTH_TOKEN_ENDPOINT, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -717,7 +724,22 @@ export class FeishuAuthManager {
             device_code: deviceCode
           })
         });
-        const tokenJson = (await tokenRes.json()) as Record<string, unknown>;
+        const rawBody = await tokenRes.text();
+        let tokenJson: Record<string, unknown> = {};
+        try {
+          tokenJson = JSON.parse(rawBody) as Record<string, unknown>;
+        } catch {
+          consecutiveErrors += 1;
+          if (consecutiveErrors >= 5) {
+            entry.session.status = 'failed';
+            entry.session.message = `飞书授权轮询接口返回异常 (HTTP ${tokenRes.status})`;
+            return;
+          }
+          entry.pollTimer = setTimeout(() => void pollOnce(), currentIntervalMs);
+          return;
+        }
+
+        consecutiveErrors = 0;
 
         if (tokenRes.ok && tokenJson.access_token) {
           const accessToken = String(tokenJson.access_token);
@@ -772,20 +794,32 @@ export class FeishuAuthManager {
         }
 
         const errCode = String(tokenJson.error ?? '');
-        if (errCode === 'authorization_pending' || errCode === 'slow_down') {
-          entry.pollTimer = setTimeout(() => void pollOnce(), intervalMs);
+        if (errCode === 'authorization_pending') {
+          entry.pollTimer = setTimeout(() => void pollOnce(), currentIntervalMs);
+          return;
+        }
+        if (errCode === 'slow_down' || tokenJson.code === 20095) {
+          currentIntervalMs = Math.min(currentIntervalMs + 5000, 15_000);
+          entry.pollTimer = setTimeout(() => void pollOnce(), currentIntervalMs);
           return;
         }
         entry.session.status = errCode === 'expired_token' ? 'expired' : 'failed';
         entry.session.message = String(
-          tokenJson.error_description || errCode || '授权被拒绝或失败'
+          tokenJson.error_description || tokenJson.msg || errCode || '授权被拒绝或失败'
         );
-      } catch {
-        entry.pollTimer = setTimeout(() => void pollOnce(), intervalMs);
+      } catch (err) {
+        consecutiveErrors += 1;
+        if (consecutiveErrors >= 5) {
+          entry.session.status = 'failed';
+          entry.session.message =
+            err instanceof Error ? `轮询飞书授权失败：${err.message}` : '轮询飞书授权网络异常';
+          return;
+        }
+        entry.pollTimer = setTimeout(() => void pollOnce(), currentIntervalMs);
       }
     };
 
-    entry.pollTimer = setTimeout(() => void pollOnce(), intervalMs);
+    entry.pollTimer = setTimeout(() => void pollOnce(), currentIntervalMs);
     return session;
   }
 
