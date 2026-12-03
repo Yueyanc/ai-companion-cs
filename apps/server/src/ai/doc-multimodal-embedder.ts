@@ -14,7 +14,8 @@ import type {
 export const DOC_MULTIMODAL_MAX_IMAGE_BYTES = MAX_IMAGE_BYTES; // 20 MB
 export const DOC_MULTIMODAL_MAX_VIDEO_BYTES = MAX_VIDEO_BYTES; // 200 MB
 export const DASHSCOPE_INLINE_IMAGE_MAX_BYTES = 3 * 1024 * 1024; // 3 MB inline base64 cap
-export const DASHSCOPE_VIDEO_TARGET_BYTES = 45 * 1024 * 1024; // Fit cleanly under DashScope 50 MB video cap
+export const DASHSCOPE_VIDEO_TARGET_BYTES = 10 * 1024 * 1024; // Compress videos > 10MB via ffmpeg for fast OSS upload
+export const DASHSCOPE_MAX_VIDEO_UPLOAD_BYTES = 48 * 1024 * 1024; // Hard guard below DashScope 50MB upstream cap
 export const DASHSCOPE_INLINE_VIDEO_FALLBACK_MAX_BYTES = 8 * 1024 * 1024;
 
 const VIDEO_EXT_RE = /\.(mp4|mov|webm|m4v|mkv|avi)(?:$|[?#])/i;
@@ -549,6 +550,23 @@ export async function embedDocumentChunks(params: {
           DASHSCOPE_VIDEO_TARGET_BYTES
         );
         if (prepared.buffer.length === 0) continue;
+
+        // Hard guard: never spend minutes uploading a >48MB video that DashScope (50MB cap) will reject
+        if (prepared.buffer.length > DASHSCOPE_MAX_VIDEO_UPLOAD_BYTES) {
+          const remainingSlots = Math.max(0, maxImagesPerChunk - imageCount);
+          if (remainingSlots > 0) {
+            const frames = await mediaStore.extractVideoKeyframes(entry, Math.min(4, remainingSlots));
+            if (frames.length > 0) {
+              for (const frameUrl of frames) {
+                mediaParts.push({ image: frameUrl });
+                imageCount += 1;
+              }
+              continue;
+            }
+          }
+          stats.skippedVideosOverLimit += 1;
+          continue;
+        }
 
         const ossUri = await uploadOnceToTempOss(`vid:${entry.id}:${prepared.filename}`, {
           buffer: prepared.buffer,

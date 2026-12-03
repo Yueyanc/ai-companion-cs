@@ -42,7 +42,11 @@ ENV NODE_ENV=production \
     APP_GITHUB_REPO="${GITHUB_REPO}" \
     TZ=Asia/Shanghai
 
-RUN mkdir -p /app/data/backups /app/data/ops && chown -R node:node /app
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ffmpeg \
+ && rm -rf /var/lib/apt/lists/* \
+ && mkdir -p /app/data/backups /app/data/ops \
+ && chown -R node:node /app
 COPY --from=build --chown=node:node /prod/server ./
 COPY --from=build --chown=node:node /app/apps/web/dist ./web
 

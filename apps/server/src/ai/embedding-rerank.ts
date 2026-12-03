@@ -258,7 +258,8 @@ export class EmbeddingAndRerankClient {
           Authorization: `Bearer ${this.embeddingCfg.apiKey}`,
           'Content-Type': 'application/json'
         },
-        body: JSON.stringify(payload)
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(60_000)
       });
       const json = (await res.json()) as {
         data?: Array<{ index?: number; embedding?: number[] }>;
@@ -335,7 +336,8 @@ export class EmbeddingAndRerankClient {
         model: this.embeddingCfg.model,
         input: { contents: texts.map(text => ({ text })) },
         parameters: { dimension: this.embeddingCfg.dimensions }
-      })
+      }),
+      signal: AbortSignal.timeout(60_000)
     });
 
     const json = (await res.json()) as {
@@ -375,7 +377,8 @@ export class EmbeddingAndRerankClient {
       headers: {
         Authorization: `Bearer ${this.embeddingCfg.apiKey}`,
         'Content-Type': 'application/json'
-      }
+      },
+      signal: AbortSignal.timeout(20_000)
     });
 
     const policyJson = (await policyRes.json().catch(() => ({}))) as {
@@ -436,7 +439,8 @@ export class EmbeddingAndRerankClient {
 
     const uploadRes = await fetch(policy.upload_host, {
       method: 'POST',
-      body: form
+      body: form,
+      signal: AbortSignal.timeout(120_000)
     });
     if (!uploadRes.ok) {
       const errBody = (await uploadRes.text().catch(() => '')).slice(0, 240);
@@ -488,7 +492,8 @@ export class EmbeddingAndRerankClient {
           dimension: this.embeddingCfg.dimensions,
           ...(enableFusion && contents.length > 1 ? { enable_fusion: true } : {})
         }
-      })
+      }),
+      signal: AbortSignal.timeout(60_000)
     });
     const json = (await res.json().catch(() => ({}))) as {
       output?: { embeddings?: Array<{ embedding?: number[] }> };

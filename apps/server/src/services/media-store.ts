@@ -429,12 +429,13 @@ export class MediaStore {
   /**
    * Prepares a stored video (up to 200MB) for native multimodal embedding models (e.g., DashScope
    * `qwen3-vl-embedding`, whose upstream video cap is ~50MB). Videos already under `maxTargetBytes`
-   * are returned verbatim; larger videos are transparently transcoded via `ffmpeg` into a cached
-   * compact MP4 so visual content stays crisp while fitting inside the embedding API limit.
+   * (default 10MB) are returned verbatim; larger videos are transparently transcoded via `ffmpeg`
+   * into a cached compact MP4 (640p, 0.5 fps, silent) so even 160MB+ screen recordings shrink to
+   * ~2-8MB, upload quickly over international links, and stay well within DashScope's 50MB limit.
    */
   async prepareVideoForEmbedding(
     entry: StoredMediaEntry,
-    maxTargetBytes = 45 * 1024 * 1024
+    maxTargetBytes = 10 * 1024 * 1024
   ): Promise<{
     buffer: Buffer;
     mediaType: string;
@@ -462,15 +463,15 @@ export class MediaStore {
             '-i',
             entry.filePath,
             '-vf',
-            "scale='min(720,iw)':-2",
+            "scale='min(640,iw)':-2",
             '-r',
-            '1',
+            '0.5',
             '-c:v',
             'libx264',
             '-preset',
             'veryfast',
             '-crf',
-            '30',
+            '32',
             '-an',
             '-movflags',
             '+faststart',
@@ -481,9 +482,10 @@ export class MediaStore {
       }
 
       if (existsSync(compactPath)) {
-        let st = await stat(compactPath).catch(() => null);
-        // Second tighter pass if a long high-motion 180MB+ video is still above target cap
-        if (st && st.size > maxTargetBytes) {
+        const st = await stat(compactPath).catch(() => null);
+        // Second tighter pass if a very long 150MB+ recording is still above 15MB
+        const secondPassThreshold = Math.max(maxTargetBytes, 15 * 1024 * 1024);
+        if (st && st.size > secondPassThreshold) {
           const tighterPath = join(this.dir, `${entry.id}_emb_lite.mp4`);
           if (!existsSync(tighterPath)) {
             await runFfmpeg(
@@ -494,13 +496,13 @@ export class MediaStore {
                 '-vf',
                 "scale='min(480,iw)':-2",
                 '-r',
-                '0.5',
+                '0.25',
                 '-c:v',
                 'libx264',
                 '-preset',
                 'veryfast',
                 '-crf',
-                '34',
+                '35',
                 '-an',
                 '-movflags',
                 '+faststart',
