@@ -1,6 +1,6 @@
 import type { UserRole } from '@companion/protocol';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { lazy, Suspense, useEffect, useState } from 'react';
+import { Component, lazy, Suspense, useEffect, useState, type ErrorInfo, type ReactNode } from 'react';
 import { Navigate, Route, Routes } from 'react-router';
 import { Toaster, toast } from 'sonner';
 import { companionApi, setUnauthorizedHandler } from './api/client';
@@ -51,6 +51,51 @@ function PageFallback() {
       <Skeleton className="h-[480px] w-full rounded-2xl" />
     </div>
   );
+}
+
+class AppErrorBoundary extends Component<
+  { children: ReactNode },
+  { hasError: boolean; message: string }
+> {
+  state = { hasError: false, message: '' };
+
+  static getDerivedStateFromError(error: Error) {
+    return { hasError: true, message: error?.message || '页面渲染出现异常' };
+  }
+
+  componentDidCatch(error: Error, info: ErrorInfo) {
+    console.error('[AppErrorBoundary]', error, info.componentStack);
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="flex min-h-screen items-center justify-center bg-[var(--surface-canvas)] p-6">
+          <div className="w-full max-w-md rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-card)] p-6 shadow-[var(--shadow-md)] space-y-3 text-center">
+            <h2 className="text-sm font-semibold text-[var(--text-primary)]">页面渲染发生异常</h2>
+            <p className="break-words text-xs text-[var(--text-muted)]">{this.state.message}</p>
+            <div className="flex justify-center gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => this.setState({ hasError: false, message: '' })}
+                className="rounded-lg border border-[var(--border-strong)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--surface-hover)]"
+              >
+                重试恢复
+              </button>
+              <button
+                type="button"
+                onClick={() => window.location.reload()}
+                className="rounded-lg bg-[var(--brand)] px-3 py-1.5 text-xs font-medium text-white hover:bg-[var(--brand-hover)]"
+              >
+                刷新页面
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
 }
 
 export function App() {
@@ -123,7 +168,7 @@ export function App() {
   const defaultRoute = isAdmin ? '/knowledge' : '/conversations';
 
   return (
-    <>
+    <AppErrorBoundary>
       {isLoading ? (
         <div className="h-screen bg-[var(--surface-canvas)]" />
       ) : auth?.authRequired && !auth.authenticated ? (
@@ -237,6 +282,6 @@ export function App() {
       )}
 
       <Toaster theme={resolvedTheme} richColors position="bottom-right" />
-    </>
+    </AppErrorBoundary>
   );
 }

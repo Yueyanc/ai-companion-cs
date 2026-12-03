@@ -254,39 +254,50 @@ function useAttachmentMediaPreview(): { kind: 'image' | 'video'; url: string; na
   const name = useAuiState(s => s.attachment.name || '媒体文件');
   const contentType = useAuiState(s => s.attachment.contentType || '');
   const file = useAuiState(s => s.attachment.file);
-  const directPart = useAuiState(s => {
+  // IMPORTANT: useAuiState uses React 19 useSyncExternalStore (Object.is equality).
+  // Selectors MUST return primitives or stable store references — never fresh `{}` literals!
+  const directUrl = useAuiState(s => {
     const parts = s.attachment.content;
-    if (!parts) return { url: '', mimeType: '' };
+    if (!parts) return '';
+    for (const p of parts) {
+      if (p.type === 'image' && typeof p.image === 'string') return p.image;
+      if (p.type === 'file' && typeof p.data === 'string') return p.data;
+    }
+    return '';
+  });
+  const directMimeType = useAuiState(s => {
+    const parts = s.attachment.content;
+    if (!parts) return '';
     for (const p of parts) {
       if (p.type === 'image' && typeof p.image === 'string') {
-        return { url: p.image, mimeType: s.attachment.contentType || 'image/jpeg' };
+        return s.attachment.contentType || 'image/jpeg';
       }
       if (p.type === 'file' && typeof p.data === 'string') {
-        return { url: p.data, mimeType: p.mimeType || s.attachment.contentType || '' };
+        return p.mimeType || s.attachment.contentType || '';
       }
     }
-    return { url: '', mimeType: '' };
+    return '';
   });
 
   const [blobUrl, setBlobUrl] = useState('');
   useEffect(() => {
-    if (directPart.url || !file) {
+    if (directUrl || !file) {
       setBlobUrl('');
       return;
     }
     const created = URL.createObjectURL(file);
     setBlobUrl(created);
     return () => URL.revokeObjectURL(created);
-  }, [directPart.url, file]);
+  }, [directUrl, file]);
 
   const kind: 'image' | 'video' = isVideoFileOrMeta(
-    directPart.mimeType || contentType || file?.type,
+    directMimeType || contentType || file?.type,
     name
   )
     ? 'video'
     : 'image';
 
-  return { kind, url: directPart.url || blobUrl, name };
+  return { kind, url: directUrl || blobUrl, name };
 }
 
 function ComposerMediaThumb() {
