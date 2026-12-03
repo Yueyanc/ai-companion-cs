@@ -150,15 +150,25 @@ export function registerMediaRoutes(app: FastifyInstance, deps: MediaRouteDeps):
           });
         })();
         inflightFeishu.set(cacheId, pending);
-        pending.finally(() => inflightFeishu.delete(cacheId));
+        void pending.finally(() => inflightFeishu.delete(cacheId)).catch(() => {});
       }
       try {
         entry = await pending;
       } catch (err) {
+        const errCode = (err as { code?: string })?.code;
         const status =
-          (err as { statusCode?: number })?.statusCode === 403 ? 403 : 502;
+          errCode === 'MEDIA_TOO_LARGE'
+            ? 413
+            : (err as { statusCode?: number })?.statusCode === 403
+              ? 403
+              : 502;
         return reply.code(status).send({
-          error: status === 403 ? 'FEISHU_MEDIA_FORBIDDEN' : 'FEISHU_MEDIA_FETCH_FAILED',
+          error:
+            status === 413
+              ? 'FEISHU_MEDIA_TOO_LARGE'
+              : status === 403
+                ? 'FEISHU_MEDIA_FORBIDDEN'
+                : 'FEISHU_MEDIA_FETCH_FAILED',
           message: err instanceof Error ? err.message : '拉取飞书素材失败'
         });
       }
@@ -209,7 +219,7 @@ export function registerMediaRoutes(app: FastifyInstance, deps: MediaRouteDeps):
           });
         })();
         inflightFeishu.set(cacheId, pending);
-        pending.finally(() => inflightFeishu.delete(cacheId));
+        void pending.finally(() => inflightFeishu.delete(cacheId)).catch(() => {});
       }
       try {
         entry = await pending;
