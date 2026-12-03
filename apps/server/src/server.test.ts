@@ -920,7 +920,9 @@ describe('@companion/server end-to-end flows', () => {
     expect(statusBefore.json()).toEqual({
       authRequired: true,
       authenticated: false,
-      username: null
+      username: null,
+      role: null,
+      displayName: null
     });
 
     const unauthOverview = await rt.app.inject({ method: 'GET', url: '/api/overview' });
@@ -959,7 +961,13 @@ describe('@companion/server end-to-end flows', () => {
       payload: { username: 'admin', password: 'Ht123456!' }
     });
     expect(loginRes.statusCode).toBe(200);
-    expect(loginRes.json()).toEqual({ ok: true, authenticated: true, username: 'admin' });
+    expect(loginRes.json()).toEqual({
+      ok: true,
+      authenticated: true,
+      username: 'admin',
+      role: 'admin',
+      displayName: '超级管理员'
+    });
     const firstCookie = loginRes.cookies.find(c => c.name === 'companion_admin_session');
     expect(firstCookie?.httpOnly).toBe(true);
     expect(firstCookie?.value).toBeTruthy();
@@ -973,7 +981,9 @@ describe('@companion/server end-to-end flows', () => {
     expect(authStatus.json()).toEqual({
       authRequired: true,
       authenticated: true,
-      username: 'admin'
+      username: 'admin',
+      role: 'admin',
+      displayName: '超级管理员'
     });
 
     const authedOverview = await rt.app.inject({
