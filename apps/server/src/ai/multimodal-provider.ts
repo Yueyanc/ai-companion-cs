@@ -106,24 +106,133 @@ export function rewriteChatBodyWithVideoParts(
   };
 }
 
+const TRANSIENT_HTTP_STATUSES = new Set([408, 429, 500, 502, 503, 504, 520, 522, 524]);
+const TRANSIENT_400_BODY_RE =
+  /NATIVE_STREAM_RESET|Gateway recovery is exhausted|Generation ended without output|stream[_\s-]*reset|upstream.*reset|connection\s*reset|ECONNRESET|temporarily unavailable|overloaded|try again/i;
+
+export const multimodalProviderRuntime = {
+  retryDelaysMs: [700, 1500, 3000] as number[]
+};
+
+function isAbortError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const name = (err as { name?: unknown }).name;
+  return name === 'AbortError';
+}
+
+export function isTransientGatewayResponse(status: number, bodyText = ''): boolean {
+  if (TRANSIENT_HTTP_STATUSES.has(status)) return true;
+  if (status === 400 && bodyText && TRANSIENT_400_BODY_RE.test(bodyText)) return true;
+  return false;
+}
+
+async function sleepWithAbort(ms: number, signal?: AbortSignal | null): Promise<void> {
+  if (ms <= 0) return;
+  if (signal?.aborted) {
+    throw signal.reason instanceof Error ? signal.reason : new DOMException('Aborted', 'AbortError');
+  }
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(
+        signal?.reason instanceof Error ? signal.reason : new DOMException('Aborted', 'AbortError')
+      );
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+/**
+ * Wraps `fetch` with automatic exponential-backoff retries for transient LLM gateway failures,
+ * including upstream stream resets (`NATIVE_STREAM_RESET` / `Gateway recovery is exhausted`) that
+ * reverse proxies mistakenly return with HTTP 400 (`isRetryable: false` in AI SDK).
+ */
+export function createResilientLlmFetch(
+  baseFetch: typeof fetch = fetch,
+  options?: { retryDelaysMs?: number[]; label?: string }
+): typeof fetch {
+  return async (input, init) => {
+    const delays = options?.retryDelaysMs ?? multimodalProviderRuntime.retryDelaysMs;
+    const label = options?.label ?? 'LLM';
+    const maxAttempts = delays.length + 1;
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      if (init?.signal?.aborted) {
+        throw init.signal.reason instanceof Error
+          ? init.signal.reason
+          : new DOMException('Aborted', 'AbortError');
+      }
+
+      try {
+        const res = await baseFetch(input, init);
+        if (res.ok || attempt >= maxAttempts) {
+          return res;
+        }
+
+        let bodyPreview = '';
+        if (res.status === 400) {
+          bodyPreview = await res
+            .clone()
+            .text()
+            .catch(() => '');
+        }
+
+        if (!isTransientGatewayResponse(res.status, bodyPreview)) {
+          return res;
+        }
+
+        const delayMs = delays[attempt - 1] ?? 1000;
+        console.warn(
+          `[${label}] transient gateway response HTTP ${res.status}${bodyPreview ? ` (${bodyPreview.slice(0, 140)})` : ''}, retrying attempt ${attempt + 1}/${maxAttempts} in ${delayMs}ms`
+        );
+        await sleepWithAbort(delayMs, init?.signal);
+      } catch (err) {
+        if (isAbortError(err) || init?.signal?.aborted || attempt >= maxAttempts) {
+          throw err;
+        }
+        const delayMs = delays[attempt - 1] ?? 1000;
+        console.warn(
+          `[${label}] transient network error (${err instanceof Error ? err.message : String(err)}), retrying attempt ${attempt + 1}/${maxAttempts} in ${delayMs}ms`
+        );
+        await sleepWithAbort(delayMs, init?.signal);
+      }
+    }
+
+    return baseFetch(input, init);
+  };
+}
+
 /**
  * Creates an OpenAI-compatible AI SDK provider that natively supports BOTH `image_url`
- * AND `video_url` payloads (Bypassing `@ai-sdk/openai-compatible`'s lack of `video/*`
- * file-part support) with transparent automatic fallback to `ffmpeg` keyframes if an
- * image-only vision model rejects `video_url`.
+ * AND `video_url` payloads (bypassing `@ai-sdk/openai-compatible`'s lack of `video/*`
+ * file-part support), retries transient gateway resets (including HTTP 400 `NATIVE_STREAM_RESET`),
+ * and transparently falls back to `ffmpeg` keyframes if an image-only vision model rejects `video_url`.
  */
 export function createMultimodalOpenAICompatible(params: {
   name: string;
   baseURL: string;
   apiKey: string;
   videoMap?: Map<string, MultimodalVideoPayload>;
+  baseFetch?: typeof fetch;
 }) {
   const videoMap = params.videoMap;
+  const resilientFetch = createResilientLlmFetch(
+    params.baseFetch ?? ((input, init) => globalThis.fetch(input, init)),
+    {
+      label: params.name
+    }
+  );
+
   if (!videoMap || videoMap.size === 0) {
     return createOpenAICompatible({
       name: params.name,
       baseURL: params.baseURL,
-      apiKey: params.apiKey
+      apiKey: params.apiKey,
+      fetch: resilientFetch
     });
   }
 
@@ -131,19 +240,26 @@ export function createMultimodalOpenAICompatible(params: {
     if (init?.method?.toUpperCase() === 'POST' && typeof init.body === 'string') {
       const rewritten = rewriteChatBodyWithVideoParts(init.body, videoMap, 'video_url');
       if (rewritten.replacedCount > 0) {
-        const primaryRes = await fetch(input, { ...init, body: rewritten.body });
+        const primaryRes = await resilientFetch(input, { ...init, body: rewritten.body });
         if (primaryRes.ok || !rewritten.hasFallbackFrames) {
           return primaryRes;
         }
         if (primaryRes.status === 400 || primaryRes.status === 413 || primaryRes.status === 422) {
+          const errBody = await primaryRes
+            .clone()
+            .text()
+            .catch(() => '');
+          if (isTransientGatewayResponse(primaryRes.status, errBody)) {
+            return primaryRes;
+          }
           // Transparently retry with extracted video keyframes for image-only vision models
           const fallback = rewriteChatBodyWithVideoParts(init.body, videoMap, 'keyframes');
-          return fetch(input, { ...init, body: fallback.body });
+          return resilientFetch(input, { ...init, body: fallback.body });
         }
         return primaryRes;
       }
     }
-    return fetch(input, init);
+    return resilientFetch(input, init);
   };
 
   return createOpenAICompatible({

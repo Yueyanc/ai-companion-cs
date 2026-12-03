@@ -237,4 +237,71 @@ describe('buildRecoverySynthesisMessages', () => {
     expect(prompt.length).toBeLessThan(1200);
     expect(prompt).toContain('后续工具输出已截断');
   });
+
+  it('extracts earlier steps tool results even when the final step responseMessages has zero tool results (content_filter)', () => {
+    const steps = [
+      {
+        finishReason: 'tool-calls',
+        response: {
+          messages: [
+            {
+              role: 'tool' as const,
+              content: [
+                {
+                  type: 'tool-result' as const,
+                  toolCallId: 'step1_doc',
+                  toolName: 'search_docs',
+                  output: {
+                    type: 'json' as const,
+                    value: {
+                      hits: [
+                        {
+                          docTitle: '起点小说推广教程',
+                          headingPath: '一、获取推广权限',
+                          content: '移动端：起点读书App内，复制推广的书籍链接，链接内第一串数字为书籍ID'
+                        }
+                      ]
+                    }
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      },
+      {
+        finishReason: 'content-filter',
+        content: [
+          { type: 'tool-call', toolCallId: 'step2_read', toolName: 'read_full_doc' },
+          { type: 'tool-call', toolCallId: 'step2_vid', toolName: 'inspect_doc_media' }
+        ],
+        response: {
+          messages: [
+            {
+              role: 'assistant' as const,
+              content: [
+                {
+                  type: 'tool-call' as const,
+                  toolCallId: 'step2_read',
+                  toolName: 'read_full_doc',
+                  input: { docId: 'doc_1' }
+                }
+              ]
+            }
+          ]
+        }
+      }
+    ];
+
+    const { messages, extractedToolCount } = buildRecoverySynthesisMessages({
+      history: baseHistory,
+      steps,
+      responseMessages: steps[1]!.response.messages
+    });
+
+    expect(extractedToolCount).toBe(1);
+    const prompt = String(messages[1]?.content ?? '');
+    expect(prompt).toContain('起点小说推广教程');
+    expect(prompt).toContain('链接内第一串数字为书籍ID');
+  });
 });

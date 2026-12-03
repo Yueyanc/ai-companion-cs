@@ -765,6 +765,7 @@ function SimulatorToolCall({
   toolName,
   args,
   result,
+  isError: isToolResultError,
   status
 }: ToolCallMessagePartProps<Record<string, unknown>, unknown>) {
   const [expanded, setExpanded] = useState(false);
@@ -801,8 +802,9 @@ function SimulatorToolCall({
   const Icon = meta.icon;
   const isRunning = status.type === 'running';
   const isError =
-    status.type === 'incomplete' &&
-    (status.reason === 'error' || status.reason === 'other');
+    Boolean(isToolResultError) ||
+    (status.type === 'incomplete' &&
+      (status.reason === 'error' || status.reason === 'other'));
   const isAbortedWithoutResult =
     !isRunning && !isError && (status.type === 'incomplete' || result === undefined);
   const statusErrorText =
@@ -812,7 +814,9 @@ function SimulatorToolCall({
         : status.error instanceof Error
           ? status.error.message
           : JSON.stringify(status.error)
-      : '';
+      : isToolResultError && typeof result === 'string'
+        ? result
+        : '';
   const { summary: rawSummary, docTitles } = useMemo(
     () => (isRunning ? { summary: '', docTitles: [] } : summarizeToolResult(toolName, result)),
     [isRunning, toolName, result]

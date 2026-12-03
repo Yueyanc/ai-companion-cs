@@ -22,6 +22,9 @@ interface StepLike {
   content?: ReadonlyArray<unknown>;
   toolCalls?: ReadonlyArray<unknown>;
   toolResults?: ReadonlyArray<unknown>;
+  response?: {
+    messages?: ReadonlyArray<ModelMessage>;
+  };
 }
 
 const MAX_RECOVERY_DIGEST_CHARS = 16_000;
@@ -255,7 +258,8 @@ function formatSingleToolDigest(toolName: string, rawOutput: unknown, forceError
  */
 export function buildRecoverySynthesisMessages(params: {
   history: ReadonlyArray<ModelMessage>;
-  responseMessages: ReadonlyArray<ModelMessage>;
+  steps?: ReadonlyArray<StepLike>;
+  responseMessages?: ReadonlyArray<ModelMessage>;
   outboundAttachmentsCount?: number;
   maxDigestChars?: number;
 }): {
@@ -264,21 +268,50 @@ export function buildRecoverySynthesisMessages(params: {
 } {
   const maxDigestChars = params.maxDigestChars ?? MAX_RECOVERY_DIGEST_CHARS;
   const sections: string[] = [];
+  const seenToolCallIds = new Set<string>();
 
-  for (const msg of params.responseMessages) {
-    if (msg.role !== 'tool' || !Array.isArray(msg.content)) continue;
-    for (const rawPart of msg.content) {
-      if (!rawPart || typeof rawPart !== 'object') continue;
-      const part = rawPart as Record<string, unknown>;
-      if (part.type === 'tool-result') {
-        const toolName = typeof part.toolName === 'string' ? part.toolName : 'tool';
-        sections.push(formatSingleToolDigest(toolName, part.output, false));
-      } else if (part.type === 'tool-error') {
-        const toolName = typeof part.toolName === 'string' ? part.toolName : 'tool';
-        sections.push(formatSingleToolDigest(toolName, part.error ?? part.output, true));
+  const pushToolPart = (rawPart: unknown) => {
+    if (!rawPart || typeof rawPart !== 'object') return;
+    const part = rawPart as Record<string, unknown>;
+    if (part.type !== 'tool-result' && part.type !== 'tool-error') return;
+    const toolCallId = typeof part.toolCallId === 'string' ? part.toolCallId : '';
+    if (toolCallId) {
+      if (seenToolCallIds.has(toolCallId)) return;
+      seenToolCallIds.add(toolCallId);
+    }
+    const toolName = typeof part.toolName === 'string' ? part.toolName : 'tool';
+    if (part.type === 'tool-result') {
+      sections.push(formatSingleToolDigest(toolName, part.output ?? part.result, false));
+    } else {
+      sections.push(formatSingleToolDigest(toolName, part.error ?? part.output, true));
+    }
+  };
+
+  const scanMessages = (msgs?: ReadonlyArray<ModelMessage>) => {
+    if (!msgs) return;
+    for (const msg of msgs) {
+      if (msg.role !== 'tool' || !Array.isArray(msg.content)) continue;
+      for (const rawPart of msg.content) {
+        pushToolPart(rawPart);
+      }
+    }
+  };
+
+  // In AI SDK v7, `result.response.messages` only holds the LAST step's messages.
+  // Always walk EVERY step first so earlier steps' search_docs / search_qa / inspect_doc_media
+  // results are preserved even when the final step was interrupted (e.g. content_filter).
+  if (Array.isArray(params.steps)) {
+    for (const step of params.steps) {
+      scanMessages(step.response?.messages);
+      if (Array.isArray(step.content)) {
+        for (const rawPart of step.content) pushToolPart(rawPart);
+      }
+      if (Array.isArray(step.toolResults)) {
+        for (const rawRes of step.toolResults) pushToolPart(rawRes);
       }
     }
   }
+  scanMessages(params.responseMessages);
 
   const outboundNote =
     (params.outboundAttachmentsCount ?? 0) > 0

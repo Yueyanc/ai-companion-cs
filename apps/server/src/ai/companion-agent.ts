@@ -1,4 +1,3 @@
-import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import {
   createUIMessageStream,
   extractReasoningMiddleware,
@@ -324,6 +323,7 @@ export class CompanionAgent {
       try {
         const { messages: recoveryMessages, extractedToolCount } = buildRecoverySynthesisMessages({
           history,
+          steps: result.steps,
           responseMessages: result.response.messages,
           outboundAttachmentsCount: outboundAttachments.length
         });
@@ -678,6 +678,7 @@ export class CompanionAgent {
               const { messages: recoveryMessages, extractedToolCount } =
                 buildRecoverySynthesisMessages({
                   history,
+                  steps: stepsRes,
                   responseMessages: responseRes.messages,
                   outboundAttachmentsCount: outboundAttachments.length
                 });
@@ -1551,7 +1552,7 @@ export class CompanionAgent {
       return `${params.client.nickname}，之前说的${params.topic}弄得咋样了？卡哪一步了直接发我看看。`;
     }
 
-    const provider = createOpenAICompatible({
+    const provider = createMultimodalOpenAICompatible({
       name: 'companion-llm',
       baseURL: this.llmCfg.baseUrl,
       apiKey: this.llmCfg.apiKey
