@@ -1,3 +1,4 @@
+import type { UserRole } from '@companion/protocol';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { lazy, Suspense, useEffect, useState } from 'react';
 import { Navigate, Route, Routes } from 'react-router';
@@ -68,7 +69,9 @@ export function App() {
       qc.setQueryData(queryKeys.auth, {
         authRequired: true,
         authenticated: false,
-        username: null
+        username: null,
+        role: null,
+        displayName: null
       });
     });
     return () => setUnauthorizedHandler(null);
@@ -79,10 +82,12 @@ export function App() {
     qc.setQueryData(queryKeys.auth, {
       authRequired: true,
       authenticated: true,
-      username: res.username ?? username
+      username: res.username ?? username,
+      role: res.role ?? 'admin',
+      displayName: res.displayName ?? null
     });
     await qc.invalidateQueries();
-    toast.success(`欢迎回来，${res.username ?? username}`);
+    toast.success(`欢迎回来，${res.displayName?.trim() || res.username || username}`);
   }
 
   async function handleLogout() {
@@ -93,17 +98,29 @@ export function App() {
       qc.setQueryData(queryKeys.auth, {
         authRequired: true,
         authenticated: false,
-        username: null
+        username: null,
+        role: null,
+        displayName: null
       });
       qc.clear();
       qc.setQueryData(queryKeys.auth, {
         authRequired: true,
         authenticated: false,
-        username: null
+        username: null,
+        role: null,
+        displayName: null
       });
       toast.info('已退出登录');
     }
   }
+
+  const userRole: UserRole = !auth?.authRequired
+    ? 'admin'
+    : auth?.role === 'support'
+      ? 'support'
+      : 'admin';
+  const isAdmin = userRole === 'admin';
+  const defaultRoute = isAdmin ? '/knowledge' : '/conversations';
 
   return (
     <>
@@ -119,26 +136,36 @@ export function App() {
                 <AppShell
                   authRequired={Boolean(auth?.authRequired)}
                   username={auth?.username ?? null}
+                  displayName={auth?.displayName ?? null}
+                  role={userRole}
                   onOpenChangePassword={() => setChangePwdOpen(true)}
                   onLogout={() => void handleLogout()}
                 />
               }
             >
-              <Route index element={<Navigate to="/knowledge" replace />} />
+              <Route index element={<Navigate to={defaultRoute} replace />} />
               <Route
                 path="/knowledge"
                 element={
-                  <Suspense fallback={<PageFallback />}>
-                    <KnowledgeView />
-                  </Suspense>
+                  isAdmin ? (
+                    <Suspense fallback={<PageFallback />}>
+                      <KnowledgeView />
+                    </Suspense>
+                  ) : (
+                    <Navigate to={defaultRoute} replace />
+                  )
                 }
               />
               <Route
                 path="/knowledge/docs/:docId"
                 element={
-                  <Suspense fallback={<PageFallback />}>
-                    <KnowledgeDocReaderView />
-                  </Suspense>
+                  isAdmin ? (
+                    <Suspense fallback={<PageFallback />}>
+                      <KnowledgeDocReaderView />
+                    </Suspense>
+                  ) : (
+                    <Navigate to={defaultRoute} replace />
+                  )
                 }
               />
               <Route
@@ -153,16 +180,20 @@ export function App() {
                 path="/conversations"
                 element={
                   <Suspense fallback={<PageFallback />}>
-                    <ConversationsView />
+                    <ConversationsView canPromoteQa={isAdmin} />
                   </Suspense>
                 }
               />
               <Route
                 path="/qa"
                 element={
-                  <Suspense fallback={<PageFallback />}>
-                    <QaReviewView />
-                  </Suspense>
+                  isAdmin ? (
+                    <Suspense fallback={<PageFallback />}>
+                      <QaReviewView />
+                    </Suspense>
+                  ) : (
+                    <Navigate to={defaultRoute} replace />
+                  )
                 }
               />
               <Route
@@ -184,12 +215,16 @@ export function App() {
               <Route
                 path="/settings"
                 element={
-                  <Suspense fallback={<PageFallback />}>
-                    <SettingsView />
-                  </Suspense>
+                  isAdmin ? (
+                    <Suspense fallback={<PageFallback />}>
+                      <SettingsView />
+                    </Suspense>
+                  ) : (
+                    <Navigate to={defaultRoute} replace />
+                  )
                 }
               />
-              <Route path="*" element={<Navigate to="/knowledge" replace />} />
+              <Route path="*" element={<Navigate to={defaultRoute} replace />} />
             </Route>
           </Routes>
 

@@ -414,6 +414,18 @@ const MIGRATIONS: readonly MigrationDef[] = [
           ADD COLUMN IF NOT EXISTS compacted_message_count INTEGER NOT NULL DEFAULT 0;
       `;
     }
+  },
+  {
+    version: 12,
+    name: 'admin_users_rbac_fields',
+    buildSql() {
+      return `
+        ALTER TABLE admin_users
+          ADD COLUMN IF NOT EXISTS display_name TEXT NOT NULL DEFAULT '';
+        ALTER TABLE admin_users
+          ADD COLUMN IF NOT EXISTS disabled BOOLEAN NOT NULL DEFAULT FALSE;
+      `;
+    }
   }
 ];
 

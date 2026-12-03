@@ -20,6 +20,7 @@ import {
   Save,
   Search,
   Sparkles,
+  Users,
   Wand2
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
@@ -44,9 +45,10 @@ import {
   TestResultBanner,
   type SecretDraft
 } from './SettingsPrimitives';
+import { TeamAccountsPane } from './TeamAccountsPane';
 import { VersionManagementCard } from './VersionManagementCard';
 
-type SettingsTabId = 'llm' | 'retrieval' | 'agent' | 'feishu' | 'wecom' | 'version';
+type SettingsTabId = 'llm' | 'retrieval' | 'agent' | 'feishu' | 'wecom' | 'accounts' | 'version';
 
 const VALID_TABS = new Set<SettingsTabId>([
   'llm',
@@ -54,6 +56,7 @@ const VALID_TABS = new Set<SettingsTabId>([
   'agent',
   'feishu',
   'wecom',
+  'accounts',
   'version'
 ]);
 
@@ -488,6 +491,11 @@ export function SettingsView() {
     {
       title: '系统',
       items: [
+        {
+          id: 'accounts',
+          label: '成员与权限',
+          icon: Users
+        },
         {
           id: 'version',
           label: '版本与更新',
@@ -1338,12 +1346,15 @@ export function SettingsView() {
               </div>
             ) : null}
 
-            {/* TAB 6: VERSION & UPDATES */}
+            {/* TAB 6: TEAM ACCOUNTS & RBAC */}
+            {activeTab === 'accounts' ? <TeamAccountsPane /> : null}
+
+            {/* TAB 7: VERSION & UPDATES */}
             {activeTab === 'version' ? <VersionManagementCard /> : null}
           </div>
 
-          {/* Floating Unsaved Changes Bar (only shown when non-LLM tabs are dirty) */}
-          {isDirty && activeTab !== 'llm' ? (
+          {/* Floating Unsaved Changes Bar (only shown when form tabs are dirty) */}
+          {isDirty && activeTab !== 'llm' && activeTab !== 'accounts' && activeTab !== 'version' ? (
             <div className="sticky bottom-3 z-20 mt-8 flex justify-center">
               <div className="chat-msg-enter flex items-center gap-3 rounded-xl border border-[var(--border-strong)] bg-[var(--surface-card)]/95 px-3.5 py-2 shadow-[var(--shadow-md)] backdrop-blur-md">
                 <div className="flex items-center gap-2 text-[12.5px] font-medium text-[var(--text-primary)]">

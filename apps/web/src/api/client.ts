@@ -1,5 +1,6 @@
 import type {
   ActivationCode,
+  AdminUserSummary,
   AuthStatus,
   BatchUpdateDocsInput,
   Client,
@@ -9,6 +10,7 @@ import type {
   ConversationMessage,
   ConversationMode,
   CreateActivationCodeInput,
+  CreateAdminUserInput,
   CreateFollowupJobInput,
   CreateKnowledgeFolderInput,
   CreateKnowledgeSourceInput,
@@ -54,6 +56,7 @@ import type {
   StartFeishuBulkSyncInput,
   SystemOverviewStats,
   TriggerRollbackInput,
+  UpdateAdminUserInput,
   UpdateClientInput,
   UpdateFeishuAutoSyncInput,
   UpdateKnowledgeDocInput,
@@ -63,6 +66,7 @@ import type {
   UpdateQaAutopilotConfigInput,
   UpdateQaInput,
   UpdateRuntimeSettingsInput,
+  UserRole,
   VersionInfo
 } from '@companion/protocol';
 
@@ -127,7 +131,13 @@ export const companionApi = {
   login(
     username: string,
     password: string
-  ): Promise<{ ok: boolean; authenticated: boolean; username: string | null }> {
+  ): Promise<{
+    ok: boolean;
+    authenticated: boolean;
+    username: string | null;
+    role: UserRole | null;
+    displayName: string | null;
+  }> {
     return req('/api/auth/login', {
       method: 'POST',
       body: JSON.stringify({ username, password })
@@ -141,6 +151,29 @@ export const companionApi = {
   },
   logout(): Promise<{ ok: boolean }> {
     return req('/api/auth/logout', { method: 'POST', body: '{}' });
+  },
+  async listAdminUsers(): Promise<{ users: AdminUserSummary[]; authRequired: boolean }> {
+    return req('/api/admin/users');
+  },
+  async createAdminUser(input: CreateAdminUserInput): Promise<AdminUserSummary> {
+    const data = await req<{ user: AdminUserSummary }>('/api/admin/users', {
+      method: 'POST',
+      body: JSON.stringify(input)
+    });
+    return data.user;
+  },
+  async updateAdminUser(id: string, patch: UpdateAdminUserInput): Promise<AdminUserSummary> {
+    const data = await req<{ user: AdminUserSummary }>(
+      `/api/admin/users/${encodeURIComponent(id)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(patch)
+      }
+    );
+    return data.user;
+  },
+  deleteAdminUser(id: string): Promise<{ ok: boolean }> {
+    return req(`/api/admin/users/${encodeURIComponent(id)}`, { method: 'DELETE' });
   },
 
   async getOverview(): Promise<SystemOverviewStats> {

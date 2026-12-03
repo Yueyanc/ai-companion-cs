@@ -17,7 +17,7 @@ import { Skeleton } from '../../components/ui/skeleton';
 import { queryKeys } from '../../lib/query-client';
 import { cn } from '../../lib/utils';
 
-export function ConversationsView() {
+export function ConversationsView({ canPromoteQa = true }: { canPromoteQa?: boolean }) {
   const qc = useQueryClient();
   const [filter, setFilter] = useState<'all' | ConversationMode>('all');
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -284,7 +284,7 @@ export function ConversationsView() {
                     ) : null}
                     {msg.content ? <div>{msg.content}</div> : null}
                   </div>
-                  {msg.role === 'human_agent' ? (
+                  {canPromoteQa && msg.role === 'human_agent' ? (
                     <button
                       type="button"
                       onClick={() => void handlePromote(msg.id)}

@@ -14,6 +14,7 @@ export const queryClient = new QueryClient({
 
 export const queryKeys = {
   auth: ['auth'] as const,
+  adminUsers: ['admin', 'users'] as const,
   overview: ['overview'] as const,
   settings: ['settings'] as const,
   systemVersion: ['system', 'version'] as const,

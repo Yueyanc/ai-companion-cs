@@ -1,3 +1,4 @@
+import type { UserRole } from '@companion/protocol';
 import {
   BookOpen,
   Bot,
@@ -28,6 +29,8 @@ import { SidebarVersionBadge } from './SidebarVersionBadge';
 interface AppShellProps {
   authRequired: boolean;
   username?: string | null;
+  displayName?: string | null;
+  role?: UserRole;
   onOpenChangePassword?: () => void;
   onLogout: () => void;
 }
@@ -66,9 +69,12 @@ const ROUTE_META: Record<string, { title: string; subtitle: string }> = {
 export function AppShell({
   authRequired,
   username,
+  displayName,
+  role = 'admin',
   onOpenChangePassword,
   onLogout
 }: AppShellProps) {
+  const isAdmin = role === 'admin';
   const location = useLocation();
   const { theme, setTheme } = useTheme();
   const { data: stats } = useOverviewQuery(true);
@@ -95,7 +101,8 @@ export function AppShell({
 
   const meta = location.pathname.startsWith('/knowledge/docs/')
     ? { title: '文档阅读', subtitle: '只读预览模式' }
-    : (ROUTE_META[location.pathname] ?? ROUTE_META['/knowledge']!);
+    : (ROUTE_META[location.pathname] ??
+      ROUTE_META[isAdmin ? '/knowledge' : '/conversations']!);
 
   const navItems = [
     {
@@ -103,19 +110,22 @@ export function AppShell({
       label: '飞书知识库',
       icon: BookOpen,
       badge: stats?.counts.docs,
-      badgeClass: 'bg-[var(--surface-hover)] text-[var(--text-secondary)]'
+      badgeClass: 'bg-[var(--surface-hover)] text-[var(--text-secondary)]',
+      adminOnly: true
     },
     {
       to: '/simulator',
       label: '陪跑调试台',
-      icon: Sparkles
+      icon: Sparkles,
+      adminOnly: false
     },
     {
       to: '/conversations',
       label: '会话与人工接管',
       icon: MessageSquareMore,
       badge: stats?.counts.activeHandoffs,
-      badgeClass: 'bg-rose-500 text-white'
+      badgeClass: 'bg-rose-500 text-white',
+      adminOnly: false
     },
     {
       to: '/qa',
@@ -124,27 +134,31 @@ export function AppShell({
       badge: stats?.counts.draftQa ? stats.counts.draftQa : stats?.counts.approvedQa,
       badgeClass: stats?.counts.draftQa
         ? 'bg-amber-500 text-white'
-        : 'bg-[var(--surface-hover)] text-[var(--text-secondary)]'
+        : 'bg-[var(--surface-hover)] text-[var(--text-secondary)]',
+      adminOnly: true
     },
     {
       to: '/clients',
       label: '学员档案与跟进',
       icon: Users,
       badge: stats?.counts.clients,
-      badgeClass: 'bg-[var(--surface-hover)] text-[var(--text-secondary)]'
+      badgeClass: 'bg-[var(--surface-hover)] text-[var(--text-secondary)]',
+      adminOnly: false
     },
     {
       to: '/plans',
       label: '陪跑营激活码',
-      icon: KeyRound
+      icon: KeyRound,
+      adminOnly: false
     },
     {
       to: '/settings',
       label: '系统设置',
       icon: Settings,
-      dotAlert: Boolean(stats && !stats.llmConfigured)
+      dotAlert: Boolean(stats && !stats.llmConfigured),
+      adminOnly: true
     }
-  ];
+  ].filter(item => isAdmin || !item.adminOnly);
 
   function cycleTheme() {
     const order: ThemePreference[] = ['light', 'dark', 'system'];
@@ -229,16 +243,18 @@ export function AppShell({
           })}
         </nav>
 
-        {/* Sidebar Footer: Sub2API-style Version Badge + Collapse Toggle (both expanded & collapsed) */}
+        {/* Sidebar Footer: Admin-only Version Badge + Collapse Toggle */}
         <div
           className={cn(
             'hidden border-t border-[var(--border-subtle)] lg:flex',
             collapsed
               ? 'flex-col items-center gap-1.5 px-2 py-2.5'
-              : 'items-center justify-between gap-2 px-3 py-2.5'
+              : isAdmin
+                ? 'items-center justify-between gap-2 px-3 py-2.5'
+                : 'items-center justify-end gap-2 px-3 py-2.5'
           )}
         >
-          <SidebarVersionBadge collapsed={collapsed} />
+          {isAdmin ? <SidebarVersionBadge collapsed={collapsed} /> : null}
 
           <button
             type="button"
@@ -270,7 +286,7 @@ export function AppShell({
           </div>
 
           <div className="flex shrink-0 items-center gap-2">
-            <FeishuTopBarAuth />
+            {isAdmin ? <FeishuTopBarAuth /> : null}
 
             <button
               type="button"
@@ -278,7 +294,9 @@ export function AppShell({
               className="pressable inline-flex h-8 items-center gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-canvas)] px-2.5 text-xs text-[var(--text-muted)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
             >
               <Search className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">快速搜索文档或功能…</span>
+              <span className="hidden sm:inline">
+                {isAdmin ? '快速搜索文档或功能…' : '快速跳转功能…'}
+              </span>
               <kbd className="rounded border border-[var(--border-subtle)] bg-[var(--surface-card)] px-1.5 py-0.5 font-mono text-[10px]">
                 ⌘K
               </kbd>
@@ -308,7 +326,14 @@ export function AppShell({
                   className="pressable inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-canvas)] px-2.5 text-xs font-medium text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
                 >
                   <UserCircle2 className="h-3.5 w-3.5 text-[var(--brand)]" />
-                  <span className="hidden sm:inline">{username || 'admin'}</span>
+                  <span className="hidden sm:inline">
+                    {displayName?.trim() || username || 'admin'}
+                  </span>
+                  {!isAdmin ? (
+                    <span className="hidden rounded bg-sky-500/12 px-1.5 py-0.5 text-[10px] font-medium text-sky-700 dark:text-sky-300 md:inline">
+                      外部客服
+                    </span>
+                  ) : null}
                 </button>
                 <button
                   type="button"
@@ -331,7 +356,7 @@ export function AppShell({
         </main>
       </div>
 
-      <CommandPalette open={cmdOpen} onOpenChange={setCmdOpen} />
+      <CommandPalette open={cmdOpen} onOpenChange={setCmdOpen} role={role} />
     </div>
   );
 }

@@ -34,10 +34,11 @@ export function useTagsQuery() {
   });
 }
 
-export function useDocsQuery() {
+export function useDocsQuery(enabled = true) {
   return useQuery({
     queryKey: queryKeys.docs,
-    queryFn: () => companionApi.listDocs()
+    queryFn: () => companionApi.listDocs(),
+    enabled
   });
 }
 
