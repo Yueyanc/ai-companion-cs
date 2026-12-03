@@ -138,6 +138,22 @@ export function registerConversationRoutes(
     return { conversation: conv };
   });
 
+  app.post('/api/conversations/:id/compact', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    try {
+      const outcome = await deps.orchestrator.compactConversation(id, { force: true });
+      if (outcome.reason === 'not_found') {
+        return reply.code(404).send({ error: 'NOT_FOUND', message: '会话不存在' });
+      }
+      return outcome;
+    } catch (err) {
+      return reply.code(502).send({
+        error: 'COMPACTION_FAILED',
+        message: err instanceof Error ? err.message : '上下文压缩失败，请检查模型配置后重试'
+      });
+    }
+  });
+
   app.post('/api/messages/:messageId/promote-qa', async (request, reply) => {
     const { messageId } = request.params as { messageId: string };
     const parsed = PromoteReplyToQaInputSchema.safeParse(request.body ?? {});

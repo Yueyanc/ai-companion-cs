@@ -39,6 +39,10 @@ import {
 } from '@companion/protocol';
 import type { AgentTurnOutput, CompanionAgent, HandoffNotifier } from '../ai/companion-agent.js';
 import {
+  ConversationCompactor,
+  type CompactionOutcome
+} from '../ai/conversation-compactor.js';
+import {
   classifyDocsIntoFolders,
   isDocClassifierLlmConfigured,
   type DocClassificationInput
@@ -256,6 +260,8 @@ export class CompanionOrchestrator implements HandoffNotifier {
     summary: ''
   };
 
+  private readonly compactor: ConversationCompactor;
+
   constructor(
     private readonly knowledgeRepo: KnowledgeRepository,
     private readonly clientRepo: ClientRepository,
@@ -268,7 +274,18 @@ export class CompanionOrchestrator implements HandoffNotifier {
     private readonly getAgent: () => CompanionAgent,
     private readonly getDefaultOpenKfId: () => string,
     private readonly mediaStore?: MediaStore
-  ) {}
+  ) {
+    this.compactor = new ConversationCompactor(this.conversationRepo, () =>
+      this.qaDistiller.getLlmConfig()
+    );
+  }
+
+  async compactConversation(
+    conversationId: string,
+    options?: { force?: boolean }
+  ): Promise<CompactionOutcome> {
+    return this.compactor.compactConversation(conversationId, options);
+  }
 
   /**
    * Downloads image/video attachments referenced in Feishu group chat messages, stores them
@@ -2540,14 +2557,18 @@ export class CompanionOrchestrator implements HandoffNotifier {
       })}`;
     } catch (err) {
       const msg = err instanceof Error ? err.message : '飞书群历史回溯失败';
+      const batchHint =
+        this.chatBackfillStatus.totalBatches > 0
+          ? `（第 ${Math.min(this.chatBackfillStatus.processedBatches + 1, this.chatBackfillStatus.totalBatches)}/${this.chatBackfillStatus.totalBatches} 批）`
+          : '';
       await this.knowledgeRepo
-        .updateSourceSyncState(sourceId, { lastError: msg })
+        .updateSourceSyncState(sourceId, { lastError: `${batchHint}${msg}` })
         .catch(() => {});
       this.chatBackfillStatus.running = false;
       this.chatBackfillStatus.phase = 'failed';
       this.chatBackfillStatus.finishedAt = new Date().toISOString();
-      this.chatBackfillStatus.lastError = msg;
-      this.chatBackfillStatus.summary = `回溯失败：${msg}`;
+      this.chatBackfillStatus.lastError = `${batchHint}${msg}`;
+      this.chatBackfillStatus.summary = `回溯失败${batchHint}：${msg}`;
     }
   }
 
@@ -3078,7 +3099,7 @@ export class CompanionOrchestrator implements HandoffNotifier {
 
     let agentOutput: AgentTurnOutput;
     try {
-      const recentMessages = await this.conversationRepo.listMessages(conversation.id, 14);
+      const recentMessages = await this.conversationRepo.listMessages(conversation.id, 60);
       agentOutput = await this.getAgent().handleCustomerTurn({
         client,
         conversation,
@@ -3100,6 +3121,7 @@ export class CompanionOrchestrator implements HandoffNotifier {
       citations: agentOutput.citations,
       modelUsed: agentOutput.modelUsed
     });
+    this.compactor.scheduleAutoCompaction(conversation.id);
 
     if (params.deliverViaWeCom && this.wecomClient.isConfigured()) {
       const hasQuota = await this.clientRepo.consumeWeComWindowQuota(client.id);
@@ -3200,7 +3222,7 @@ export class CompanionOrchestrator implements HandoffNotifier {
       mediaStore: this.mediaStore
     });
 
-    const recentMessages = await this.conversationRepo.listMessages(conversation.id, 14);
+    const recentMessages = await this.conversationRepo.listMessages(conversation.id, 60);
     const stream = this.getAgent().streamCustomerTurn({
       client,
       conversation,
@@ -3219,6 +3241,7 @@ export class CompanionOrchestrator implements HandoffNotifier {
           citations: output.citations,
           modelUsed: output.modelUsed
         });
+        this.compactor.scheduleAutoCompaction(conversation.id);
       }
     });
 
@@ -3295,6 +3318,7 @@ export class CompanionOrchestrator implements HandoffNotifier {
       role: 'human_agent',
       content
     });
+    this.compactor.scheduleAutoCompaction(conv.id);
 
     if (this.wecomClient.isConfigured() && !conv.openKfId.startsWith('sim_')) {
       const hasQuota = await this.clientRepo.consumeWeComWindowQuota(conv.clientId);

@@ -398,6 +398,22 @@ const MIGRATIONS: readonly MigrationDef[] = [
           ADD COLUMN IF NOT EXISTS classification_reason TEXT NOT NULL DEFAULT '';
       `;
     }
+  },
+  {
+    version: 11,
+    name: 'conversations_rolling_summary',
+    buildSql() {
+      return `
+        ALTER TABLE conversations
+          ADD COLUMN IF NOT EXISTS rolling_summary TEXT NOT NULL DEFAULT '';
+        ALTER TABLE conversations
+          ADD COLUMN IF NOT EXISTS summarized_up_to_message_id TEXT;
+        ALTER TABLE conversations
+          ADD COLUMN IF NOT EXISTS summary_updated_at TIMESTAMPTZ;
+        ALTER TABLE conversations
+          ADD COLUMN IF NOT EXISTS compacted_message_count INTEGER NOT NULL DEFAULT 0;
+      `;
+    }
   }
 ];
 

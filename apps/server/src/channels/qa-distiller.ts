@@ -425,6 +425,57 @@ function pickLatestIso(dates: Array<string | null | undefined>): string | null {
   return bestIso;
 }
 
+const TRANSIENT_LLM_ERROR_RE =
+  /NATIVE_STREAM_RESET|Gateway recovery is exhausted|Generation ended without output|stream reset|empty response|ECONNRESET|ETIMEDOUT|ECONNREFUSED|socket hang up|fetch failed|overloaded|temporarily unavailable|bad gateway|gateway timeout|rate limit|too many requests/i;
+
+/**
+ * Detects transient upstream LLM / proxy gateway failures (including HTTP/2 stream resets
+ * that some gateways wrap inside HTTP 400 responses, which the AI SDK won't retry on its own).
+ */
+export function isTransientLlmGatewayError(err: unknown): boolean {
+  if (!err) return false;
+  const rec = err as {
+    statusCode?: number;
+    status?: number;
+    message?: string;
+    responseBody?: string;
+    cause?: unknown;
+  };
+  const status = rec.statusCode ?? rec.status;
+  if (
+    status === 408 ||
+    status === 429 ||
+    (typeof status === 'number' && status >= 500 && status <= 599)
+  ) {
+    return true;
+  }
+  const combinedText = [
+    err instanceof Error ? err.message : String(err),
+    typeof rec.responseBody === 'string' ? rec.responseBody : ''
+  ].join('\n');
+  if (TRANSIENT_LLM_ERROR_RE.test(combinedText)) return true;
+  if (rec.cause && rec.cause !== err) {
+    return isTransientLlmGatewayError(rec.cause);
+  }
+  return false;
+}
+
+export const qaDistillerRuntime = {
+  retryDelaysMs: [2500, 5500] as readonly number[],
+  async generateText(params: {
+    model: ReturnType<ReturnType<typeof createOpenAICompatible>>;
+    prompt: string;
+    temperature: number;
+  }): Promise<string> {
+    const res = await generateText({
+      model: params.model,
+      prompt: params.prompt,
+      temperature: params.temperature
+    });
+    return res.text;
+  }
+};
+
 /**
  * Autonomous AI Knowledge Curator for 「绘唐 · 漫像工坊」.
  * Extracts time-aware, provenance-linked, sanitized plain-text Q&As from internal Feishu chats,
@@ -463,6 +514,37 @@ export class QaDistiller {
       apiKey: this.llmCfg.apiKey
     });
     return provider(this.llmCfg.model);
+  }
+
+  private async callLlmWithRetry(prompt: string, temperature: number): Promise<string> {
+    const delays = qaDistillerRuntime.retryDelaysMs;
+    let lastErr: unknown;
+    for (let attempt = 0; attempt <= delays.length; attempt += 1) {
+      try {
+        const text = await qaDistillerRuntime.generateText({
+          model: this.getModel(),
+          prompt,
+          temperature
+        });
+        if (!text.trim() && attempt < delays.length) {
+          throw new Error('Generation ended without output (empty response)');
+        }
+        return text;
+      } catch (err) {
+        lastErr = err;
+        const canRetry = attempt < delays.length && isTransientLlmGatewayError(err);
+        if (!canRetry) throw err;
+        const waitMs = delays[attempt] ?? 2500;
+        console.warn(
+          `[QaDistiller] transient LLM gateway error on attempt ${attempt + 1}, retrying in ${waitMs}ms:`,
+          err instanceof Error ? err.message : String(err)
+        );
+        if (waitMs > 0) {
+          await new Promise(resolve => setTimeout(resolve, waitMs));
+        }
+      }
+    }
+    throw lastErr;
   }
 
   /**
@@ -527,6 +609,7 @@ export class QaDistiller {
     sourceLabel?: string;
     maxCandidates?: number;
     now?: Date;
+    _splitDepth?: number;
   }): Promise<ExtractedQaCandidate[]> {
     const nowMs = params.now ? params.now.getTime() : Date.now();
     const structuredMessages: SourceChatMessage[] =
@@ -593,13 +676,50 @@ export class QaDistiller {
       numberedTranscript.slice(-16_000)
     ].join('\n');
 
-    const res = await generateText({
-      model: this.getModel(),
-      prompt,
-      temperature: 0.15
-    });
+    let responseText: string;
+    try {
+      responseText = await this.callLlmWithRetry(prompt, 0.15);
+    } catch (err) {
+      const splitDepth = params._splitDepth ?? 0;
+      if (
+        isTransientLlmGatewayError(err) &&
+        structuredMessages.length >= 16 &&
+        splitDepth < 2
+      ) {
+        const mid = Math.ceil(structuredMessages.length / 2);
+        const overlap = Math.min(2, mid);
+        const leftMsgs = structuredMessages.slice(0, mid);
+        const rightMsgs = structuredMessages.slice(Math.max(0, mid - overlap));
+        console.warn(
+          `[QaDistiller] splitting failed batch (${structuredMessages.length} msgs -> ${leftMsgs.length} + ${rightMsgs.length}) after transient gateway error`
+        );
+        const left = await this.extractCandidatesFromTranscript({
+          ...params,
+          messages: leftMsgs,
+          transcript: undefined,
+          _splitDepth: splitDepth + 1
+        });
+        const right = await this.extractCandidatesFromTranscript({
+          ...params,
+          messages: rightMsgs,
+          transcript: undefined,
+          _splitDepth: splitDepth + 1
+        });
+        const seenQuestions = new Set<string>();
+        const merged: ExtractedQaCandidate[] = [];
+        for (const item of [...left, ...right]) {
+          const key = item.question.replace(/\s+/g, '').toLowerCase();
+          if (seenQuestions.has(key)) continue;
+          seenQuestions.add(key);
+          merged.push(item);
+          if (merged.length >= maxCandidates) break;
+        }
+        return merged;
+      }
+      throw err;
+    }
 
-    const parsed = extractJsonBlock<Array<Record<string, unknown>>>(res.text, 'array');
+    const parsed = extractJsonBlock<Array<Record<string, unknown>>>(responseText, 'array');
     if (!Array.isArray(parsed)) return [];
 
     const batchLatestSentAt = pickLatestIso(structuredMessages.map(m => m.sentAt));
@@ -783,13 +903,9 @@ export class QaDistiller {
       existingBlock
     ].join('\n');
 
-    const res = await generateText({
-      model: this.getModel(),
-      prompt,
-      temperature: 0.1
-    });
+    const responseText = await this.callLlmWithRetry(prompt, 0.1);
 
-    const parsed = extractJsonBlock<Record<string, unknown>>(res.text, 'object');
+    const parsed = extractJsonBlock<Record<string, unknown>>(responseText, 'object');
     const validIds = new Set(existingSimilar.map(e => e.entry.id));
 
     if (!parsed) {
@@ -868,13 +984,9 @@ export class QaDistiller {
       qaBlock
     ].join('\n');
 
-    const res = await generateText({
-      model: this.getModel(),
-      prompt,
-      temperature: 0.1
-    });
+    const responseText = await this.callLlmWithRetry(prompt, 0.1);
 
-    const parsed = extractJsonBlock<Array<Record<string, unknown>>>(res.text, 'array');
+    const parsed = extractJsonBlock<Array<Record<string, unknown>>>(responseText, 'array');
     if (!Array.isArray(parsed)) return [];
     const validIds = new Set(params.relatedQas.map(q => q.id));
 

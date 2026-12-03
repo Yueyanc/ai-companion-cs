@@ -537,6 +537,19 @@ export const companionApi = {
       body: '{}'
     });
   },
+  compactConversation(id: string): Promise<{
+    compacted: boolean;
+    reason: string;
+    compactedBatchCount: number;
+    keptRecentCount: number;
+    conversation: Conversation | null;
+    message?: string;
+  }> {
+    return req(`/api/conversations/${encodeURIComponent(id)}/compact`, {
+      method: 'POST',
+      body: '{}'
+    });
+  },
   async promoteMessageToQa(messageId: string, scopeTag = 'general'): Promise<QaEntry> {
     const data = await req<{ item: QaEntry }>(
       `/api/messages/${encodeURIComponent(messageId)}/promote-qa`,

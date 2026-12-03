@@ -207,6 +207,17 @@ export function ConversationsView() {
               </Button>
             </div>
 
+            {detail.conversation.rollingSummary ? (
+              <details className="border-b border-[var(--border-subtle)] bg-sky-500/5 px-4 py-2 text-xs">
+                <summary className="cursor-pointer select-none font-medium text-sky-700 dark:text-sky-300">
+                  早期对话滚动摘要（已压缩 {detail.conversation.compactedMessageCount} 条）
+                </summary>
+                <div className="mt-2 max-h-36 overflow-y-auto whitespace-pre-wrap leading-relaxed text-[var(--text-secondary)]">
+                  {detail.conversation.rollingSummary}
+                </div>
+              </details>
+            ) : null}
+
             <div className="flex-1 space-y-3 overflow-y-auto p-4">
               {detail.messages.map(msg => (
                 <div

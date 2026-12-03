@@ -5,6 +5,7 @@ import {
   Bot,
   Brain,
   Check,
+  History,
   Loader2,
   MessageSquare,
   Plus,
@@ -184,6 +185,23 @@ export function SimulatorView() {
       void qc.invalidateQueries({ queryKey: queryKeys.simulatorTester(vars.clientId) });
       void qc.invalidateQueries({ queryKey: queryKeys.simulatorTesters });
       toast.success('已移除该条记忆');
+    }
+  });
+
+  const compactConversationMutation = useMutation({
+    mutationFn: ({ conversationId }: { conversationId: string; clientId: string }) =>
+      companionApi.compactConversation(conversationId),
+    onSuccess: (res, vars) => {
+      void qc.invalidateQueries({ queryKey: queryKeys.simulatorTester(vars.clientId) });
+      void qc.invalidateQueries({ queryKey: queryKeys.simulatorTesters });
+      if (res.compacted) {
+        toast.success(`已压缩 ${res.compactedBatchCount} 条早期对话进滚动摘要`);
+      } else {
+        toast.info(res.message || '当前暂无需压缩');
+      }
+    },
+    onError: err => {
+      toast.error(err instanceof Error ? err.message : '压缩上下文失败');
     }
   });
 
@@ -512,6 +530,54 @@ export function SimulatorView() {
             <Skeleton className="h-28 w-full rounded-xl" />
           )}
         </section>
+
+        {activeConversation ? (
+          <section className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-card)] p-4 shadow-[var(--shadow-xs)] space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <History className="h-4 w-4 text-sky-500" />
+                <h3 className="text-xs font-semibold text-[var(--text-primary)]">
+                  会话滚动摘要
+                </h3>
+              </div>
+              <div className="flex items-center gap-1.5">
+                {activeConversation.compactedMessageCount > 0 ? (
+                  <span className="rounded-full bg-sky-500/12 px-2 py-0.5 text-[10.5px] font-semibold tabular-nums text-sky-700 dark:text-sky-300">
+                    已压 {activeConversation.compactedMessageCount} 条
+                  </span>
+                ) : null}
+                {activeMessages.length >= 8 && activeClient ? (
+                  <button
+                    type="button"
+                    disabled={compactConversationMutation.isPending}
+                    onClick={() =>
+                      compactConversationMutation.mutate({
+                        conversationId: activeConversation.id,
+                        clientId: activeClient.id
+                      })
+                    }
+                    className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--surface-canvas)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--brand-border)] hover:text-[var(--brand)] disabled:opacity-50"
+                  >
+                    {compactConversationMutation.isPending ? (
+                      <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                    ) : null}
+                    立即压缩
+                  </button>
+                ) : null}
+              </div>
+            </div>
+
+            {activeConversation.rollingSummary ? (
+              <div className="max-h-40 overflow-y-auto whitespace-pre-wrap rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-canvas)] p-2.5 text-[11.5px] leading-relaxed text-[var(--text-secondary)]">
+                {activeConversation.rollingSummary}
+              </div>
+            ) : (
+              <p className="text-[11.5px] leading-relaxed text-[var(--text-muted)]">
+                对话超过 26 条或 8K token 时会在后台自动滚动压缩早期内容，防止长对话遗忘。
+              </p>
+            )}
+          </section>
+        ) : null}
 
         <section className="flex min-h-[200px] flex-1 flex-col rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-card)] p-4 shadow-[var(--shadow-xs)] space-y-3">
           <div className="flex items-center justify-between">

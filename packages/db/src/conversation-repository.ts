@@ -21,6 +21,10 @@ interface ConversationRow {
   mode: ConversationMode;
   handoff_reason: string | null;
   servicer_user_id: string | null;
+  rolling_summary?: string | null;
+  summarized_up_to_message_id?: string | null;
+  summary_updated_at?: string | Date | null;
+  compacted_message_count?: number | string | null;
   last_message_preview: string;
   last_message_at: string | Date;
   created_at: string | Date;
@@ -61,6 +65,10 @@ export class ConversationRepository {
       mode: row.mode,
       handoffReason: row.handoff_reason,
       servicerUserId: row.servicer_user_id,
+      rollingSummary: row.rolling_summary ?? '',
+      summarizedUpToMessageId: row.summarized_up_to_message_id ?? null,
+      summaryUpdatedAt: row.summary_updated_at ? toIso(row.summary_updated_at) : null,
+      compactedMessageCount: Number(row.compacted_message_count ?? 0),
       lastMessagePreview: row.last_message_preview,
       lastMessageAt: toIso(row.last_message_at),
       createdAt: toIso(row.created_at),
@@ -170,10 +178,40 @@ export class ConversationRepository {
        SET mode = 'ai_active',
            handoff_reason = NULL,
            servicer_user_id = NULL,
+           rolling_summary = '',
+           summarized_up_to_message_id = NULL,
+           summary_updated_at = NULL,
+           compacted_message_count = 0,
            last_message_preview = '',
            updated_at = NOW()
        WHERE id = $1`,
       [conversationId]
+    );
+    return this.getConversationById(conversationId);
+  }
+
+  async updateRollingSummary(
+    conversationId: string,
+    params: {
+      rollingSummary: string;
+      summarizedUpToMessageId: string | null;
+      compactedMessageCount: number;
+    }
+  ): Promise<Conversation | null> {
+    await this.db.query(
+      `UPDATE conversations
+       SET rolling_summary = $2,
+           summarized_up_to_message_id = $3,
+           compacted_message_count = $4,
+           summary_updated_at = NOW(),
+           updated_at = NOW()
+       WHERE id = $1`,
+      [
+        conversationId,
+        params.rollingSummary,
+        params.summarizedUpToMessageId,
+        Math.max(0, Math.floor(params.compactedMessageCount))
+      ]
     );
     return this.getConversationById(conversationId);
   }
@@ -287,14 +325,116 @@ export class ConversationRepository {
 
   async listMessages(conversationId: string, limit = 50): Promise<ConversationMessage[]> {
     const res = await this.db.query<MessageRow>(
-      `SELECT * FROM (
-         SELECT * FROM messages
-         WHERE conversation_id = $1
-         ORDER BY created_at DESC
-         LIMIT $2
-       ) sub
-       ORDER BY created_at ASC`,
+      `SELECT * FROM messages
+       WHERE conversation_id = $1
+       ORDER BY created_at DESC, ctid DESC
+       LIMIT $2`,
       [conversationId, limit]
+    );
+    return res.rows.reverse().map(r => this.mapMessage(r));
+  }
+
+  /**
+   * Lists the latest N messages in strict chronological insertion order (newest-N reversed),
+   * immune to same-millisecond timestamp ties.
+   */
+  async listRecentMessagesChronological(
+    conversationId: string,
+    limit = 200
+  ): Promise<ConversationMessage[]> {
+    const capped = Math.min(Math.max(limit, 1), 500);
+    const res = await this.db.query<MessageRow>(
+      `SELECT * FROM messages
+       WHERE conversation_id = $1
+       ORDER BY created_at DESC, ctid DESC
+       LIMIT $2`,
+      [conversationId, capped]
+    );
+    return res.rows.reverse().map(r => this.mapMessage(r));
+  }
+
+  /**
+   * Searches historical conversation messages strictly scoped to a single client
+   * (enforcing tenant/learner privacy isolation) for on-demand transcript recall.
+   */
+  async searchClientMessages(params: {
+    clientId: string;
+    query?: string;
+    role?: 'customer' | 'assistant' | 'human_agent';
+    limit?: number;
+    excludeMessageIds?: string[];
+  }): Promise<ConversationMessage[]> {
+    const limit = Math.min(Math.max(params.limit ?? 8, 1), 20);
+    const queryValues: unknown[] = [params.clientId];
+    const conditions: string[] = [
+      'conv.client_id = $1',
+      "m.role IN ('customer', 'assistant', 'human_agent')"
+    ];
+
+    if (params.role) {
+      queryValues.push(params.role);
+      conditions.push(`m.role = $${queryValues.length}`);
+    }
+
+    const excludeIds = (params.excludeMessageIds ?? []).filter(Boolean);
+    if (excludeIds.length > 0) {
+      queryValues.push(excludeIds);
+      conditions.push(`NOT (m.id = ANY($${queryValues.length}::text[]))`);
+    }
+
+    const rawQuery = (params.query ?? '').trim();
+    if (rawQuery) {
+      const tokens = Array.from(
+        new Set(
+          rawQuery
+            .split(/[\s,，。！？、；;:/|]+/)
+            .map(t => t.trim())
+            .filter(t => t.length >= 1)
+        )
+      ).slice(0, 6);
+
+      if (tokens.length > 0) {
+        const tokenClauses: string[] = [];
+        for (const tok of tokens) {
+          const escaped = tok.replace(/[\\%_]/g, ch => `\\${ch}`);
+          queryValues.push(`%${escaped}%`);
+          const idx = queryValues.length;
+          tokenClauses.push(`(m.content ILIKE $${idx} ESCAPE '\\' OR m.attachments_json ILIKE $${idx} ESCAPE '\\')`);
+        }
+        // First try matching ALL tokens (high precision)
+        const strictSql = `
+          SELECT m.* FROM messages m
+          JOIN conversations conv ON conv.id = m.conversation_id
+          WHERE ${conditions.join(' AND ')} AND (${tokenClauses.join(' AND ')})
+          ORDER BY m.created_at DESC, m.ctid DESC
+          LIMIT $${queryValues.length + 1}
+        `;
+        const strictRes = await this.db.query<MessageRow>(strictSql, [...queryValues, limit]);
+        if (strictRes.rows.length > 0 || tokens.length === 1) {
+          return strictRes.rows.map(r => this.mapMessage(r));
+        }
+
+        // Fallback to ANY token match when multi-word query is too strict
+        const relaxedSql = `
+          SELECT m.* FROM messages m
+          JOIN conversations conv ON conv.id = m.conversation_id
+          WHERE ${conditions.join(' AND ')} AND (${tokenClauses.join(' OR ')})
+          ORDER BY m.created_at DESC, m.ctid DESC
+          LIMIT $${queryValues.length + 1}
+        `;
+        const relaxedRes = await this.db.query<MessageRow>(relaxedSql, [...queryValues, limit]);
+        return relaxedRes.rows.map(r => this.mapMessage(r));
+      }
+    }
+
+    queryValues.push(limit);
+    const res = await this.db.query<MessageRow>(
+      `SELECT m.* FROM messages m
+       JOIN conversations conv ON conv.id = m.conversation_id
+       WHERE ${conditions.join(' AND ')}
+       ORDER BY m.created_at DESC, m.ctid DESC
+       LIMIT $${queryValues.length}`,
+      queryValues
     );
     return res.rows.map(r => this.mapMessage(r));
   }

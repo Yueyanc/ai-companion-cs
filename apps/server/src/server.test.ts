@@ -1,5 +1,8 @@
+import { ClientRepository, ConversationRepository } from '@companion/db';
 import { encrypt, getSignature } from '@wecom/crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { CompanionAgent } from './ai/companion-agent.js';
+import { conversationCompactorRuntime } from './ai/conversation-compactor.js';
 import { docClassifierRuntime } from './ai/doc-folder-classifier.js';
 import {
   extractRerankItems,
@@ -2409,6 +2412,155 @@ describe('@companion/server end-to-end flows', () => {
       expect(docsAfter2.get('doc_auto_manual_arch')?.archived).toBe(true);
     } finally {
       llmSpy.mockRestore();
+    }
+  });
+
+  it('supports rolling conversation compaction, isolated historical transcript recall, and summary reset on history clear', async () => {
+    const rt = await createCompanionServer({
+      config: makeTestConfig({
+        llm: {
+          baseUrl: 'https://mock-llm.local/v1',
+          apiKey: 'mock-key',
+          model: 'mock-chat'
+        }
+      })
+    });
+    runtimes.push(rt);
+
+    const compactSpy = vi
+      .spyOn(conversationCompactorRuntime, 'generateSummaryText')
+      .mockResolvedValue(
+        [
+          '【学员当前进展与目标】主推 CapCut 美区拉新，已在 TikTok 发完第 1 条测试视频。',
+          '【已排查/已处理事项】已排查过报错 ERR_CAPCUT_8842，确认需要切换美区节点重新绑定。',
+          '【未解决卡点与下一步约定】今晚提交首单回填截图后复盘。',
+          '【关键细节与原话约束】原始报错码 ERR_CAPCUT_8842，账号 UID 暂未回填。'
+        ].join('\n')
+      );
+
+    try {
+      const testerARes = await rt.app.inject({
+        method: 'POST',
+        url: '/api/simulator/testers',
+        payload: { nickname: '学员甲', tier: 'personal', allowedScopes: ['*'] }
+      });
+      expect(testerARes.statusCode).toBe(201);
+      const testerA = (
+        testerARes.json() as {
+          tester: { client: { id: string }; conversation: { id: string } };
+        }
+      ).tester;
+
+      const testerBRes = await rt.app.inject({
+        method: 'POST',
+        url: '/api/simulator/testers',
+        payload: { nickname: '学员乙', tier: 'personal', allowedScopes: ['*'] }
+      });
+      expect(testerBRes.statusCode).toBe(201);
+      const testerB = (
+        testerBRes.json() as {
+          tester: { client: { id: string }; conversation: { id: string } };
+        }
+      ).tester;
+
+      const conversationRepo = new ConversationRepository(rt.db);
+      const clientRepo = new ClientRepository(rt.db);
+
+      // Seed 12 messages for Client A (6 turns) and 1 private message for Client B
+      for (let i = 1; i <= 12; i += 1) {
+        await conversationRepo.appendMessage({
+          conversationId: testerA.conversation.id,
+          role: i % 2 === 1 ? 'customer' : 'assistant',
+          content:
+            i === 1
+              ? '老师我报备 CapCut 弹报错 ERR_CAPCUT_8842 怎么处理？'
+              : `第 ${i} 条陪跑沟通记录`
+        });
+      }
+      await conversationRepo.appendMessage({
+        conversationId: testerB.conversation.id,
+        role: 'customer',
+        content: '这是学员乙的隐私信息 SECRET_CLIENT_B_999'
+      });
+
+      // 1. Trigger manual rolling compaction via API
+      const compactRes = await rt.app.inject({
+        method: 'POST',
+        url: `/api/conversations/${testerA.conversation.id}/compact`
+      });
+      expect(compactRes.statusCode).toBe(200);
+      const outcome = compactRes.json() as {
+        compacted: boolean;
+        reason: string;
+        compactedBatchCount: number;
+        keptRecentCount: number;
+        conversation: {
+          rollingSummary: string;
+          summarizedUpToMessageId: string | null;
+          compactedMessageCount: number;
+        };
+      };
+      expect(outcome.compacted).toBe(true);
+      expect(outcome.reason).toBe('compacted');
+      expect(outcome.compactedBatchCount).toBe(6);
+      expect(outcome.keptRecentCount).toBe(6);
+      expect(outcome.conversation.rollingSummary).toContain('ERR_CAPCUT_8842');
+      expect(outcome.conversation.summarizedUpToMessageId).toBeTruthy();
+      expect(outcome.conversation.compactedMessageCount).toBe(6);
+
+      // 2. Verify buildSystemPrompt injects the rolling summary section
+      const clientA = (await clientRepo.getById(testerA.client.id))!;
+      const dummyAgent = new CompanionAgent(
+        { baseUrl: 'https://mock-llm.local/v1', apiKey: 'mock-key', model: 'mock-chat' },
+        null as never,
+        clientRepo,
+        conversationRepo,
+        null as never,
+        null as never
+      );
+      const promptWithSummary = dummyAgent.buildSystemPrompt(
+        clientA,
+        [],
+        outcome.conversation.rollingSummary
+      );
+      expect(promptWithSummary).toContain('【本会话早期对话摘要');
+      expect(promptWithSummary).toContain('ERR_CAPCUT_8842');
+      expect(promptWithSummary).toContain('search_conversation_history');
+
+      // 3. On-demand historical transcript recall finds compacted early message & enforces strict client isolation
+      const recallA = await conversationRepo.searchClientMessages({
+        clientId: testerA.client.id,
+        query: 'ERR_CAPCUT_8842'
+      });
+      expect(recallA).toHaveLength(1);
+      expect(recallA[0]?.content).toContain('ERR_CAPCUT_8842');
+
+      const crossClientLeak = await conversationRepo.searchClientMessages({
+        clientId: testerA.client.id,
+        query: 'SECRET_CLIENT_B_999'
+      });
+      expect(crossClientLeak).toHaveLength(0);
+
+      // 4. Clearing simulator history resets rolling summary & compacted count cleanly
+      const clearRes = await rt.app.inject({
+        method: 'POST',
+        url: `/api/simulator/testers/${testerA.client.id}/clear`
+      });
+      expect(clearRes.statusCode).toBe(200);
+      const cleared = clearRes.json() as {
+        ok: boolean;
+        conversation: {
+          rollingSummary: string;
+          summarizedUpToMessageId: string | null;
+          compactedMessageCount: number;
+        };
+      };
+      expect(cleared.ok).toBe(true);
+      expect(cleared.conversation.rollingSummary).toBe('');
+      expect(cleared.conversation.summarizedUpToMessageId).toBeNull();
+      expect(cleared.conversation.compactedMessageCount).toBe(0);
+    } finally {
+      compactSpy.mockRestore();
     }
   });
 });

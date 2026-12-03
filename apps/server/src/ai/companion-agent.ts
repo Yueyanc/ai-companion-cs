@@ -34,6 +34,11 @@ import {
   type MediaStore,
   type StoredMediaEntry
 } from '../services/media-store.js';
+import {
+  pruneHistoricalText,
+  pruneStepMessages,
+  selectHotWindowMessages
+} from './conversation-context.js';
 import { extractChunkMediaRefs } from './doc-multimodal-embedder.js';
 import type { EmbeddingAndRerankClient } from './embedding-rerank.js';
 import {
@@ -247,7 +252,8 @@ export class CompanionAgent {
       params.recentMessages,
       userMessage,
       attachments,
-      steeringSession?.videoMap
+      steeringSession?.videoMap,
+      conversation.summarizedUpToMessageId
     );
     const provider = createMultimodalOpenAICompatible({
       name: 'companion-llm',
@@ -260,7 +266,11 @@ export class CompanionAgent {
       middleware: extractReasoningMiddleware({ tagName: 'think' })
     });
 
-    const systemPrompt = this.buildSystemPrompt(client, activeMemories);
+    const systemPrompt = this.buildSystemPrompt(
+      client,
+      activeMemories,
+      conversation.rollingSummary
+    );
     const tools = this.buildAgentTools({
       client,
       conversation,
@@ -276,6 +286,9 @@ export class CompanionAgent {
       messages: history,
       tools,
       stopWhen: stepCountIs(10),
+      prepareStep: ({ stepNumber, messages }) => ({
+        messages: pruneStepMessages(messages, { stepNumber })
+      }),
       temperature: 0.4,
       ...(steeringSession ? { experimental_steering: steeringSession.steering } : {})
     });
@@ -409,13 +422,14 @@ export class CompanionAgent {
           return;
         }
 
-        // 3. Real LLM multi-step SSE streaming (supports native reasoning_content + <think> tags + image/video multimodal + real-time steering)
+        // 3. Real LLM multi-step SSE streaming (supports native reasoning_content + <think> tags + image/video multimodal + real-time steering + T3-style step pruning)
         const activeMemories = await this.clientRepo.listActiveMemories(client.id, 25);
         const { history, videoMap } = await this.buildHistoryMessages(
           params.recentMessages,
           userMessage,
           attachments,
-          steeringSession?.videoMap
+          steeringSession?.videoMap,
+          conversation.summarizedUpToMessageId
         );
         const provider = createMultimodalOpenAICompatible({
           name: 'companion-llm',
@@ -428,7 +442,11 @@ export class CompanionAgent {
           middleware: extractReasoningMiddleware({ tagName: 'think' })
         });
 
-        const systemPrompt = this.buildSystemPrompt(client, activeMemories);
+        const systemPrompt = this.buildSystemPrompt(
+          client,
+          activeMemories,
+          conversation.rollingSummary
+        );
         const tools = this.buildAgentTools({
           client,
           conversation,
@@ -447,6 +465,9 @@ export class CompanionAgent {
           messages: history,
           tools,
           stopWhen: stepCountIs(10),
+          prepareStep: ({ stepNumber, messages }) => ({
+            messages: pruneStepMessages(messages, { stepNumber })
+          }),
           temperature: 0.4,
           abortSignal: params.abortSignal,
           ...(steeringSession ? { experimental_steering: steeringSession.steering } : {}),
@@ -567,34 +588,32 @@ export class CompanionAgent {
     recentMessages: ConversationMessage[],
     userMessage: string,
     currentAttachments: MessageAttachment[] = [],
-    sharedVideoMap?: Map<string, MultimodalVideoPayload>
+    sharedVideoMap?: Map<string, MultimodalVideoPayload>,
+    summarizedUpToMessageId?: string | null
   ): Promise<{ history: ModelMessage[]; videoMap: Map<string, MultimodalVideoPayload> }> {
-    const filtered = recentMessages
-      .filter(m => m.role === 'customer' || m.role === 'assistant' || m.role === 'human_agent')
-      .slice(-12);
-
-    // Keep full image/video payloads for the latest 3 customer messages containing media to save bandwidth
-    const mediaMsgIndices = filtered
-      .map((m, idx) => (m.role === 'customer' && m.attachments.length > 0 ? idx : -1))
-      .filter(idx => idx >= 0);
-    const keepFullMediaSet = new Set(mediaMsgIndices.slice(-3));
+    const selection = selectHotWindowMessages(recentMessages, {
+      summarizedUpToMessageId: summarizedUpToMessageId ?? null
+    });
+    const filtered = selection.messages;
     const videoMap = sharedVideoMap ?? new Map<string, MultimodalVideoPayload>();
 
     const history: ModelMessage[] = [];
     for (let idx = 0; idx < filtered.length; idx += 1) {
       const m = filtered[idx]!;
+      const idxFromEnd = filtered.length - 1 - idx;
+      const prunedContent = pruneHistoricalText(m.content, idxFromEnd);
       if (m.role === 'customer') {
         history.push(
           await buildMultimodalUserMessage({
-            text: m.content,
+            text: prunedContent,
             attachments: m.attachments,
-            includeFullMedia: keepFullMediaSet.has(idx),
+            includeFullMedia: selection.keepFullMediaIndices.has(idx),
             mediaStore: this.mediaStore,
             videoMap
           })
         );
       } else {
-        history.push({ role: 'assistant', content: m.content });
+        history.push({ role: 'assistant', content: prunedContent });
       }
     }
 
@@ -1014,6 +1033,58 @@ export class CompanionAgent {
           )
       }),
 
+      search_conversation_history: tool({
+        description:
+          '按关键词或时间倒序检索当前学员的历史聊天原话（含已压缩进滚动摘要的更早期对话、历史报错文案、链接和图片/视频发送记录）。当学员提到“之前说过”“前几天发过”“上面那个链接/报错/方案”而最近消息和摘要未包含完整原话时调用。仅检索当前学员自己的记录，严格隐私隔离。',
+        inputSchema: z.object({
+          query: z
+            .string()
+            .max(120)
+            .optional()
+            .describe('关键词（如项目名、报错词、链接片段、账号名）；留空则按时间倒序浏览历史记录'),
+          role: z
+            .enum(['all', 'customer', 'assistant', 'human_agent'])
+            .optional()
+            .describe('限定发言角色，默认 all'),
+          limit: z.number().int().min(1).max(15).optional().describe('返回条数，默认 8')
+        }),
+        execute: async ({ query, role, limit }) =>
+          recordTrace(
+            'search_conversation_history',
+            { query: query ?? '', role: role ?? 'all', limit: limit ?? 8 },
+            async () => {
+              const matched = await this.conversationRepo.searchClientMessages({
+                clientId: client.id,
+                query,
+                role: role && role !== 'all' ? role : undefined,
+                limit: limit ?? 8
+              });
+              return {
+                totalMatched: matched.length,
+                hits: matched.map(m => ({
+                  messageId: m.id,
+                  role:
+                    m.role === 'customer'
+                      ? '学员'
+                      : m.role === 'human_agent'
+                        ? '人工运营'
+                        : '陪跑老师',
+                  createdAt: m.createdAt,
+                  content: m.content.slice(0, 800),
+                  attachments: m.attachments.map(a => ({
+                    kind: a.kind,
+                    filename: a.filename
+                  }))
+                }))
+              };
+            },
+            res =>
+              res.totalMatched > 0
+                ? `回溯命中 ${res.totalMatched} 条历史聊天记录`
+                : '未检索到匹配的历史聊天原话'
+          )
+      }),
+
       update_client_memory: tool({
         description:
           '当客户透露了新的关键背景（行业/赛道、账号现状、陪跑进展、最新卡点、核心数据或行动承诺）时，更新该客户的长期记忆档案。',
@@ -1182,7 +1253,8 @@ export class CompanionAgent {
 
   buildSystemPrompt(
     client: Client,
-    memories: Array<{ id: string; category: string; fact: string }>
+    memories: Array<{ id: string; category: string; fact: string }>,
+    rollingSummary = ''
   ): string {
     const memoryBlock =
       memories.length > 0
@@ -1208,7 +1280,7 @@ export class CompanionAgent {
       '',
       '【业务与工具原则】',
       '1. 先查再答，绝不瞎编：涉及项目单价、报备开白流程、发视频教程、违规词、回填与结算规则时，先调 search_qa，不够再调 search_docs；若某篇教程很关键，调 read_full_doc 看全文后再用通俗易懂的普通文本详细讲清楚，绝不直接照搬文档里的 Markdown 符号。特别注意：如果 search_docs 或 read_full_doc 返回的 SOP 正文里包含内嵌图片、画板或视频（如 ![文档图片](/api/media/feishu/...) 或 mediaRefs），且纯文字里没有直接覆盖学员的具体问题/细节（尤其是流程图、截图里的高亮问答、注意事项、按钮步骤），必须立刻调用 inspect_doc_media 识别对应图片或视频里的完整内容后再回答，严禁略过配图只靠周围文字猜测！',
-      '2. 顺手沉淀档案与跟进：学员说出主推项目、发布平台（抖音/小红书/TikTok/快手等）、当前卡点或出单进度时，调 update_client_memory 记下来；约定交作业或复盘时间时调 schedule_followup。',
+      '2. 顺手沉淀档案、跟进与历史回溯：学员说出主推项目、发布平台（抖音/小红书/TikTok/快手等）、当前卡点或出单进度时，调 update_client_memory 记下来；约定交作业或复盘时间时调 schedule_followup；若学员提及更早期对话里的具体链接、报错、账号或你以前给过的方案而近期窗口和摘要里信息不全，主动调 search_conversation_history 回溯原话再回答。',
       `3. 严格边界，查单/财务/客诉立刻转交同事：遇到客户要求找人工/负责人，或涉及具体漏单核查、审核驳回申诉、结算金额异议、提现异常、退款/投诉、情绪激动${extraKeywords.length > 0 ? `，或提及以下敏感词（${extraKeywords.join(' / ')}）` : ''}，或查完资料仍无确切依据时，立即调用 handoff_to_human，绝不编造补款或承诺保底收益。调用后像真人同事内部转单一样自然回复（如“这块后台明细我这边查不到，我让负责核单的同事直接来帮你查一下，稍等哈”），不要说“已为您转接人工客服”。`,
       '4. 绝对隐私隔离：绝不提及任何其他学员的收益数据或公司内部未公开运营信息。',
       '5. 看图诊断：学员经常直接发报备页面、报错提示、账号数据或视频封面截图，请仔细识别图里的文字、状态和报错信息，结合工具查到的规则直接告诉对方哪里填错了或下一步点哪里。'
@@ -1227,6 +1299,16 @@ export class CompanionAgent {
       '已记录背景：',
       memoryBlock
     );
+
+    const trimmedSummary = rollingSummary.trim();
+    if (trimmedSummary) {
+      lines.push(
+        '',
+        '【本会话早期对话摘要（已自动压缩，更近的对话在下方消息记录中）】',
+        trimmedSummary,
+        '（若学员提及上述摘要未涵盖的早期原话、链接、报错或截图细节，请调用 search_conversation_history 检索完整聊天记录。）'
+      );
+    }
 
     return lines.join('\n');
   }

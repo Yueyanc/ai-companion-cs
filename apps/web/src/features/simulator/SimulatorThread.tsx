@@ -40,6 +40,7 @@ import {
   Eye,
   FileText,
   Film,
+  History,
   ImagePlus,
   KeyRound,
   Loader2,
@@ -399,6 +400,11 @@ const TOOL_META: Record<
     label: '识别文档图片/视频',
     runningLabel: '正在看图识别 SOP 内容…',
     icon: Eye
+  },
+  search_conversation_history: {
+    label: '回溯历史聊天记录',
+    runningLabel: '正在检索历史聊天记录…',
+    icon: History
   },
   update_client_memory: {
     label: '更新学员长期记忆',
