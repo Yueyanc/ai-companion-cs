@@ -307,6 +307,183 @@ function pickPaletteColor(name: string): KnowledgeTagColor {
   return TAG_PALETTE[hash % TAG_PALETTE.length]!;
 }
 
+const EXPLICIT_FAQ_Q_RE = /^(?:Q\s*\d+|问\s*\d*)\s*[:：.、)）\s]+\S/i;
+const EXPLICIT_FAQ_A_RE = /^(?:A\s*\d*|答)\s*[:：]/i;
+const NUMBERED_FAQ_RE =
+  /^(\d{1,2})\s*(?:[.、)）]\s*\S|(?=[\u4e00-\u9fff]{2,}.*[?？]$))/u;
+const FAQ_HEADING_HINT_RE = /faq|常见问题|答疑|问答|q&a|o&a/i;
+
+function stripOuterMarkdownEmphasis(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^(?:\*\*|__)+/, '')
+    .replace(/(?:\*\*|__)+$/, '')
+    .trim();
+}
+
+function buildFaqItemTitle(openingLine: string): string {
+  const plain = stripOuterMarkdownEmphasis(openingLine).replace(/\s+/g, ' ').trim();
+  // If a single line contains both question and inline answer ("1.邀请码是多少？ HT0000"), keep the question part for breadcrumb
+  const inlineQ = plain.match(/^(.{2,70}?[?？])\s+\S/);
+  const candidate = inlineQ?.[1] ?? plain;
+  return candidate.length > 60 ? `${candidate.slice(0, 60).trim()}…` : candidate;
+}
+
+/**
+ * Splits flat FAQ / Q&A sections (either `Q1：... / A：...` or numbered flat FAQ lists like `1.xxx?`)
+ * into individual question-answer items so each FAQ gets its own undiluted embedding and a question
+ * is never separated from its answer across chunk boundaries.
+ *
+ * Intentionally avoids splitting normal numbered SOP step lists (which lack question markers).
+ */
+function splitFaqSectionIntoItems(
+  sectionHeadingPath: string,
+  body: string
+): Array<{ headingPath: string; body: string }> | null {
+  const lines = body.split('\n');
+  const nonEmptyPlains = lines
+    .map(l => stripOuterMarkdownEmphasis(l))
+    .filter(Boolean);
+  if (nonEmptyPlains.length < 4) return null;
+
+  const explicitQCount = nonEmptyPlains.filter(
+    p => EXPLICIT_FAQ_Q_RE.test(p) && !EXPLICIT_FAQ_A_RE.test(p)
+  ).length;
+
+  type DraftItem = {
+    headingPath: string;
+    lines: string[];
+    hasAnswer: boolean;
+  };
+
+  const items: DraftItem[] = [];
+  const preamble: string[] = [];
+  let current: DraftItem | null = null;
+
+  const pushCurrent = () => {
+    if (!current) return;
+    const text = current.lines.join('\n').trim();
+    if (text) {
+      items.push({ ...current, lines: [text] });
+    }
+    current = null;
+  };
+
+  if (explicitQCount >= 2) {
+    // Explicit Q1:/问: mode — never split on numbered sub-steps inside A: answers
+    for (const line of lines) {
+      const plain = stripOuterMarkdownEmphasis(line);
+      if (!plain) {
+        if (current) current.lines.push('');
+        continue;
+      }
+      if (EXPLICIT_FAQ_Q_RE.test(plain) && !EXPLICIT_FAQ_A_RE.test(plain)) {
+        pushCurrent();
+        const title = buildFaqItemTitle(plain);
+        current = {
+          headingPath: `${sectionHeadingPath} > ${title}`,
+          lines: [line],
+          hasAnswer: /[?？]\s*\S{2,}/.test(plain) && !/[?？]$/.test(plain)
+        };
+      } else if (current) {
+        current.lines.push(line);
+        current.hasAnswer = true;
+      } else {
+        preamble.push(line);
+      }
+    }
+    pushCurrent();
+  } else {
+    // Flat / numbered FAQ mode: require real question lines so normal numbered step lists stay intact
+    const questionMarkLines = nonEmptyPlains.filter(
+      p => /[?？]$/.test(p) && p.length <= 90 && !EXPLICIT_FAQ_A_RE.test(p)
+    ).length;
+    const numberedLines = nonEmptyPlains.filter(p => NUMBERED_FAQ_RE.test(p)).length;
+    const hasFaqHint = FAQ_HEADING_HINT_RE.test(sectionHeadingPath);
+
+    const looksLikeFlatFaq =
+      questionMarkLines >= 2 &&
+      (hasFaqHint || numberedLines >= 2) &&
+      questionMarkLines + numberedLines >= 3;
+    if (!looksLikeFlatFaq) return null;
+
+    let lastNum = 0;
+    let prevEndedWithColon = false;
+
+    for (const line of lines) {
+      const plain = stripOuterMarkdownEmphasis(line);
+      if (!plain) {
+        if (current) current.lines.push('');
+        continue;
+      }
+
+      const isQuestionLine =
+        /[?？]$/.test(plain) && plain.length <= 90 && !EXPLICIT_FAQ_A_RE.test(plain);
+      const hasInlineAnswer = /[?？]\s*\S{2,}/.test(plain) && !/[?？]$/.test(plain);
+      const numMatch = plain.match(NUMBERED_FAQ_RE);
+      const numVal = numMatch?.[1] ? Number(numMatch[1]) : null;
+      const isNewNumberedHeader =
+        numVal !== null &&
+        !prevEndedWithColon &&
+        (isQuestionLine ||
+          hasInlineAnswer ||
+          (plain.length <= 60 && (numVal > lastNum || lastNum === 0)));
+
+      if (!current) {
+        if (isQuestionLine || hasInlineAnswer || numVal !== null) {
+          const title = buildFaqItemTitle(plain);
+          current = {
+            headingPath: `${sectionHeadingPath} > ${title}`,
+            lines: [line],
+            hasAnswer: hasInlineAnswer
+          };
+          if (numVal !== null) lastNum = numVal;
+        } else {
+          preamble.push(line);
+        }
+      } else if (!current.hasAnswer) {
+        // Current question has no answer yet: attach non-question lines (including mis-numbered
+        // answers like "项目收益什么时候结算?\n\n6.不同的项目结算周期不同...") as its answer.
+        if (isQuestionLine && !isNewNumberedHeader) {
+          // Two consecutive questions without answer — keep together only if short, else treat as answer
+          current.lines.push(line);
+          current.hasAnswer = true;
+        } else {
+          current.lines.push(line);
+          current.hasAnswer = true;
+          if (numVal !== null && numVal > lastNum) lastNum = numVal;
+        }
+      } else if (isQuestionLine || isNewNumberedHeader) {
+        pushCurrent();
+        const title = buildFaqItemTitle(plain);
+        current = {
+          headingPath: `${sectionHeadingPath} > ${title}`,
+          lines: [line],
+          hasAnswer: hasInlineAnswer
+        };
+        if (numVal !== null) lastNum = numVal;
+      } else {
+        current.lines.push(line);
+      }
+
+      prevEndedWithColon = /[:：]$/.test(plain);
+    }
+    pushCurrent();
+  }
+
+  if (items.length < 2) return null;
+
+  const out: Array<{ headingPath: string; body: string }> = [];
+  const preambleText = preamble.join('\n').trim();
+  if (preambleText.length >= 12) {
+    out.push({ headingPath: sectionHeadingPath, body: preambleText });
+  }
+  for (const item of items) {
+    out.push({ headingPath: item.headingPath, body: item.lines.join('\n').trim() });
+  }
+  return out;
+}
+
 export function chunkMarkdownWithBreadcrumbs(
   docTitle: string,
   markdown: string,
@@ -342,9 +519,21 @@ export function chunkMarkdownWithBreadcrumbs(
     sections.push({ headingPath: currentPath, lines: currentLines });
   }
 
-  const chunks: ChunkSpec[] = [];
+  const expandedSections: Array<{ headingPath: string; body: string }> = [];
   for (const section of sections) {
     const body = section.lines.join('\n').trim();
+    if (!body) continue;
+    const faqItems = splitFaqSectionIntoItems(section.headingPath, body);
+    if (faqItems) {
+      expandedSections.push(...faqItems);
+    } else {
+      expandedSections.push({ headingPath: section.headingPath, body });
+    }
+  }
+
+  const chunks: ChunkSpec[] = [];
+  for (const section of expandedSections) {
+    const body = section.body;
     if (!body) continue;
 
     if (body.length <= maxChunkChars) {
@@ -393,6 +582,18 @@ export function chunkMarkdownWithBreadcrumbs(
   return chunks;
 }
 
+function escapeSqlLikePattern(raw: string): string {
+  return raw.replace(/[\\%_]/g, ch => `\\${ch}`);
+}
+
+function normalizeExactQueryPhrase(query: string): string {
+  return query
+    .trim()
+    .replace(/^[？?!！。.,，、：:;；\s]+|[？?!！。.,，、：:;；\s]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 function extractQueryTerms(query: string): string[] {
   const cleaned = query
     .replace(/[^\p{L}\p{N}\s]+/gu, ' ')
@@ -411,6 +612,189 @@ function extractQueryTerms(query: string): string[] {
     }
   }
   return [...tokens].slice(0, 8);
+}
+
+export type ProjectStatusHint =
+  | 'active'
+  | 'active_no_pause_notice'
+  | 'likely_paused_or_delisted'
+  | 'conflicting_check_dates'
+  | 'unverified';
+
+export interface ProjectStatusQaEvidence {
+  id: string;
+  question: string;
+  answerPreview: string;
+  scopeTag: string;
+  occurredAt: string;
+  hasPauseOrDelistSignal: boolean;
+  hasExplicitResumeSignal: boolean;
+  hasActiveSignal: boolean;
+}
+
+export interface ProjectStatusDocEvidence {
+  docId: string;
+  title: string;
+  updatedAt: string;
+  snippet: string;
+  hasPauseOrDelistSignal: boolean;
+  hasActiveSignal: boolean;
+}
+
+export interface ProjectStatusSignalReport {
+  projectName: string;
+  searchTerms: string[];
+  statusHint: ProjectStatusHint;
+  summary: string;
+  qaNotices: ProjectStatusQaEvidence[];
+  docSignals: ProjectStatusDocEvidence[];
+  activeDocTitles: string[];
+  archivedDocTitles: string[];
+}
+
+const PROJECT_PAUSE_DELIST_RE =
+  /(?:当前暂停|已暂停|正式暂停|暂停推广|暂停接单|暂停报备|暂停拉新|已下架|下架了|正式下架|项目下架|已下线|正式下线|下线了|项目下线|停止推广|停推|已停推|已关停|项目关停|已停运|已停止|已结束|暂不开放|停止接单|停止拉新)/;
+const PROJECT_EXPLICIT_RESUME_RE =
+  /(?:已恢复推广|已恢复上线|恢复正常推广|恢复推广|重新上线|已重新开放|恢复接单|重新开放推广|恢复正常运行)/;
+const PROJECT_ACTIVE_CATALOG_RE =
+  /(?:当前推荐|当前速推|长期可做|正常在推|正常运行|可正常推广|目前可做|正常开白|正在内测|新上线)/;
+const PROJECT_STATUS_TOPIC_RE =
+  /(?:下架|下线|暂停|停推|停止|关停|停运|恢复|还能做|在推|速推|推荐|上线|开白)/;
+
+const PROJECT_ALIAS_GROUPS: string[][] = [
+  ['macaron', '马卡龙', 'readforever'],
+  ['dreamina', '即梦'],
+  ['capcut', '剪映海外版'],
+  ['pinedrama', '松果短剧'],
+  ['dola', '豆包海外版'],
+  ['uc网盘', 'uc 网盘'],
+  ['夸克网盘', '夸克'],
+  ['迅雷网盘', '迅雷浏览器'],
+  ['百度网盘', '国际版百度网盘'],
+  ['小云雀'],
+  ['红果漫剧', '红果短剧'],
+  ['番茄小说', '番茄畅听'],
+  ['猫箱']
+];
+
+const PROJECT_GENERIC_SUFFIX_RE =
+  /(?:拉新推广教程|推广拉新教程|拉新教程|推广教程|项目说明|项目推广|小说推文|小说拉新|短剧拉新|漫剧拉新|出镜项目|出境项目|推广项目|拉新项目|拉新|推广|项目|教程)$/i;
+
+export function expandProjectSearchTerms(rawName: string): string[] {
+  const cleaned = rawName.trim();
+  if (!cleaned) return [];
+  const terms = new Set<string>();
+  const add = (t: string) => {
+    const v = t.trim();
+    if (v.length >= 2) terms.add(v);
+  };
+
+  add(cleaned);
+  // Split parenthetical or slash aliases: e.g. "Macaron（马卡龙AI）" -> ["Macaron", "马卡龙AI"]
+  const parts = cleaned
+    .replace(/[（()）【】[\]/|｜、,，]+/g, ' ')
+    .split(/\s+/)
+    .map(p => p.trim())
+    .filter(p => p.length >= 2);
+  for (const p of parts) {
+    add(p);
+    const stripped = p.replace(PROJECT_GENERIC_SUFFIX_RE, '').trim();
+    if (stripped.length >= 2) add(stripped);
+  }
+
+  const fullStripped = cleaned.replace(PROJECT_GENERIC_SUFFIX_RE, '').trim();
+  if (fullStripped.length >= 2) add(fullStripped);
+
+  // Add known bilingual aliases when matching a known project family
+  const lowerSnapshot = Array.from(terms).map(t => t.toLowerCase());
+  for (const group of PROJECT_ALIAS_GROUPS) {
+    if (group.some(alias => lowerSnapshot.some(t => t.includes(alias) || alias.includes(t)))) {
+      for (const alias of group) add(alias);
+    }
+  }
+
+  return Array.from(terms).slice(0, 8);
+}
+
+function splitMarkdownIntoProjectSections(markdown: string): string[] {
+  const lines = markdown.replace(/\r\n?/g, '\n').split('\n');
+  const sections: string[] = [];
+  let current: string[] = [];
+  const headingLineRe = /^(?:>\s*)?(?:[^\n#]{0,10}\s*)?#{1,6}\s+/;
+
+  for (const line of lines) {
+    if (headingLineRe.test(line) && current.length > 0) {
+      sections.push(current.join('\n').trim());
+      current = [line];
+    } else {
+      current.push(line);
+    }
+  }
+  if (current.length > 0) {
+    sections.push(current.join('\n').trim());
+  }
+  return sections.filter(Boolean);
+}
+
+function cleanSnippetText(raw: string): string {
+  return raw
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, '')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/^[>\s#*-]+/gm, '')
+    .replace(/\*\*/g, '')
+    .replace(/\n{2,}/g, ' | ')
+    .replace(/\n/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function extractMatchingProjectSnippets(markdown: string, searchTerms: string[]): string[] {
+  const lowerTerms = searchTerms.map(t => t.toLowerCase());
+  const matchesTerm = (s: string) => {
+    const low = s.toLowerCase();
+    return lowerTerms.some(t => low.includes(t));
+  };
+
+  const sections = splitMarkdownIntoProjectSections(markdown);
+  const scored: Array<{ text: string; priority: number }> = [];
+
+  for (const sec of sections) {
+    if (!matchesTerm(sec)) continue;
+    const firstLine = sec.split('\n')[0] ?? '';
+    const headingMatches = matchesTerm(firstLine);
+
+    if (headingMatches) {
+      const cleaned = cleanSnippetText(sec);
+      if (cleaned) {
+        const hasSignal =
+          PROJECT_PAUSE_DELIST_RE.test(cleaned) ||
+          PROJECT_ACTIVE_CATALOG_RE.test(cleaned) ||
+          PROJECT_EXPLICIT_RESUME_RE.test(cleaned);
+        scored.push({ text: cleaned.slice(0, 280), priority: hasSignal ? 3 : 2 });
+      }
+      continue;
+    }
+
+    // For body mentions inside a large section (e.g. a multi-project overview paragraph),
+    // isolate only the specific paragraph mentioning this project to avoid cross-project leakage.
+    const paragraphs = sec.split(/\n{2,}/).filter(p => matchesTerm(p));
+    for (const para of paragraphs.slice(0, 2)) {
+      const cleaned = cleanSnippetText(para);
+      if (!cleaned) continue;
+      const hasSignal =
+        PROJECT_PAUSE_DELIST_RE.test(cleaned) ||
+        PROJECT_ACTIVE_CATALOG_RE.test(cleaned) ||
+        PROJECT_EXPLICIT_RESUME_RE.test(cleaned);
+      if (hasSignal) {
+        scored.push({ text: cleaned.slice(0, 280), priority: 1 });
+      }
+    }
+  }
+
+  return scored
+    .sort((a, b) => b.priority - a.priority)
+    .slice(0, 3)
+    .map(s => s.text);
 }
 
 export class KnowledgeRepository {
@@ -1353,7 +1737,8 @@ export class KnowledgeRepository {
   }
 
   /**
-   * Hybrid retrieval: combines pgvector cosine similarity + BM25 (ParadeDB) / CJK keyword match via RRF.
+   * Hybrid retrieval: combines pgvector cosine similarity + exact phrase match + BM25 (ParadeDB) /
+   * ranked CJK keyword match via symmetric RRF.
    * Matches either `scope_tag` or any document tag in `tags_json` against `allowedScopes` (or all if `'*'`).
    */
   async searchDocChunksHybrid(params: {
@@ -1362,9 +1747,12 @@ export class KnowledgeRepository {
     allowedScopes: string[];
     limit?: number;
   }): Promise<KnowledgeChunkHit[]> {
-    const limit = Math.min(Math.max(params.limit ?? 8, 1), 30);
+    const limit = Math.min(Math.max(params.limit ?? 8, 1), 40);
+    const vecLimit = Math.min(Math.max(limit * 2, 24), 60);
+    const kwLimit = Math.min(Math.max(limit * 2, 24), 60);
     const scopes = params.allowedScopes.length > 0 ? params.allowedScopes : ['general'];
     const vecLit = formatVectorLiteral(params.queryEmbedding);
+    const exactPhrase = normalizeExactQueryPhrase(params.query);
 
     type ChunkRow = {
       chunk_id: string;
@@ -1391,11 +1779,31 @@ export class KnowledgeRepository {
        WHERE d.archived = FALSE AND ${scopePredicate(2)} AND c.embedding IS NOT NULL
        ORDER BY c.embedding <=> $1::vector ASC
        LIMIT $3`,
-      [vecLit, scopes, limit * 2]
+      [vecLit, scopes, vecLimit]
     );
 
-    // 2. Lexical / BM25 top-K
+    // 2a. Exact normalized phrase recall (guarantees verbatim FAQ / term queries always reach RRF & Rerank)
+    let exactRows: ChunkRow[] = [];
+    if (exactPhrase.length >= 3) {
+      const exactPattern = `%${escapeSqlLikePattern(exactPhrase)}%`;
+      const exactRes = await this.db.query<ChunkRow>(
+        `SELECT c.id AS chunk_id, c.doc_id, d.title AS doc_title, d.url AS doc_url,
+                c.scope_tag, d.tags_json, c.heading_path, c.content, 0.85 AS vec_score
+         FROM knowledge_chunks c
+         JOIN knowledge_docs d ON d.id = c.doc_id
+         WHERE d.archived = FALSE AND ${scopePredicate(1)}
+           AND (c.content ILIKE $2 ESCAPE '\\' OR c.heading_path ILIKE $2 ESCAPE '\\')
+         ORDER BY (CASE WHEN c.heading_path ILIKE $2 ESCAPE '\\' THEN 1 ELSE 0 END) DESC,
+                  length(c.content) ASC
+         LIMIT 12`,
+        [scopes, exactPattern]
+      );
+      exactRows = exactRes.rows;
+    }
+
+    // 2b. Lexical / BM25 top-K
     const kwRows: ChunkRow[] = [];
+    let usedBm25 = false;
     if (this.db.hasBm25 && params.query.trim()) {
       try {
         const bmRes = await this.db.query<ChunkRow>(
@@ -1407,11 +1815,14 @@ export class KnowledgeRepository {
            WHERE d.archived = FALSE AND ${scopePredicate(2)} AND c.content @@@ $1
            ORDER BY paradedb.score(c.id) DESC
            LIMIT $3`,
-          [params.query.trim(), scopes, limit * 2]
+          [params.query.trim(), scopes, kwLimit]
         );
-        kwRows.push(...bmRes.rows);
+        if (bmRes.rows.length > 0) {
+          usedBm25 = true;
+          kwRows.push(...bmRes.rows);
+        }
       } catch {
-        // Fall through to portable CJK ILIKE matcher
+        // Fall through to portable CJK ranked ILIKE matcher
       }
     }
 
@@ -1419,20 +1830,35 @@ export class KnowledgeRepository {
       const terms = extractQueryTerms(params.query);
       if (terms.length > 0) {
         const orConditions: string[] = [];
+        const scoreExprs: string[] = [];
         const sqlParams: unknown[] = [scopes];
-        for (const term of terms) {
-          sqlParams.push(`%${term}%`);
-          orConditions.push(
-            `(c.content ILIKE $${sqlParams.length} OR c.heading_path ILIKE $${sqlParams.length})`
+
+        if (exactPhrase.length >= 3) {
+          sqlParams.push(`%${escapeSqlLikePattern(exactPhrase)}%`);
+          const idx = sqlParams.length;
+          scoreExprs.push(
+            `(CASE WHEN c.heading_path ILIKE $${idx} ESCAPE '\\' THEN 60 WHEN c.content ILIKE $${idx} ESCAPE '\\' THEN 40 ELSE 0 END)`
           );
         }
-        sqlParams.push(limit * 2);
+
+        for (const term of terms) {
+          sqlParams.push(`%${escapeSqlLikePattern(term)}%`);
+          const idx = sqlParams.length;
+          orConditions.push(
+            `(c.content ILIKE $${idx} ESCAPE '\\' OR c.heading_path ILIKE $${idx} ESCAPE '\\')`
+          );
+          scoreExprs.push(
+            `(CASE WHEN c.heading_path ILIKE $${idx} ESCAPE '\\' THEN 2 ELSE 0 END + CASE WHEN c.content ILIKE $${idx} ESCAPE '\\' THEN 1 ELSE 0 END)`
+          );
+        }
+        sqlParams.push(kwLimit);
         const likeRes = await this.db.query<ChunkRow>(
           `SELECT c.id AS chunk_id, c.doc_id, d.title AS doc_title, d.url AS doc_url,
                   c.scope_tag, d.tags_json, c.heading_path, c.content, 0.5 AS vec_score
            FROM knowledge_chunks c
            JOIN knowledge_docs d ON d.id = c.doc_id
            WHERE d.archived = FALSE AND ${scopePredicate(1)} AND (${orConditions.join(' OR ')})
+           ORDER BY (${scoreExprs.join(' + ')}) DESC, length(c.content) ASC
            LIMIT $${sqlParams.length}`,
           sqlParams
         );
@@ -1440,7 +1866,7 @@ export class KnowledgeRepository {
       }
     }
 
-    // 3. Reciprocal Rank Fusion (RRF) with cosine signal blending
+    // 3. Symmetric Reciprocal Rank Fusion (RRF) with exact-phrase boost and gentle cosine tie-breaker
     const rrfK = 40;
     const scoreMap = new Map<string, { item: ChunkRow; rrf: number; rawVec: number }>();
 
@@ -1448,18 +1874,29 @@ export class KnowledgeRepository {
       const vecScore = Math.max(0, Number(row.vec_score) || 0);
       scoreMap.set(row.chunk_id, {
         item: row,
-        rrf: 1 / (rrfK + idx + 1) + vecScore * 0.03,
+        rrf: 1 / (rrfK + idx + 1) + vecScore * 0.002,
         rawVec: vecScore
       });
     });
 
+    const kwWeight = usedBm25 ? 1.0 : 0.85;
     kwRows.forEach((row, idx) => {
-      const bonus = 1 / (rrfK + idx + 1);
+      const bonus = kwWeight / (rrfK + idx + 1);
       const existing = scoreMap.get(row.chunk_id);
       if (existing) {
         existing.rrf += bonus;
       } else {
-        scoreMap.set(row.chunk_id, { item: row, rrf: bonus, rawVec: 0.35 });
+        scoreMap.set(row.chunk_id, { item: row, rrf: bonus, rawVec: 0.4 });
+      }
+    });
+
+    exactRows.forEach((row, idx) => {
+      const bonus = 1.25 / (rrfK + idx + 1);
+      const existing = scoreMap.get(row.chunk_id);
+      if (existing) {
+        existing.rrf += bonus;
+      } else {
+        scoreMap.set(row.chunk_id, { item: row, rrf: bonus, rawVec: 0.55 });
       }
     });
 
@@ -1747,9 +2184,12 @@ export class KnowledgeRepository {
     allowedScopes: string[];
     limit?: number;
   }): Promise<QaHit[]> {
-    const limit = Math.min(Math.max(params.limit ?? 5, 1), 20);
+    const limit = Math.min(Math.max(params.limit ?? 5, 1), 40);
+    const vecLimit = Math.min(Math.max(limit * 2, 20), 60);
+    const kwLimit = Math.min(Math.max(limit * 2, 20), 60);
     const scopes = params.allowedScopes.length > 0 ? params.allowedScopes : ['general'];
     const vecLit = formatVectorLiteral(params.queryEmbedding);
+    const exactPhrase = normalizeExactQueryPhrase(params.query);
 
     type QaScoreRow = {
       id: string;
@@ -1772,21 +2212,53 @@ export class KnowledgeRepository {
          AND embedding IS NOT NULL
        ORDER BY embedding <=> $1::vector ASC
        LIMIT $3`,
-      [vecLit, scopes, limit * 2]
+      [vecLit, scopes, vecLimit]
     );
+
+    let exactRows: QaScoreRow[] = [];
+    if (exactPhrase.length >= 3) {
+      const exactPattern = `%${escapeSqlLikePattern(exactPhrase)}%`;
+      const exactRes = await this.db.query<QaScoreRow>(
+        `SELECT id, question, answer, scope_tag, 0.85 AS vec_score
+         FROM qa_entries
+         WHERE status = 'approved'
+           AND (expires_at IS NULL OR expires_at > NOW())
+           AND ${scopeWhere(1)}
+           AND (question ILIKE $2 ESCAPE '\\' OR alt_questions_json ILIKE $2 ESCAPE '\\' OR answer ILIKE $2 ESCAPE '\\')
+         ORDER BY (CASE WHEN question ILIKE $2 ESCAPE '\\' OR alt_questions_json ILIKE $2 ESCAPE '\\' THEN 1 ELSE 0 END) DESC,
+                  length(answer) ASC
+         LIMIT 10`,
+        [scopes, exactPattern]
+      );
+      exactRows = exactRes.rows;
+    }
 
     const terms = extractQueryTerms(params.query);
     let kwRows: QaScoreRow[] = [];
     if (terms.length > 0) {
       const orConditions: string[] = [];
+      const scoreExprs: string[] = [];
       const sqlParams: unknown[] = [scopes];
-      for (const term of terms) {
-        sqlParams.push(`%${term}%`);
-        orConditions.push(
-          `(question ILIKE $${sqlParams.length} OR alt_questions_json ILIKE $${sqlParams.length} OR answer ILIKE $${sqlParams.length})`
+
+      if (exactPhrase.length >= 3) {
+        sqlParams.push(`%${escapeSqlLikePattern(exactPhrase)}%`);
+        const idx = sqlParams.length;
+        scoreExprs.push(
+          `(CASE WHEN question ILIKE $${idx} ESCAPE '\\' OR alt_questions_json ILIKE $${idx} ESCAPE '\\' THEN 60 WHEN answer ILIKE $${idx} ESCAPE '\\' THEN 40 ELSE 0 END)`
         );
       }
-      sqlParams.push(limit * 2);
+
+      for (const term of terms) {
+        sqlParams.push(`%${escapeSqlLikePattern(term)}%`);
+        const idx = sqlParams.length;
+        orConditions.push(
+          `(question ILIKE $${idx} ESCAPE '\\' OR alt_questions_json ILIKE $${idx} ESCAPE '\\' OR answer ILIKE $${idx} ESCAPE '\\')`
+        );
+        scoreExprs.push(
+          `(CASE WHEN question ILIKE $${idx} ESCAPE '\\' OR alt_questions_json ILIKE $${idx} ESCAPE '\\' THEN 2 ELSE 0 END + CASE WHEN answer ILIKE $${idx} ESCAPE '\\' THEN 1 ELSE 0 END)`
+        );
+      }
+      sqlParams.push(kwLimit);
       const likeRes = await this.db.query<QaScoreRow>(
         `SELECT id, question, answer, scope_tag, 0.55 AS vec_score
          FROM qa_entries
@@ -1794,6 +2266,7 @@ export class KnowledgeRepository {
            AND (expires_at IS NULL OR expires_at > NOW())
            AND ${scopeWhere(1)}
            AND (${orConditions.join(' OR ')})
+         ORDER BY (${scoreExprs.join(' + ')}) DESC, length(answer) ASC
          LIMIT $${sqlParams.length}`,
         sqlParams
       );
@@ -1807,18 +2280,28 @@ export class KnowledgeRepository {
       const vecScore = Math.max(0, Number(row.vec_score) || 0);
       scoreMap.set(row.id, {
         item: row,
-        rrf: 1 / (rrfK + idx + 1) + vecScore * 0.03,
+        rrf: 1 / (rrfK + idx + 1) + vecScore * 0.002,
         rawVec: vecScore
       });
     });
 
     kwRows.forEach((row, idx) => {
-      const bonus = 1 / (rrfK + idx + 1);
+      const bonus = 0.85 / (rrfK + idx + 1);
       const existing = scoreMap.get(row.id);
       if (existing) {
         existing.rrf += bonus;
       } else {
         scoreMap.set(row.id, { item: row, rrf: bonus, rawVec: 0.45 });
+      }
+    });
+
+    exactRows.forEach((row, idx) => {
+      const bonus = 1.25 / (rrfK + idx + 1);
+      const existing = scoreMap.get(row.id);
+      if (existing) {
+        existing.rrf += bonus;
+      } else {
+        scoreMap.set(row.id, { item: row, rrf: bonus, rawVec: 0.55 });
       }
     });
 
@@ -1911,6 +2394,220 @@ export class KnowledgeRepository {
   async clearCurationEvents(): Promise<number> {
     const res = await this.db.query('DELETE FROM qa_curation_events');
     return res.rowCount;
+  }
+
+  /**
+   * Cross-checks multiple knowledge sources (approved Q&As sorted newest-first, active hub/catalog
+   * docs with heading-isolated snippets, and active vs archived SOP docs) to verify whether one or
+   * more candidate promotion projects are currently running, paused, or delisted.
+   */
+  async inspectProjectStatusSignals(params: {
+    projectNames: string[];
+    allowedScopes: string[];
+  }): Promise<ProjectStatusSignalReport[]> {
+    const scopes = params.allowedScopes.length > 0 ? params.allowedScopes : ['general'];
+    const scopeWhereQa = (idx: number) => `('*' = ANY($${idx}::text[]) OR scope_tag = ANY($${idx}::text[]))`;
+    const scopeWhereDoc = (idx: number) =>
+      `('*' = ANY($${idx}::text[]) OR scope_tag = ANY($${idx}::text[]) OR EXISTS (
+        SELECT 1 FROM jsonb_array_elements_text(
+          CASE WHEN tags_json LIKE '[%' THEN tags_json::jsonb ELSE '[]'::jsonb END
+        ) AS t(tag) WHERE t.tag = ANY($${idx}::text[])
+      ))`;
+
+    const reports: ProjectStatusSignalReport[] = [];
+
+    for (const rawName of params.projectNames.slice(0, 5)) {
+      const projectName = rawName.trim();
+      if (!projectName) continue;
+      const searchTerms = expandProjectSearchTerms(projectName);
+      if (searchTerms.length === 0) continue;
+
+      const qaParams: unknown[] = [scopes];
+      const qaOrs: string[] = [];
+      const docParams: unknown[] = [scopes];
+      const docOrs: string[] = [];
+
+      for (const term of searchTerms) {
+        const escaped = term.replace(/[\\%_]/g, ch => `\\${ch}`);
+        const pattern = `%${escaped}%`;
+        qaParams.push(pattern);
+        const qIdx = qaParams.length;
+        qaOrs.push(
+          `question ILIKE $${qIdx} ESCAPE '\\' OR answer ILIKE $${qIdx} ESCAPE '\\' OR scope_tag ILIKE $${qIdx} ESCAPE '\\'`
+        );
+
+        docParams.push(pattern);
+        const dIdx = docParams.length;
+        docOrs.push(
+          `title ILIKE $${dIdx} ESCAPE '\\' OR content_markdown ILIKE $${dIdx} ESCAPE '\\'`
+        );
+      }
+
+      const [qaRes, docRes] = await Promise.all([
+        this.db.query<{
+          id: string;
+          question: string;
+          answer: string;
+          scope_tag: string;
+          source_occurred_at: string | Date | null;
+          updated_at: string | Date;
+        }>(
+          `SELECT id, question, answer, scope_tag, source_occurred_at, updated_at
+           FROM qa_entries
+           WHERE status = 'approved'
+             AND (expires_at IS NULL OR expires_at > NOW())
+             AND ${scopeWhereQa(1)}
+             AND (${qaOrs.join(' OR ')})
+           ORDER BY COALESCE(source_occurred_at, updated_at) DESC
+           LIMIT 12`,
+          qaParams
+        ),
+        this.db.query<{
+          id: string;
+          title: string;
+          archived: boolean;
+          content_markdown: string;
+          updated_at: string | Date;
+        }>(
+          `SELECT id, title, archived, content_markdown, updated_at
+           FROM knowledge_docs
+           WHERE ${scopeWhereDoc(1)}
+             AND (${docOrs.join(' OR ')})
+           ORDER BY archived ASC, updated_at DESC
+           LIMIT 25`,
+          docParams
+        )
+      ]);
+
+      const lowerTerms = searchTerms.map(t => t.toLowerCase());
+      const titleMatchesProject = (title: string) => {
+        const low = title.toLowerCase();
+        return lowerTerms.some(t => low.includes(t));
+      };
+
+      const qaNotices: ProjectStatusQaEvidence[] = qaRes.rows
+        .map(row => {
+          const subjectMatched =
+            titleMatchesProject(row.question) || titleMatchesProject(row.scope_tag);
+          // Scope pause/resume checks to the whole Q&A when the question/scope is about this project,
+          // or strictly to the sentences mentioning this project (preventing false positives when a
+          // pause notice for Project A suggests switching to Project B!).
+          const matchingSentences = row.answer
+            .split(/[。！？!?\n;；]+/)
+            .map(s => s.trim())
+            .filter(s => s && titleMatchesProject(s));
+          const evalText = subjectMatched
+            ? `${row.question}\n${row.answer}`
+            : matchingSentences.join('。');
+
+          const hasPause = Boolean(evalText) && PROJECT_PAUSE_DELIST_RE.test(evalText);
+          const hasResume = Boolean(evalText) && PROJECT_EXPLICIT_RESUME_RE.test(evalText);
+          const hasActive = Boolean(evalText) && PROJECT_ACTIVE_CATALOG_RE.test(evalText);
+          const isStatusTopic =
+            subjectMatched && PROJECT_STATUS_TOPIC_RE.test(`${row.question}\n${row.answer}`);
+          return {
+            id: row.id,
+            question: row.question,
+            answerPreview: row.answer.slice(0, 420),
+            scopeTag: row.scope_tag,
+            occurredAt: toIso(row.source_occurred_at ?? row.updated_at),
+            hasPauseOrDelistSignal: hasPause,
+            hasExplicitResumeSignal: hasResume,
+            hasActiveSignal: hasActive,
+            _relevant: hasPause || hasResume || hasActive || isStatusTopic
+          };
+        })
+        .filter(item => item._relevant)
+        .slice(0, 6)
+        .map(({ _relevant: _unused, ...rest }) => rest);
+
+      const activeDocTitles: string[] = [];
+      const archivedDocTitles: string[] = [];
+      const docSignals: ProjectStatusDocEvidence[] = [];
+
+      for (const doc of docRes.rows) {
+        const isTitleMatch = titleMatchesProject(doc.title);
+        if (doc.archived) {
+          if (isTitleMatch) archivedDocTitles.push(doc.title);
+          continue;
+        }
+        if (isTitleMatch) activeDocTitles.push(doc.title);
+
+        const snippets = extractMatchingProjectSnippets(doc.content_markdown, searchTerms);
+        for (const snippet of snippets) {
+          const hasPause = PROJECT_PAUSE_DELIST_RE.test(snippet);
+          const hasActive =
+            PROJECT_ACTIVE_CATALOG_RE.test(snippet) || PROJECT_EXPLICIT_RESUME_RE.test(snippet);
+          if (hasPause || hasActive) {
+            docSignals.push({
+              docId: doc.id,
+              title: doc.title,
+              updatedAt: toIso(doc.updated_at),
+              snippet,
+              hasPauseOrDelistSignal: hasPause,
+              hasActiveSignal: hasActive
+            });
+          }
+        }
+      }
+
+      // Compute conservative, safety-first status hint (never blindly mark paused projects active!)
+      const newestPauseQa = qaNotices.find(q => q.hasPauseOrDelistSignal && !q.hasExplicitResumeSignal);
+      const newestResumeQa = qaNotices.find(q => q.hasExplicitResumeSignal);
+      const resumeNewerThanPause =
+        Boolean(newestResumeQa) &&
+        (!newestPauseQa ||
+          Date.parse(newestResumeQa!.occurredAt) > Date.parse(newestPauseQa.occurredAt));
+
+      const docHasPause = docSignals.some(d => d.hasPauseOrDelistSignal);
+      const docHasActive = docSignals.some(d => d.hasActiveSignal && !d.hasPauseOrDelistSignal);
+
+      let statusHint: ProjectStatusHint;
+      let summary: string;
+
+      if (newestPauseQa && !resumeNewerThanPause) {
+        if (docHasActive) {
+          statusHint = 'conflicting_check_dates';
+          summary = `⚠️ 口径冲突：部分文档仍标注推荐/在推，但较新 Q&A/群公告（${newestPauseQa.occurredAt.slice(0, 10)}）提示该项目已暂停或下架；未确认官方恢复前严禁推荐给新手。`;
+        } else {
+          statusHint = 'likely_paused_or_delisted';
+          summary = `⛔ 查到暂停/下架公告（${newestPauseQa.occurredAt.slice(0, 10)}）：${newestPauseQa.question}，当前不可直接推荐。`;
+        }
+      } else if (docHasPause && !resumeNewerThanPause) {
+        statusHint = 'likely_paused_or_delisted';
+        const firstPauseDoc = docSignals.find(d => d.hasPauseOrDelistSignal)!;
+        summary = `⛔ 《${firstPauseDoc.title}》明确标注该项目处于暂停/下架状态，严禁作为当前在推项目推荐。`;
+      } else if (resumeNewerThanPause && newestResumeQa) {
+        statusHint = 'active';
+        summary = `✅ 查到最新恢复/上线公告（${newestResumeQa.occurredAt.slice(0, 10)}），确认当前正常运行可推荐。`;
+      } else if (docHasActive) {
+        statusHint = 'active';
+        const firstActiveDoc = docSignals.find(d => d.hasActiveSignal && !d.hasPauseOrDelistSignal)!;
+        summary = `✅ 《${firstActiveDoc.title}》标注为当前在推/推荐项目，且未查到暂停或下架公告。`;
+      } else if (activeDocTitles.length === 0 && archivedDocTitles.length > 0) {
+        statusHint = 'likely_paused_or_delisted';
+        summary = `⛔ 该项目相关 SOP 文档（${archivedDocTitles.slice(0, 2).join('、')}）均已归档，无活跃在推文档，疑似已下架，请勿直接推荐。`;
+      } else if (activeDocTitles.length > 0) {
+        statusHint = 'active_no_pause_notice';
+        summary = `ℹ️ 存在活跃教程文档（${activeDocTitles.slice(0, 2).join('、')}）且未查到暂停/下架通知，推荐时可顺带提醒学员以推广中心后台实时展示为准。`;
+      } else {
+        statusHint = 'unverified';
+        summary = '❓ 知识库中未查到该项目的在推确认或最新状态记录，请勿承诺当前可做。';
+      }
+
+      reports.push({
+        projectName,
+        searchTerms,
+        statusHint,
+        summary,
+        qaNotices,
+        docSignals: docSignals.slice(0, 4),
+        activeDocTitles: activeDocTitles.slice(0, 5),
+        archivedDocTitles: archivedDocTitles.slice(0, 5)
+      });
+    }
+
+    return reports;
   }
 
   async getCounts(): Promise<{ docs: number; chunks: number; approvedQa: number; draftQa: number }> {

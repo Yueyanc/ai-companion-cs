@@ -622,18 +622,21 @@ export function registerKnowledgeRoutes(
       return reply.code(400).send({ error: 'VALIDATION_ERROR', message: '检索参数有误' });
     }
     const emb = await deps.embedder.embedOne(parsed.data.query);
+    // Recall a wider candidate pool before Rerank so exact/lexical hits outside vector top-K
+    // are properly evaluated by the cross-encoder rather than truncated prematurely.
+    const candidateLimit = Math.min(Math.max(parsed.data.limit * 4, 20), 40);
     const [qaRaw, docRaw] = await Promise.all([
       deps.knowledgeRepo.searchApprovedQaHybrid({
         query: parsed.data.query,
         queryEmbedding: emb,
         allowedScopes: parsed.data.allowedScopes,
-        limit: parsed.data.limit
+        limit: candidateLimit
       }),
       deps.knowledgeRepo.searchDocChunksHybrid({
         query: parsed.data.query,
         queryEmbedding: emb,
         allowedScopes: parsed.data.allowedScopes,
-        limit: parsed.data.limit
+        limit: candidateLimit
       })
     ]);
 

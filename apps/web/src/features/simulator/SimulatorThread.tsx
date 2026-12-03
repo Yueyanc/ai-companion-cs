@@ -49,6 +49,7 @@ import {
   Play,
   RefreshCw,
   Search,
+  ShieldCheck,
   Sparkles,
   Square,
   Trash2,
@@ -418,6 +419,11 @@ const TOOL_META: Record<
     runningLabel: '正在准备发送图片/视频…',
     icon: ImagePlus
   },
+  verify_project_status: {
+    label: '二次核验项目在推状态',
+    runningLabel: '正在二次确认项目是否在正常运行…',
+    icon: ShieldCheck
+  },
   search_conversation_history: {
     label: '回溯历史聊天记录',
     runningLabel: '正在检索历史聊天记录…',
@@ -592,6 +598,24 @@ function summarizeToolResult(toolName: string, result: unknown): {
     if (vidCount > 0) parts.push(`${vidCount} 段视频`);
     return {
       summary: parts.length > 0 ? `已发送 ${parts.join('、')}` : '未附带有效图片/视频',
+      docTitles: []
+    };
+  }
+  if (toolName === 'verify_project_status' && Array.isArray(obj.results)) {
+    const labelMap: Record<string, string> = {
+      active: '在推',
+      active_no_pause_notice: '活跃',
+      likely_paused_or_delisted: '已暂停/下架',
+      conflicting_check_dates: '⚠️冲突/疑似停推',
+      unverified: '未确认'
+    };
+    const items = (obj.results as Array<Record<string, unknown>>).map(r => {
+      const name = String(r.projectName ?? '').trim();
+      const hint = String(r.statusHint ?? '');
+      return `${name}(${labelMap[hint] ?? hint})`;
+    });
+    return {
+      summary: items.length > 0 ? items.join('、') : '未核验到项目状态',
       docTitles: []
     };
   }
@@ -842,7 +866,9 @@ function SimulatorToolCall({
 
   const queryPreview =
     args && typeof args === 'object'
-      ? String(args.query ?? args.question ?? args.topic ?? args.reason ?? args.code ?? '').trim()
+      ? Array.isArray(args.projectNames)
+        ? args.projectNames.map(v => String(v)).join('、')
+        : String(args.query ?? args.question ?? args.topic ?? args.reason ?? args.code ?? '').trim()
       : '';
 
   return (

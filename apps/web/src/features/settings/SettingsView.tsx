@@ -1,10 +1,11 @@
-import type {
-  FeishuMode,
-  ReembedDocsResult,
-  RuntimeSettingsView,
-  SettingsTestKind,
-  SettingsTestResult,
-  UpdateRuntimeSettingsInput
+import {
+  MAX_CUSTOM_SYSTEM_PROMPT_CHARS,
+  type FeishuMode,
+  type ReembedDocsResult,
+  type RuntimeSettingsView,
+  type SettingsTestKind,
+  type SettingsTestResult,
+  type UpdateRuntimeSettingsInput
 } from '@companion/protocol';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -942,24 +943,46 @@ export function SettingsView() {
                   <SettingRow
                     label="补充提示词"
                     layout="vertical"
-                    help="默认已内置「真人陪跑老师 · 企微纯文本零 Markdown」人设；此处追加注入到系统指令末尾，可用于近期主推项目或活动要求"
+                    help="默认已内置「真人陪跑老师 · 企微纯文本零 Markdown」人设；此处追加注入到系统指令末尾，可用于近期主推项目、活动要求或业务规范"
                   >
-                    <textarea
-                      rows={5}
-                      value={draft.agent.customSystemPrompt}
-                      onChange={e =>
-                        setDraft(prev =>
-                          prev
-                            ? {
-                                ...prev,
-                                agent: { ...prev.agent, customSystemPrompt: e.target.value }
-                              }
-                            : prev
-                        )
-                      }
-                      placeholder="补充近期主推项目、限时活动或额外话术要求…"
-                      className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--surface-canvas)]/75 p-3 text-[13px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)]/75 transition-colors focus:border-[var(--brand)] focus:bg-[var(--surface-card)] focus:outline-none focus:ring-2 focus:ring-[var(--brand)]/15"
-                    />
+                    <div className="space-y-1.5">
+                      <textarea
+                        rows={8}
+                        value={draft.agent.customSystemPrompt}
+                        onChange={e =>
+                          setDraft(prev =>
+                            prev
+                              ? {
+                                  ...prev,
+                                  agent: { ...prev.agent, customSystemPrompt: e.target.value }
+                                }
+                              : prev
+                          )
+                        }
+                        placeholder="补充近期主推项目、限时活动或额外话术要求…"
+                        className="min-h-[180px] max-h-[520px] w-full resize-y rounded-lg border border-[var(--border-strong)] bg-[var(--surface-canvas)]/75 p-3 text-[13px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)]/75 transition-colors focus:border-[var(--brand)] focus:bg-[var(--surface-card)] focus:outline-none focus:ring-2 focus:ring-[var(--brand)]/15"
+                      />
+                      <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)]">
+                        <span>
+                          {draft.agent.customSystemPrompt.length > MAX_CUSTOM_SYSTEM_PROMPT_CHARS
+                            ? `已超出上限，请精简至 ${MAX_CUSTOM_SYSTEM_PROMPT_CHARS.toLocaleString()} 字以内`
+                            : draft.agent.customSystemPrompt.length > 15_000
+                              ? '提示词较长，会略微增加每轮对话的 token 消耗'
+                              : '支持长文本补充规范，拖动右下角可调整编辑区高度'}
+                        </span>
+                        <span
+                          className={cn(
+                            'tabular-nums',
+                            draft.agent.customSystemPrompt.length > MAX_CUSTOM_SYSTEM_PROMPT_CHARS
+                              ? 'font-medium text-rose-600 dark:text-rose-400'
+                              : ''
+                          )}
+                        >
+                          {draft.agent.customSystemPrompt.length.toLocaleString()} /{' '}
+                          {MAX_CUSTOM_SYSTEM_PROMPT_CHARS.toLocaleString()} 字
+                        </span>
+                      </div>
+                    </div>
                   </SettingRow>
                 </SettingGroup>
               </div>

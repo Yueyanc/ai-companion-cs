@@ -281,6 +281,23 @@ function foldHeavyToolJson(
     };
   }
 
+  if (toolName === 'verify_project_status' && Array.isArray(value.results)) {
+    return {
+      pruned: true,
+      originalChars,
+      checkedAtBeijing: value.checkedAtBeijing ?? '',
+      results: value.results.map(raw => {
+        const r = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+        return {
+          projectName: r.projectName ?? '',
+          statusHint: r.statusHint ?? '',
+          summary: r.summary ?? ''
+        };
+      }),
+      note: '早期步骤的项目状态核验明细已折叠，保留每个项目的核心核验结论'
+    };
+  }
+
   if (toolName === 'search_conversation_history' && Array.isArray(value.hits)) {
     return {
       pruned: true,

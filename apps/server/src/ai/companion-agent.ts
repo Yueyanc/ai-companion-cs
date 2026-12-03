@@ -1023,7 +1023,7 @@ export class CompanionAgent {
                 query,
                 queryEmbedding: emb,
                 allowedScopes: client.allowedScopes,
-                limit: 8
+                limit: 16
               });
               const rerankRes = await this.embedder.rerankWithMeta(
                 query,
@@ -1103,7 +1103,7 @@ export class CompanionAgent {
                 query,
                 queryEmbedding: emb,
                 allowedScopes: client.allowedScopes,
-                limit: Math.max((limit ?? 5) * 2, 10)
+                limit: Math.min(Math.max((limit ?? 5) * 4, 20), 40)
               });
               const rerankRes = await this.embedder.rerankWithMeta(
                 query,
@@ -1363,6 +1363,124 @@ export class CompanionAgent {
           )
       }),
 
+      verify_project_status: tool({
+        description:
+          '在向新手/学员推荐具体推广项目之前，或学员询问某项目“现在还能不能做”时，必须调用此工具对候选项目逐一二次核验当前是否仍在正常运行（交叉比对最新群公告 Q&A、达人推广中心等目录文档状态与活跃/归档 SOP 文档，防止把已暂停或已下架的项目推荐给学员）。一次最多核验 5 个项目。',
+        inputSchema: z.object({
+          projectNames: z
+            .array(z.string().min(1).max(60))
+            .min(1)
+            .max(5)
+            .describe('准备推荐或待确认状态的候选项目名列表（1~5个），如 ["PineDrama", "红果漫剧", "Macaron"]')
+        }),
+        execute: async ({ projectNames }) =>
+          recordTrace(
+            'verify_project_status',
+            { projectNames },
+            async () => {
+              const reports = await this.knowledgeRepo.inspectProjectStatusSignals({
+                projectNames,
+                allowedScopes: client.allowedScopes
+              });
+
+              // Semantic vector backstop: if a project had zero exact-keyword Q&A notices, run one
+              // targeted hybrid Q&A query for pause/delist/resume notices in case of unusual aliases.
+              const PAUSE_RE =
+                /(?:当前暂停|已暂停|正式暂停|暂停推广|已下架|正式下架|已下线|正式下线|停止推广|停推|已关停|已停止|暂不开放)/;
+              const RESUME_RE =
+                /(?:已恢复推广|已恢复上线|恢复正常推广|恢复推广|重新上线|已重新开放|恢复接单)/;
+
+              for (const report of reports) {
+                if (report.qaNotices.length === 0) {
+                  try {
+                    const q = `${report.projectName} 暂停 下架 下线 停止 恢复 还能做吗`;
+                    const emb = await this.embedder.embedOne(q);
+                    const hits = await this.knowledgeRepo.searchApprovedQaHybrid({
+                      query: q,
+                      queryEmbedding: emb,
+                      allowedScopes: client.allowedScopes,
+                      limit: 3
+                    });
+                    const lowerTerms = report.searchTerms.map(t => t.toLowerCase());
+                    for (const h of hits) {
+                      if (h.score < 0.45) continue;
+                      const hay = `${h.question}\n${h.answer}`.toLowerCase();
+                      const mentionsProject = lowerTerms.some(t => hay.includes(t));
+                      if (!mentionsProject) continue;
+                      const hasPause = PAUSE_RE.test(`${h.question}\n${h.answer}`);
+                      const hasResume = RESUME_RE.test(`${h.question}\n${h.answer}`);
+                      if (!hasPause && !hasResume) continue;
+                      const fullQa = await this.knowledgeRepo.getQaById(h.id).catch(() => null);
+                      report.qaNotices.push({
+                        id: h.id,
+                        question: h.question,
+                        answerPreview: h.answer.slice(0, 420),
+                        scopeTag: h.scopeTag,
+                        occurredAt: fullQa?.sourceOccurredAt ?? fullQa?.updatedAt ?? new Date().toISOString(),
+                        hasPauseOrDelistSignal: hasPause,
+                        hasExplicitResumeSignal: hasResume,
+                        hasActiveSignal: hasResume
+                      });
+                      if (hasPause && !hasResume && report.statusHint === 'active') {
+                        report.statusHint = 'conflicting_check_dates';
+                        report.summary = `⚠️ 语义核验发现暂停/下架相关 Q&A（${h.question}），与在推标注存在冲突，请勿直接推荐。`;
+                      } else if (
+                        hasPause &&
+                        !hasResume &&
+                        (report.statusHint === 'active_no_pause_notice' ||
+                          report.statusHint === 'unverified')
+                      ) {
+                        report.statusHint = 'likely_paused_or_delisted';
+                        report.summary = `⛔ 语义核验查到暂停/下架公告（${h.question}），当前不可直接推荐。`;
+                      }
+                    }
+                  } catch {
+                    // Best-effort semantic backstop; SQL cross-check already ran
+                  }
+                }
+
+                for (const qa of report.qaNotices.slice(0, 2)) {
+                  if (!citations.some(c => c.kind === 'qa' && c.id === qa.id)) {
+                    citations.push({ kind: 'qa', id: qa.id, title: qa.question });
+                  }
+                }
+                for (const docSig of report.docSignals.slice(0, 2)) {
+                  if (!citations.some(c => c.kind === 'doc' && c.id === docSig.docId)) {
+                    citations.push({ kind: 'doc', id: docSig.docId, title: docSig.title });
+                  }
+                }
+              }
+
+              const nowBeijing = new Intl.DateTimeFormat('zh-CN', {
+                timeZone: 'Asia/Shanghai',
+                year: 'numeric',
+                month: '2-digit',
+                day: '2-digit'
+              }).format(new Date());
+
+              return {
+                checkedAtBeijing: nowBeijing,
+                results: reports,
+                guidance:
+                  '严禁把 statusHint 为 likely_paused_or_delisted 或 conflicting_check_dates 的项目作为当前主推推荐给新手；优先推荐 statusHint 为 active 的项目。'
+              };
+            },
+            res => {
+              const labelMap: Record<string, string> = {
+                active: '在推',
+                active_no_pause_notice: '活跃(未见停推)',
+                likely_paused_or_delisted: '已暂停/下架',
+                conflicting_check_dates: '⚠️冲突/疑似停推',
+                unverified: '状态未确认'
+              };
+              const parts = res.results.map(
+                r => `${r.projectName}(${labelMap[r.statusHint] ?? r.statusHint})`
+              );
+              return parts.length > 0 ? `已核验：${parts.join('、')}` : '未核验到项目状态';
+            }
+          )
+      }),
+
       search_conversation_history: tool({
         description:
           '按关键词或时间倒序检索当前学员的历史聊天原话（含已压缩进滚动摘要的更早期对话、历史报错文案、链接和图片/视频发送记录）。当学员提到“之前说过”“前几天发过”“上面那个链接/报错/方案”而最近消息和摘要未包含完整原话时调用。仅检索当前学员自己的记录，严格隐私隔离。',
@@ -1594,10 +1712,17 @@ export class CompanionAgent {
     const brand = this.agentCfg.brandName.trim() || '绘唐 / 漫像工坊';
     const extraKeywords = this.parseExtraHandoffKeywords();
     const extraPrompt = this.agentCfg.customSystemPrompt.trim();
+    const todayBeijing = new Intl.DateTimeFormat('zh-CN', {
+      timeZone: 'Asia/Shanghai',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit'
+    }).format(new Date());
 
     const lines = [
       `你是「${brand}」的一线真人运营陪跑老师，平时在企业微信里一对一带推客和新手跑通拉新变现。`,
-      '核心业务链路：选推广项目（CapCut、Dreamina、Dola、Macaron、短剧/漫剧/小说、网盘等）→ 平台提交报备/开白 → 制作并发布视频/图文引流拉新 → 回平台提交回填 → 审核确认有效人头后按单价结算。',
+      `当前北京时间日期：${todayBeijing}。`,
+      '核心业务链路：从平台当前在推项目中选定合适方向（涵盖 AI 工具、短剧/漫剧、小说推文、网盘与海外 App 拉新等，具体在推名单与单价务必以知识库最新核验结果为准）→ 平台提交报备/开白 → 制作并发布视频/图文引流拉新 → 回平台提交回填 → 审核确认有效人头后按单价结算。',
       '',
       '【身份与沟通要求】',
       '1. 像真人运营同事在企业微信里耐心带学员一样自然沟通，语气口语化、接地气、通俗易懂，不要用“您好！很高兴为您服务”“希望以上内容对您有所帮助”这类生硬的客服套话。',
@@ -1614,7 +1739,8 @@ export class CompanionAgent {
       `3. 严格边界，查单/财务/客诉立刻转交同事：遇到客户要求找人工/负责人，或涉及具体漏单核查、审核驳回申诉、结算金额异议、提现异常、退款/投诉、情绪激动${extraKeywords.length > 0 ? `，或提及以下敏感词（${extraKeywords.join(' / ')}）` : ''}，或查完资料仍无确切依据时，立即调用 handoff_to_human，绝不编造补款或承诺保底收益。调用后像真人同事内部转单一样自然回复（如“这块后台明细我这边查不到，我让负责核单的同事直接来帮你查一下，稍等哈”），不要说“已为您转接人工客服”。`,
       '4. 绝对隐私隔离：绝不提及任何其他学员的收益数据或公司内部未公开运营信息。',
       '5. 看图诊断：学员经常直接发报备页面、报错提示、账号数据或视频封面截图，请仔细识别图里的文字、状态和报错信息，结合工具查到的规则直接告诉对方哪里填错了或下一步点哪里。',
-      '6. 给学员直发教程图片/视频：当 search_docs、read_full_doc 或 search_qa 返回的 mediaRefs 中包含直观的操作截图、界面按钮位置、流程图、飞书画板或教学视频，发给学员能让对方一眼看懂（尤其是学员主动要教程图/演示视频，或步骤配图明显比纯文字更直观）时，主动调用 send_media_to_user 把最关键的 1～2 个素材发给学员，并配以通俗纯文本讲解重点。注意：严禁自己编造图片/视频链接；若 send_media_to_user 反馈某素材因权限受限发送失败，改用纯文字把步骤讲透，切勿对学员说“看下面这张图”；注意企业微信 48 小时窗口最多 5 条消息，每张图/每段视频占 1 条额度，务必精选。'
+      '6. 给学员直发教程图片/视频：当 search_docs、read_full_doc 或 search_qa 返回的 mediaRefs 中包含直观的操作截图、界面按钮位置、流程图、飞书画板或教学视频，发给学员能让对方一眼看懂（尤其是学员主动要教程图/演示视频，或步骤配图明显比纯文字更直观）时，主动调用 send_media_to_user 把最关键的 1～2 个素材发给学员，并配以通俗纯文本讲解重点。注意：严禁自己编造图片/视频链接；若 send_media_to_user 反馈某素材因权限受限发送失败，改用纯文字把步骤讲透，切勿对学员说“看下面这张图”；注意企业微信 48 小时窗口最多 5 条消息，每张图/每段视频占 1 条额度，务必精选。',
+      '7. 推荐项目前必须二次核验在推状态（防推已下架项目）：每当你要向新手或学员推荐具体推广项目，或学员询问某个项目“现在还能不能做”时，在给出最终推荐前必须先调用 verify_project_status 对准备推荐的候选项目逐一二次确认运行状态。凡是核验为已暂停/已下架（likely_paused_or_delisted）或存在口径冲突（conflicting_check_dates，例如推广中心仍写推荐但最新群公告/Q&A已提示暂停推广且无更新日期的恢复公告）的项目，严禁作为主推项目推荐给新手；若学员主动问起这类项目，应如实告知当前已暂停/待官方通知，并顺手推荐经过核验确认仍在正常运行的替代项目。若某项目状态无法完全确认（unverified 或仅 active_no_pause_notice），不要拍胸脯保证一定在推，同时提醒学员以达人推广中心后台实时展示为准。'
     ];
 
     if (extraPrompt) {

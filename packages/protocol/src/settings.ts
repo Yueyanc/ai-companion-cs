@@ -67,6 +67,9 @@ export const RuntimeSettingsViewSchema = z.object({
 });
 export type RuntimeSettingsView = z.infer<typeof RuntimeSettingsViewSchema>;
 
+export const MAX_CUSTOM_SYSTEM_PROMPT_CHARS = 100_000;
+export const MAX_EXTRA_HANDOFF_KEYWORDS_CHARS = 4_000;
+
 const SecretUpdateSchema = z.string().max(4000).nullable().optional();
 
 export const UpdateLlmProviderInputSchema = z.object({
@@ -126,9 +129,21 @@ export const UpdateRuntimeSettingsInputSchema = z.object({
     .optional(),
   agent: z
     .object({
-      brandName: z.string().max(120).optional(),
-      customSystemPrompt: z.string().max(6000).optional(),
-      extraHandoffKeywords: z.string().max(1000).optional()
+      brandName: z.string().max(120, '平台名称最多 120 字').optional(),
+      customSystemPrompt: z
+        .string()
+        .max(
+          MAX_CUSTOM_SYSTEM_PROMPT_CHARS,
+          `补充提示词最多支持 ${MAX_CUSTOM_SYSTEM_PROMPT_CHARS.toLocaleString()} 字`
+        )
+        .optional(),
+      extraHandoffKeywords: z
+        .string()
+        .max(
+          MAX_EXTRA_HANDOFF_KEYWORDS_CHARS,
+          `转人工敏感词最多支持 ${MAX_EXTRA_HANDOFF_KEYWORDS_CHARS.toLocaleString()} 字`
+        )
+        .optional()
     })
     .optional()
 });

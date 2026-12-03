@@ -3,7 +3,9 @@ import {
   CreateActivationCodeInputSchema,
   CreateKnowledgeSourceInputSchema,
   CreateQaInputSchema,
-  SimulatorSendInputSchema
+  MAX_CUSTOM_SYSTEM_PROMPT_CHARS,
+  SimulatorSendInputSchema,
+  UpdateRuntimeSettingsInputSchema
 } from './index.js';
 
 describe('@companion/protocol schemas', () => {
@@ -36,5 +38,16 @@ describe('@companion/protocol schemas', () => {
       content: '我今天发了第一条图文，曝光只有 180 怎么办？'
     });
     expect(sim.allowedScopes).toEqual(['*']);
+
+    const longPrompt = '详细陪跑规则说明。'.repeat(2000); // 18,000 chars (> old 6,000 cap)
+    const parsedSettings = UpdateRuntimeSettingsInputSchema.parse({
+      agent: { customSystemPrompt: longPrompt }
+    });
+    expect(parsedSettings.agent?.customSystemPrompt?.length).toBe(longPrompt.length);
+
+    const tooLong = UpdateRuntimeSettingsInputSchema.safeParse({
+      agent: { customSystemPrompt: 'a'.repeat(MAX_CUSTOM_SYSTEM_PROMPT_CHARS + 1) }
+    });
+    expect(tooLong.success).toBe(false);
   });
 });
