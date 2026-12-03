@@ -17,7 +17,41 @@ export interface StoredMediaEntry {
 
 export const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 export const MAX_VIDEO_BYTES = 200 * 1024 * 1024;
+export const WECOM_TEMP_MEDIA_MAX_BYTES = 10 * 1024 * 1024;
 const SAFE_MEDIA_ID_RE = /^[a-zA-Z0-9_-]{3,128}$/;
+
+export function isSafePublicHttpUrl(rawUrl: string): boolean {
+  try {
+    const u = new URL(rawUrl);
+    if (u.protocol !== 'https:' && u.protocol !== 'http:') return false;
+    const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    if (
+      !host ||
+      host === 'localhost' ||
+      host.endsWith('.local') ||
+      host.endsWith('.internal') ||
+      host === '0.0.0.0' ||
+      host === '::1' ||
+      host.startsWith('127.') ||
+      host.startsWith('10.') ||
+      host.startsWith('169.254.') ||
+      host.startsWith('192.168.') ||
+      host.startsWith('fc') ||
+      host.startsWith('fd') ||
+      host.startsWith('fe80:')
+    ) {
+      return false;
+    }
+    const m172 = host.match(/^172\.(\d{1,3})\./);
+    if (m172) {
+      const second = Number(m172[1]);
+      if (second >= 16 && second <= 31) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 let ffmpegPathCache: string | null | undefined;
 
@@ -583,6 +617,185 @@ export class MediaStore {
     } catch {
       return [];
     }
+  }
+
+  /**
+   * Prepares an outbound image or video attachment for Enterprise WeChat KF temporary media upload
+   * (`/cgi-bin/media/upload`, strict 10MB cap for both image and MP4 video).
+   * Large videos are transparently transcoded via `ffmpeg` WITH audio preserved so learners receive
+   * a smooth, audible tutorial video within WeCom's 10MB limit.
+   */
+  async prepareForWeComUpload(attachment: MessageAttachment): Promise<{
+    kind: MessageAttachmentKind;
+    buffer: Buffer;
+    mediaType: string;
+    filename: string;
+  }> {
+    const rawUrl = attachment.url.trim();
+    if (!rawUrl) {
+      throw new Error('媒体附件 URL 为空');
+    }
+
+    const safeTargetBytes = 9.5 * 1024 * 1024;
+    const localEntry = await this.resolveLocalUrl(rawUrl);
+
+    if (localEntry) {
+      if (localEntry.kind === 'image') {
+        const buf = await readFile(localEntry.filePath);
+        if (buf.length > WECOM_TEMP_MEDIA_MAX_BYTES) {
+          throw new Error(`图片「${localEntry.filename}」超过企微 10MB 上传限制`);
+        }
+        return {
+          kind: 'image',
+          buffer: buf,
+          mediaType: localEntry.mediaType,
+          filename: localEntry.filename
+        };
+      }
+
+      // Video: keep original if already <= 9.5MB MP4; otherwise transcode with audio preserved
+      if (localEntry.sizeBytes <= safeTargetBytes && localEntry.mediaType === 'video/mp4') {
+        const buf = await readFile(localEntry.filePath);
+        return {
+          kind: 'video',
+          buffer: buf,
+          mediaType: 'video/mp4',
+          filename: localEntry.filename.endsWith('.mp4')
+            ? localEntry.filename
+            : `${localEntry.filename}.mp4`
+        };
+      }
+
+      if (resolveFfmpegBinary()) {
+        const pass1Path = join(this.dir, `${localEntry.id}_wecom.mp4`);
+        if (!existsSync(pass1Path)) {
+          await runFfmpeg(
+            [
+              '-y',
+              '-i',
+              localEntry.filePath,
+              '-vf',
+              "scale='min(720,iw)':-2",
+              '-r',
+              '15',
+              '-c:v',
+              'libx264',
+              '-preset',
+              'veryfast',
+              '-crf',
+              '30',
+              '-c:a',
+              'aac',
+              '-b:a',
+              '64k',
+              '-ac',
+              '1',
+              '-movflags',
+              '+faststart',
+              pass1Path
+            ],
+            120_000
+          );
+        }
+        const st1 = existsSync(pass1Path) ? await stat(pass1Path).catch(() => null) : null;
+        if (st1 && st1.size > 0 && st1.size <= WECOM_TEMP_MEDIA_MAX_BYTES) {
+          const buf = await readFile(pass1Path);
+          return {
+            kind: 'video',
+            buffer: buf,
+            mediaType: 'video/mp4',
+            filename: `${localEntry.id}_wecom.mp4`
+          };
+        }
+
+        // Second tighter pass for longer recordings
+        const pass2Path = join(this.dir, `${localEntry.id}_wecom_lite.mp4`);
+        if (!existsSync(pass2Path)) {
+          await runFfmpeg(
+            [
+              '-y',
+              '-i',
+              localEntry.filePath,
+              '-vf',
+              "scale='min(480,iw)':-2",
+              '-r',
+              '10',
+              '-c:v',
+              'libx264',
+              '-preset',
+              'veryfast',
+              '-crf',
+              '34',
+              '-c:a',
+              'aac',
+              '-b:a',
+              '48k',
+              '-ac',
+              '1',
+              '-movflags',
+              '+faststart',
+              pass2Path
+            ],
+            120_000
+          );
+        }
+        const st2 = existsSync(pass2Path) ? await stat(pass2Path).catch(() => null) : null;
+        if (st2 && st2.size > 0 && st2.size <= WECOM_TEMP_MEDIA_MAX_BYTES) {
+          const buf = await readFile(pass2Path);
+          return {
+            kind: 'video',
+            buffer: buf,
+            mediaType: 'video/mp4',
+            filename: `${localEntry.id}_wecom_lite.mp4`
+          };
+        }
+      }
+
+      const rawBuf = await readFile(localEntry.filePath);
+      if (rawBuf.length > WECOM_TEMP_MEDIA_MAX_BYTES) {
+        throw new Error(`视频「${localEntry.filename}」压缩后仍超过企微 10MB 上传限制`);
+      }
+      return {
+        kind: 'video',
+        buffer: rawBuf,
+        mediaType: localEntry.mediaType,
+        filename: localEntry.filename
+      };
+    }
+
+    if (rawUrl.startsWith('data:')) {
+      const m = rawUrl.match(/^data:([^;,\s]+);base64,([A-Za-z0-9+/=\s]+)$/);
+      if (!m?.[1] || !m[2]) throw new Error('无效的 Base64 媒体数据');
+      const buf = Buffer.from(m[2], 'base64');
+      if (buf.length > WECOM_TEMP_MEDIA_MAX_BYTES) {
+        throw new Error('媒体体积超过企微 10MB 上传限制');
+      }
+      return {
+        kind: attachment.kind,
+        buffer: buf,
+        mediaType: attachment.mediaType || m[1],
+        filename: attachment.filename
+      };
+    }
+
+    if (!isSafePublicHttpUrl(rawUrl)) {
+      throw new Error('不支持向企业微信上传该非公开媒体地址');
+    }
+
+    const res = await fetch(rawUrl, { signal: AbortSignal.timeout(15_000) });
+    if (!res.ok) {
+      throw new Error(`拉取远程媒体失败 (${res.status})`);
+    }
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.length === 0 || buf.length > WECOM_TEMP_MEDIA_MAX_BYTES) {
+      throw new Error('远程媒体为空或超过企微 10MB 上传限制');
+    }
+    return {
+      kind: attachment.kind,
+      buffer: buf,
+      mediaType: res.headers.get('content-type')?.split(';')[0]?.trim() || attachment.mediaType,
+      filename: attachment.filename
+    };
   }
 
   async close(): Promise<void> {

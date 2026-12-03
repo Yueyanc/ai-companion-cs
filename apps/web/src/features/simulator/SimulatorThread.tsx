@@ -12,6 +12,7 @@ import {
   useAuiState,
   type AttachmentAdapter,
   type CompleteAttachment,
+  type FileMessagePartProps,
   type PendingAttachment,
   type ReasoningMessagePartProps,
   type ToolCallMessagePartProps
@@ -401,6 +402,11 @@ const TOOL_META: Record<
     runningLabel: '正在看图识别 SOP 内容…',
     icon: Eye
   },
+  send_media_to_user: {
+    label: '发送图片/视频给学员',
+    runningLabel: '正在准备发送图片/视频…',
+    icon: ImagePlus
+  },
   search_conversation_history: {
     label: '回溯历史聊天记录',
     runningLabel: '正在检索历史聊天记录…',
@@ -488,6 +494,14 @@ function dbMessagesToUiMessages(dbMessages: ConversationMessage[]): UIMessage[] 
         type: 'text',
         text: m.role === 'human_agent' ? `**【人工运营回复】**\n\n${m.content}` : m.content
       });
+      for (const att of m.attachments ?? []) {
+        parts.push({
+          type: 'file',
+          url: toAbsoluteMediaUrl(att.url),
+          mediaType: att.mediaType,
+          filename: att.filename
+        });
+      }
       return {
         id: m.id,
         role: 'assistant' as const,
@@ -553,6 +567,20 @@ function summarizeToolResult(toolName: string, result: unknown): {
     const count = Number(obj.inspectedCount ?? 0);
     return {
       summary: count > 0 ? `已看图识别 ${count} 个文档素材` : '未识别到有效画面信息',
+      docTitles: []
+    };
+  }
+  if (toolName === 'send_media_to_user') {
+    const attached = Array.isArray(obj.attached)
+      ? (obj.attached as Array<{ kind?: string }>)
+      : [];
+    const imgCount = attached.filter(a => a.kind !== 'video').length;
+    const vidCount = attached.filter(a => a.kind === 'video').length;
+    const parts: string[] = [];
+    if (imgCount > 0) parts.push(`${imgCount} 张图片`);
+    if (vidCount > 0) parts.push(`${vidCount} 段视频`);
+    return {
+      summary: parts.length > 0 ? `已发送 ${parts.join('、')}` : '未附带有效图片/视频',
       docTitles: []
     };
   }
@@ -772,11 +800,30 @@ function SimulatorToolCall({
   };
   const Icon = meta.icon;
   const isRunning = status.type === 'running';
-  const isError = status.type === 'incomplete' && status.reason === 'error';
-  const { summary, docTitles } = useMemo(
+  const isError =
+    status.type === 'incomplete' &&
+    (status.reason === 'error' || status.reason === 'other');
+  const isAbortedWithoutResult =
+    !isRunning && !isError && (status.type === 'incomplete' || result === undefined);
+  const statusErrorText =
+    status.type === 'incomplete' && 'error' in status && status.error != null
+      ? typeof status.error === 'string'
+        ? status.error
+        : status.error instanceof Error
+          ? status.error.message
+          : JSON.stringify(status.error)
+      : '';
+  const { summary: rawSummary, docTitles } = useMemo(
     () => (isRunning ? { summary: '', docTitles: [] } : summarizeToolResult(toolName, result)),
     [isRunning, toolName, result]
   );
+  const summary =
+    rawSummary ||
+    (isError
+      ? statusErrorText.slice(0, 80) || '调用失败'
+      : isAbortedWithoutResult
+        ? '未执行完成（调用中断）'
+        : '');
 
   const queryPreview =
     args && typeof args === 'object'
@@ -789,7 +836,11 @@ function SimulatorToolCall({
         'my-1.5 rounded-xl border text-[11.5px] transition-colors',
         isRunning
           ? 'border-[var(--brand-border)] bg-[var(--brand-soft)]/35'
-          : 'border-[var(--border-subtle)] bg-[var(--surface-subtle)]/70'
+          : isError
+            ? 'border-rose-500/30 bg-rose-500/5'
+            : isAbortedWithoutResult
+              ? 'border-amber-500/30 bg-amber-500/5'
+              : 'border-[var(--border-subtle)] bg-[var(--surface-subtle)]/70'
       )}
     >
       <button
@@ -801,6 +852,8 @@ function SimulatorToolCall({
           <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--brand)]" />
         ) : isError ? (
           <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-rose-500" />
+        ) : isAbortedWithoutResult ? (
+          <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-500" />
         ) : (
           <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
         )}
@@ -863,6 +916,15 @@ function SimulatorToolCall({
                   {JSON.stringify(result, null, 2).slice(0, 2000)}
                 </pre>
               </div>
+            ) : !isRunning && (isError || isAbortedWithoutResult) ? (
+              <div>
+                <div className="mb-0.5 text-[10px] font-sans font-semibold text-rose-500">
+                  异常说明
+                </div>
+                <pre className="max-h-32 overflow-auto rounded-lg bg-[var(--surface-canvas)] p-2 whitespace-pre-wrap break-words">
+                  {statusErrorText || '该工具未收到返回结果（模型调用提前中断或参数异常）'}
+                </pre>
+              </div>
             ) : null}
           </div>
         </div>
@@ -878,6 +940,64 @@ function SimulatorMarkdownText() {
       smooth
       className="md-prose text-[13px] leading-relaxed text-[var(--text-primary)]"
     />
+  );
+}
+
+function SimulatorAssistantMediaPart({ data, mimeType, filename }: FileMessagePartProps) {
+  const openPreview = useContext(MediaPreviewContext);
+  const rawUrl = typeof data === 'string' ? data.trim() : '';
+  if (!rawUrl) return null;
+
+  const url = toAbsoluteMediaUrl(rawUrl);
+  const isVideo =
+    isVideoFileOrMeta(mimeType, filename) || VIDEO_EXT_RE.test(rawUrl) || /#video$/i.test(rawUrl);
+  const displayName = filename?.trim() || (isVideo ? 'AI 发送的视频' : 'AI 发送的图片');
+
+  if (isVideo) {
+    return (
+      <div className="my-2 mr-2 inline-block max-w-full align-top">
+        <div className="group relative overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-stone-950 shadow-[var(--shadow-xs)]">
+          <video
+            src={url}
+            controls
+            playsInline
+            preload="metadata"
+            className="block max-h-72 max-w-[360px] bg-black"
+          />
+          <button
+            type="button"
+            onClick={() => openPreview?.({ kind: 'video', url, name: displayName })}
+            title={`全屏播放：${displayName}`}
+            className="pressable absolute right-2 top-2 inline-flex items-center gap-1 rounded-md bg-stone-950/70 px-1.5 py-0.5 text-[10px] text-white opacity-0 transition-opacity group-hover:opacity-100 cursor-pointer"
+          >
+            <Maximize2 className="h-2.5 w-2.5" />
+            放大
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="my-2 mr-2 inline-block max-w-full align-top">
+      <button
+        type="button"
+        onClick={() => openPreview?.({ kind: 'image', url, name: displayName })}
+        title={`查看大图：${displayName}`}
+        className="group relative block max-h-64 max-w-[320px] cursor-pointer overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-subtle)] shadow-[var(--shadow-xs)]"
+      >
+        <img
+          src={url}
+          alt={displayName}
+          loading="lazy"
+          className="block max-h-64 max-w-[320px] object-contain transition-transform duration-200 group-hover:scale-[1.015]"
+        />
+        <span className="pointer-events-none absolute right-2 bottom-2 inline-flex items-center gap-1 rounded-md bg-stone-950/65 px-1.5 py-0.5 text-[10px] text-white opacity-0 transition-opacity group-hover:opacity-100">
+          <ZoomIn className="h-2.5 w-2.5" />
+          查看大图
+        </span>
+      </button>
+    </div>
   );
 }
 
@@ -988,6 +1108,7 @@ function AssistantMessage() {
               Empty: SuppressEmptyPart,
               Reasoning: SimulatorReasoning,
               Text: SimulatorMarkdownText,
+              File: SimulatorAssistantMediaPart,
               tools: { Fallback: SimulatorToolCall }
             }}
           />

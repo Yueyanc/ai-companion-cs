@@ -29,6 +29,7 @@ import type {
 import { z } from 'zod';
 import type { FeishuSyncClient } from '../channels/feishu-sync-client.js';
 import {
+  isSafePublicHttpUrl,
   MAX_IMAGE_BYTES,
   MAX_VIDEO_BYTES,
   type MediaStore,
@@ -46,6 +47,10 @@ import {
   describeMediaWithMultimodalLlm,
   type MultimodalVideoPayload
 } from './multimodal-provider.js';
+import {
+  buildRecoverySynthesisMessages,
+  inspectTurnCompletion
+} from './turn-recovery.js';
 import {
   buildMultimodalUserMessage,
   type TurnSteeringSession
@@ -81,6 +86,7 @@ export interface HandoffNotifier {
 export interface AgentTurnOutput {
   replyText: string;
   reasoningText?: string;
+  attachments: MessageAttachment[];
   handedOff: boolean;
   handoffReason: string | null;
   toolTraces: ToolTraceEntry[];
@@ -203,6 +209,7 @@ export class CompanionAgent {
       const redeem = await this.clientRepo.redeemActivationCode(client.id, codeMatch[1]);
       return {
         replyText: redeem.message,
+        attachments: [],
         handedOff: false,
         handoffReason: null,
         toolTraces: [
@@ -223,6 +230,7 @@ export class CompanionAgent {
     if (!quota.allowed) {
       return {
         replyText: quota.reason ?? '今天的咨询次数到上限了，有急事直接说一声，我让同事先帮你看。',
+        attachments: [],
         handedOff: false,
         handoffReason: null,
         toolTraces: [],
@@ -233,6 +241,7 @@ export class CompanionAgent {
 
     const toolTraces: ToolTraceEntry[] = [];
     const citations: CitationRef[] = [];
+    const outboundAttachments: MessageAttachment[] = [];
     const handoffState = { handedOff: false, handoffReason: null as string | null };
 
     // Offline / no-LLM-key local preview mode (still exercises real hybrid pgvector retrieval + handoff!)
@@ -276,6 +285,7 @@ export class CompanionAgent {
       conversation,
       toolTraces,
       citations,
+      outboundAttachments,
       handoffState
     });
 
@@ -293,16 +303,66 @@ export class CompanionAgent {
       ...(steeringSession ? { experimental_steering: steeringSession.steering } : {})
     });
 
-    const cleanedText = stripMarkdownToPlainText(result.text);
+    let cleanedText = stripMarkdownToPlainText(result.text);
+    let reasoningText = result.reasoningText?.trim() ?? '';
+    const diagnostics = inspectTurnCompletion({
+      steps: result.steps,
+      finishReason: result.finishReason,
+      rawFinishReason: result.rawFinishReason
+    });
+
+    if (!cleanedText || diagnostics.abnormal) {
+      console.warn('[CompanionAgent] handleCustomerTurn abnormal/empty completion:', {
+        model: this.llmCfg.model,
+        cleanedTextLen: cleanedText.length,
+        executedTools: toolTraces.map(t => t.toolName),
+        ...diagnostics
+      });
+    }
+
+    if (!cleanedText && !handoffState.handedOff) {
+      try {
+        const { messages: recoveryMessages, extractedToolCount } = buildRecoverySynthesisMessages({
+          history,
+          responseMessages: result.response.messages,
+          outboundAttachmentsCount: outboundAttachments.length
+        });
+        const recovery = await generateText({
+          model,
+          system: systemPrompt,
+          messages: recoveryMessages,
+          temperature: 0.4
+        });
+        const recoveredText = stripMarkdownToPlainText(recovery.text);
+        if (recoveredText) {
+          cleanedText = recoveredText;
+          const extraReasoning = recovery.reasoningText?.trim() ?? '';
+          if (extraReasoning) {
+            reasoningText = reasoningText
+              ? `${reasoningText}\n\n${extraReasoning}`
+              : extraReasoning;
+          }
+          console.info(
+            `[CompanionAgent] handleCustomerTurn recovered reply via synthesis (${recoveredText.length} chars, ${extractedToolCount} tool digests)`
+          );
+        }
+      } catch (err) {
+        console.error('[CompanionAgent] handleCustomerTurn recovery synthesis failed:', err);
+      }
+    }
+
     const finalReply =
       cleanedText ||
-      (handoffState.handedOff
-        ? '这块我让负责的同事直接来帮你核实处理，稍等会儿哈。'
-        : '收到，我核实一下马上回你。');
+      (outboundAttachments.length > 0
+        ? '图片/视频发你了，按里面步骤操作就行，有卡点随时发我。'
+        : handoffState.handedOff
+          ? '这块我让负责的同事直接来帮你核实处理，稍等会儿哈。'
+          : '收到，我核实一下马上回你。');
 
     return {
       replyText: finalReply,
-      reasoningText: result.reasoningText?.trim() ?? '',
+      reasoningText,
+      attachments: outboundAttachments,
       handedOff: handoffState.handedOff,
       handoffReason: handoffState.handoffReason,
       toolTraces,
@@ -377,6 +437,7 @@ export class CompanionAgent {
           writeSyntheticTurn(writer, redeem.message, traces);
           await params.onComplete({
             replyText: redeem.message,
+            attachments: [],
             handedOff: false,
             handoffReason: null,
             toolTraces: traces,
@@ -394,6 +455,7 @@ export class CompanionAgent {
           writeSyntheticTurn(writer, msg);
           await params.onComplete({
             replyText: msg,
+            attachments: [],
             handedOff: false,
             handoffReason: null,
             toolTraces: [],
@@ -405,6 +467,7 @@ export class CompanionAgent {
 
         const toolTraces: ToolTraceEntry[] = [];
         const citations: CitationRef[] = [];
+        const outboundAttachments: MessageAttachment[] = [];
         const handoffState = { handedOff: false, handoffReason: null as string | null };
 
         // 2. Offline fallback mode (still streams tool pills + retrieved snippets cleanly!)
@@ -452,6 +515,7 @@ export class CompanionAgent {
           conversation,
           toolTraces,
           citations,
+          outboundAttachments,
           handoffState
         });
 
@@ -489,12 +553,28 @@ export class CompanionAgent {
           })
           .pipeThrough(createPlainTextUIMessageTransform());
 
+        const startedToolCalls = new Map<string, string>();
+        const availableToolCalls = new Map<string, string>();
+        const settledToolCalls = new Set<string>();
+
         try {
           const reader = uiStream.getReader();
           try {
             while (true) {
               const { done, value } = await reader.read();
               if (done) break;
+              if (value.type === 'tool-input-start') {
+                startedToolCalls.set(value.toolCallId, value.toolName);
+              } else if (value.type === 'tool-input-available') {
+                availableToolCalls.set(value.toolCallId, value.toolName);
+              } else if (
+                value.type === 'tool-output-available' ||
+                value.type === 'tool-output-error' ||
+                value.type === 'tool-output-denied' ||
+                value.type === 'tool-input-error'
+              ) {
+                settledToolCalls.add(value.toolCallId);
+              }
               if (value.type === 'steering-message') {
                 const preview = summarizeSteeringParts(
                   (value as { parts?: unknown }).parts
@@ -537,17 +617,143 @@ export class CompanionAgent {
             return;
           }
 
-          const [rawTextRes, rawReasoningRes] = await Promise.all([
+          // Mark any dangling/unexecuted tool calls explicitly so the UI never displays a fake green check
+          for (const [toolCallId] of availableToolCalls) {
+            if (!settledToolCalls.has(toolCallId)) {
+              settledToolCalls.add(toolCallId);
+              writer.write({
+                type: 'tool-output-error',
+                toolCallId,
+                errorText: '该工具未执行完成（模型中断或参数异常），已基于已查资料自动继续整理回复'
+              });
+            }
+          }
+          for (const [toolCallId, toolName] of startedToolCalls) {
+            if (!settledToolCalls.has(toolCallId)) {
+              settledToolCalls.add(toolCallId);
+              writer.write({
+                type: 'tool-input-error',
+                toolCallId,
+                toolName,
+                input: {},
+                errorText: '该工具调用参数未传输完成（上游流提前中断），已自动继续整理回复'
+              });
+            }
+          }
+
+          const [
+            rawTextRes,
+            rawReasoningRes,
+            stepsRes,
+            responseRes,
+            finishReasonRes,
+            rawFinishReasonRes
+          ] = await Promise.all([
             result.text,
-            result.reasoningText
+            result.reasoningText,
+            result.steps,
+            result.response,
+            result.finishReason,
+            result.rawFinishReason
           ]);
-          const cleanedText = stripMarkdownToPlainText(rawTextRes);
-          const reasoningText = rawReasoningRes?.trim() ?? '';
+          let cleanedText = stripMarkdownToPlainText(rawTextRes);
+          let reasoningText = rawReasoningRes?.trim() ?? '';
+
+          const diagnostics = inspectTurnCompletion({
+            steps: stepsRes,
+            finishReason: finishReasonRes,
+            rawFinishReason: rawFinishReasonRes
+          });
+          if (!cleanedText || diagnostics.abnormal) {
+            console.warn('[CompanionAgent] streamCustomerTurn abnormal/empty completion:', {
+              model: this.llmCfg.model,
+              cleanedTextLen: cleanedText.length,
+              executedTools: toolTraces.map(t => t.toolName),
+              ...diagnostics
+            });
+          }
+
+          if (!cleanedText && !handoffState.handedOff && !params.abortSignal?.aborted) {
+            try {
+              const { messages: recoveryMessages, extractedToolCount } =
+                buildRecoverySynthesisMessages({
+                  history,
+                  responseMessages: responseRes.messages,
+                  outboundAttachmentsCount: outboundAttachments.length
+                });
+              let recoveryError: unknown = null;
+              const recoveryResult = streamText({
+                model,
+                system: systemPrompt,
+                messages: recoveryMessages,
+                temperature: 0.4,
+                abortSignal: params.abortSignal,
+                onError: ({ error }) => {
+                  recoveryError = error;
+                  console.error('[CompanionAgent] recovery synthesis streamText error:', error);
+                }
+              });
+
+              const recoveryUiStream = recoveryResult
+                .toUIMessageStream({
+                  sendStart: false,
+                  sendFinish: false,
+                  sendReasoning: true,
+                  onError: err => {
+                    recoveryError = err;
+                    return formatLlmStreamError(err);
+                  }
+                })
+                .pipeThrough(createPlainTextUIMessageTransform());
+
+              const recoveryReader = recoveryUiStream.getReader();
+              try {
+                while (true) {
+                  const { done, value } = await recoveryReader.read();
+                  if (done) break;
+                  if (value.type === 'error') continue;
+                  writer.write(value);
+                }
+              } finally {
+                recoveryReader.releaseLock();
+              }
+
+              if (!recoveryError && !params.abortSignal?.aborted) {
+                const [recText, recReasoning] = await Promise.all([
+                  recoveryResult.text,
+                  recoveryResult.reasoningText
+                ]);
+                const recoveredCleaned = stripMarkdownToPlainText(recText);
+                if (recoveredCleaned) {
+                  cleanedText = recoveredCleaned;
+                  const extraReasoning = recReasoning?.trim() ?? '';
+                  if (extraReasoning) {
+                    reasoningText = reasoningText
+                      ? `${reasoningText}\n\n${extraReasoning}`
+                      : extraReasoning;
+                  }
+                  console.info(
+                    `[CompanionAgent] streamCustomerTurn recovered reply via synthesis (${recoveredCleaned.length} chars, ${extractedToolCount} tool digests)`
+                  );
+                }
+              }
+            } catch (recErr) {
+              console.error('[CompanionAgent] streamCustomerTurn recovery synthesis failed:', recErr);
+            }
+          }
+
+          if (params.abortSignal?.aborted) {
+            writer.write({ type: 'finish', finishReason: 'stop' });
+            return;
+          }
+
           const finalReply =
             cleanedText ||
-            (handoffState.handedOff
-              ? '这块我让负责的同事直接来帮你核实处理，稍等会儿哈。'
-              : '收到，我核实一下马上回你。');
+            (outboundAttachments.length > 0
+              ? '图片/视频发你了，按里面步骤操作就行，有卡点随时发我。'
+              : handoffState.handedOff
+                ? '这块我让负责的同事直接来帮你核实处理，稍等会儿哈。'
+                : '收到，我核实一下马上回你。');
 
           if (!cleanedText) {
             const fallbackId = `txt_fb_${Date.now()}`;
@@ -556,11 +762,20 @@ export class CompanionAgent {
             writer.write({ type: 'text-end', id: fallbackId });
           }
 
+          for (const att of outboundAttachments) {
+            writer.write({
+              type: 'file',
+              url: att.url,
+              mediaType: att.mediaType
+            });
+          }
+
           writer.write({ type: 'finish', finishReason: 'stop' });
 
           await params.onComplete({
             replyText: finalReply,
             reasoningText,
+            attachments: outboundAttachments,
             handedOff: handoffState.handedOff,
             handoffReason: handoffState.handoffReason,
             toolTraces,
@@ -613,7 +828,13 @@ export class CompanionAgent {
           })
         );
       } else {
-        history.push({ role: 'assistant', content: prunedContent });
+        const sentMediaNote =
+          m.attachments.length > 0
+            ? `\n[本轮已发送给学员的媒体：${m.attachments
+                .map(a => `${a.kind === 'video' ? '视频' : '图片'}(${a.filename})`)
+                .join('、')}]`
+            : '';
+        history.push({ role: 'assistant', content: `${prunedContent}${sentMediaNote}`.trim() });
       }
     }
 
@@ -643,9 +864,10 @@ export class CompanionAgent {
     conversation: Conversation;
     toolTraces: ToolTraceEntry[];
     citations: CitationRef[];
+    outboundAttachments: MessageAttachment[];
     handoffState: { handedOff: boolean; handoffReason: string | null };
   }) {
-    const { client, conversation, toolTraces, citations, handoffState } = ctx;
+    const { client, conversation, toolTraces, citations, outboundAttachments, handoffState } = ctx;
     const recordTrace = async <R>(
       toolName: string,
       args: Record<string, unknown>,
@@ -770,7 +992,7 @@ export class CompanionAgent {
       const localEntry = await this.mediaStore.resolveLocalUrl(withoutHash);
       if (localEntry) return this.mediaStore.toAttachment(localEntry);
 
-      if (/^https?:\/\//i.test(withoutHash)) {
+      if (/^https?:\/\//i.test(withoutHash) && isSafePublicHttpUrl(withoutHash)) {
         const isVideo = hasVideoHash || /\.(mp4|mov|webm|m4v|mkv|avi)(?:$|\?)/i.test(withoutHash);
         return {
           kind: isVideo ? 'video' : 'image',
@@ -786,7 +1008,7 @@ export class CompanionAgent {
     return {
       search_qa: tool({
         description:
-          '优先检索已审核上架的精选标准 Q&A 话术库（高精准度）。回答客户业务/运营问题前应先查此库。',
+          '优先检索已审核上架的精选标准 Q&A 话术库（高精准度）。回答客户业务/运营问题前应先查此库。若命中的条目带有 mediaRefs（相关截图/教学视频），可调用 inspect_doc_media 看清细节，或直接用 send_media_to_user 发给学员。',
         inputSchema: z.object({
           query: z.string().min(1).describe('提炼后的客户核心问题关键词')
         }),
@@ -811,10 +1033,29 @@ export class CompanionAgent {
                   minScore: 0.25
                 }
               );
-              const hits = rerankRes.items.map(r => ({
-                ...r.item,
-                score: rerankRes.usedRerankApi ? r.score : r.item.score
-              }));
+              const hits = await Promise.all(
+                rerankRes.items.map(async r => {
+                  const mediaRefs = formatDocMediaRefs(r.item.answer);
+                  const seenUrls = new Set(mediaRefs.map(m => m.url));
+                  const fullQa = await this.knowledgeRepo.getQaById(r.item.id).catch(() => null);
+                  for (const ev of fullQa?.sourceEvidence ?? []) {
+                    for (const att of ev.attachments ?? []) {
+                      if (!att.url || seenUrls.has(att.url)) continue;
+                      seenUrls.add(att.url);
+                      mediaRefs.push({
+                        url: att.url,
+                        kind: att.kind === 'video' ? 'video' : 'image',
+                        label: att.filename || (att.kind === 'video' ? '群教学视频' : '群原图截图')
+                      });
+                    }
+                  }
+                  return {
+                    ...r.item,
+                    score: rerankRes.usedRerankApi ? r.score : r.item.score,
+                    ...(mediaRefs.length > 0 ? { mediaRefs: mediaRefs.slice(0, 8) } : {})
+                  };
+                })
+              );
               for (const h of hits.slice(0, 3)) {
                 if (!citations.some(c => c.kind === 'qa' && c.id === h.id)) {
                   citations.push({ kind: 'qa', id: h.id, title: h.question, score: h.score });
@@ -1029,6 +1270,94 @@ export class CompanionAgent {
               if ('error' in res && res.error) return String(res.error);
               const count = Number(res.inspectedCount ?? 0);
               return count > 0 ? `已识别 ${count} 个文档图片/视频内容` : '未识别到有效画面信息';
+            }
+          )
+      }),
+
+      send_media_to_user: tool({
+        description:
+          '把知识库 SOP 文档或精选 Q&A 中匹配的图片、操作截图、流程图、飞书画板或教学视频直接发送给学员（随本轮文字回复一起送达企业微信和模拟器）。只允许传来自 search_docs / read_full_doc / search_qa 返回的真实 mediaRefs 路径，严禁编造 URL；单次最多发 3 个，优先精选最直观的 1～2 个（企业微信 48 小时窗口最多发 5 条消息，每张图/每段视频占 1 条额度）。',
+        inputSchema: z.object({
+          mediaUrls: z
+            .array(z.string().min(1))
+            .min(1)
+            .max(3)
+            .describe('从 search_docs / read_full_doc / search_qa 的 mediaRefs 或正文提取的媒体路径（最多 3 个）'),
+          reason: z
+            .string()
+            .max(200)
+            .optional()
+            .describe('简述发送这些图片/视频的目的，例如：展示报备按钮位置或实操演示视频')
+        }),
+        execute: async ({ mediaUrls, reason }) =>
+          recordTrace(
+            'send_media_to_user',
+            { mediaUrls, ...(reason ? { reason } : {}) },
+            async () => {
+              const MAX_TURN_ATTACHMENTS = 4;
+              const uniqueUrls = Array.from(
+                new Set(mediaUrls.map(u => u.trim()).filter(Boolean))
+              ).slice(0, 3);
+              const attached: Array<{
+                kind: 'image' | 'video';
+                url: string;
+                filename: string;
+                mediaType: string;
+              }> = [];
+              const failed: Array<{ url: string; reason: string }> = [];
+
+              for (const rawUrl of uniqueUrls) {
+                if (outboundAttachments.length >= MAX_TURN_ATTACHMENTS) {
+                  failed.push({
+                    url: rawUrl,
+                    reason: `单轮最多附带 ${MAX_TURN_ATTACHMENTS} 个图片/视频，已达上限`
+                  });
+                  continue;
+                }
+                const resolved = await resolveDocMediaAttachment(rawUrl);
+                if (!resolved) {
+                  failed.push({
+                    url: rawUrl,
+                    reason:
+                      '该素材无法下载或无访问权限（可能受飞书文档下载限制或地址无效），请改用文字详细描述步骤'
+                  });
+                  continue;
+                }
+                if (outboundAttachments.some(a => a.url === resolved.url)) {
+                  attached.push({
+                    kind: resolved.kind,
+                    url: resolved.url,
+                    filename: resolved.filename,
+                    mediaType: resolved.mediaType
+                  });
+                  continue;
+                }
+                outboundAttachments.push(resolved);
+                attached.push({
+                  kind: resolved.kind,
+                  url: resolved.url,
+                  filename: resolved.filename,
+                  mediaType: resolved.mediaType
+                });
+              }
+
+              return {
+                ok: attached.length > 0,
+                attachedCount: attached.length,
+                attached,
+                ...(failed.length > 0 ? { failed } : {})
+              };
+            },
+            res => {
+              if (res.attachedCount === 0) {
+                return res.failed?.[0]?.reason || '未成功附加可发送的图片/视频';
+              }
+              const imgCount = res.attached.filter(a => a.kind !== 'video').length;
+              const vidCount = res.attached.filter(a => a.kind === 'video').length;
+              const parts: string[] = [];
+              if (imgCount > 0) parts.push(`${imgCount} 张图片`);
+              if (vidCount > 0) parts.push(`${vidCount} 段视频`);
+              return `已附带发送 ${parts.join('、')}${res.failed?.length ? `（${res.failed.length} 个未加载成功）` : ''}`;
             }
           )
       }),
@@ -1283,7 +1612,8 @@ export class CompanionAgent {
       '2. 顺手沉淀档案、跟进与历史回溯：学员说出主推项目、发布平台（抖音/小红书/TikTok/快手等）、当前卡点或出单进度时，调 update_client_memory 记下来；约定交作业或复盘时间时调 schedule_followup；若学员提及更早期对话里的具体链接、报错、账号或你以前给过的方案而近期窗口和摘要里信息不全，主动调 search_conversation_history 回溯原话再回答。',
       `3. 严格边界，查单/财务/客诉立刻转交同事：遇到客户要求找人工/负责人，或涉及具体漏单核查、审核驳回申诉、结算金额异议、提现异常、退款/投诉、情绪激动${extraKeywords.length > 0 ? `，或提及以下敏感词（${extraKeywords.join(' / ')}）` : ''}，或查完资料仍无确切依据时，立即调用 handoff_to_human，绝不编造补款或承诺保底收益。调用后像真人同事内部转单一样自然回复（如“这块后台明细我这边查不到，我让负责核单的同事直接来帮你查一下，稍等哈”），不要说“已为您转接人工客服”。`,
       '4. 绝对隐私隔离：绝不提及任何其他学员的收益数据或公司内部未公开运营信息。',
-      '5. 看图诊断：学员经常直接发报备页面、报错提示、账号数据或视频封面截图，请仔细识别图里的文字、状态和报错信息，结合工具查到的规则直接告诉对方哪里填错了或下一步点哪里。'
+      '5. 看图诊断：学员经常直接发报备页面、报错提示、账号数据或视频封面截图，请仔细识别图里的文字、状态和报错信息，结合工具查到的规则直接告诉对方哪里填错了或下一步点哪里。',
+      '6. 给学员直发教程图片/视频：当 search_docs、read_full_doc 或 search_qa 返回的 mediaRefs 中包含直观的操作截图、界面按钮位置、流程图、飞书画板或教学视频，发给学员能让对方一眼看懂（尤其是学员主动要教程图/演示视频，或步骤配图明显比纯文字更直观）时，主动调用 send_media_to_user 把最关键的 1～2 个素材发给学员，并配以通俗纯文本讲解重点。注意：严禁自己编造图片/视频链接；若 send_media_to_user 反馈某素材因权限受限发送失败，改用纯文字把步骤讲透，切勿对学员说“看下面这张图”；注意企业微信 48 小时窗口最多 5 条消息，每张图/每段视频占 1 条额度，务必精选。'
     ];
 
     if (extraPrompt) {
@@ -1351,6 +1681,7 @@ export class CompanionAgent {
       });
       return {
         replyText: '收到，这块我让负责的同事直接来帮你核实处理，稍等会儿哈。',
+        attachments: [],
         handedOff: true,
         handoffReason: reason,
         toolTraces,
@@ -1370,6 +1701,7 @@ export class CompanionAgent {
             : `${attachments.length} 张图片`;
       return {
         replyText: `已收到你发的${mediaDesc}，但当前未配置多模态大模型 Key，配好 LLM 后就能直接看图/看视频排查问题啦。`,
+        attachments: [],
         handedOff: false,
         handoffReason: null,
         toolTraces,
@@ -1418,6 +1750,7 @@ export class CompanionAgent {
       });
       return {
         replyText: `${stripMarkdownToPlainText(qaHits[0].answer)}\n\n（当前未配置 LLM_API_KEY，已直接命中精选 Q&A 库回复；配好模型 API 后将开启完整陪跑推理）`,
+        attachments: [],
         handedOff: false,
         handoffReason: null,
         toolTraces,
@@ -1435,6 +1768,7 @@ export class CompanionAgent {
       });
       return {
         replyText: `参考《${docHits[0].docTitle}》：\n${stripMarkdownToPlainText(docHits[0].content).slice(0, 420)}\n\n（当前未配置 LLM_API_KEY，以上为混合检索命中的原文片段；配置后将自动口语化解答）`,
+        attachments: [],
         handedOff: false,
         handoffReason: null,
         toolTraces,
@@ -1446,6 +1780,7 @@ export class CompanionAgent {
     return {
       replyText:
         '当前知识库中暂未匹配到相关内容，且尚未配置 LLM_API_KEY。你可以先在「飞书知识库」或「Q&A 审核台」录入一条运营 SOP 后再试！',
+      attachments: [],
       handedOff: false,
       handoffReason: null,
       toolTraces,

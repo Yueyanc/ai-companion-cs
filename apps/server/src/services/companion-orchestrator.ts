@@ -3117,6 +3117,7 @@ export class CompanionOrchestrator implements HandoffNotifier {
       role: 'assistant',
       content: agentOutput.replyText,
       reasoningText: agentOutput.reasoningText,
+      attachments: agentOutput.attachments,
       toolTraces: agentOutput.toolTraces,
       citations: agentOutput.citations,
       modelUsed: agentOutput.modelUsed
@@ -3131,6 +3132,49 @@ export class CompanionOrchestrator implements HandoffNotifier {
           externalUserId: client.externalUserId,
           content: agentOutput.replyText
         });
+      }
+
+      if (agentOutput.attachments.length > 0 && this.mediaStore) {
+        for (const att of agentOutput.attachments) {
+          const hasMediaQuota = await this.clientRepo.consumeWeComWindowQuota(client.id);
+          if (!hasMediaQuota) {
+            console.warn(
+              `[CompanionOrchestrator] WeCom 48h/5-msg window exhausted for client ${client.id}; skipped remaining outbound media`
+            );
+            break;
+          }
+          try {
+            const prepared = await this.mediaStore.prepareForWeComUpload(att);
+            const uploaded = await this.wecomClient.uploadTempMedia({
+              type: prepared.kind,
+              buffer: prepared.buffer,
+              filename: prepared.filename,
+              mediaType: prepared.mediaType
+            });
+            if (!uploaded.ok || !uploaded.mediaId) {
+              console.warn(
+                `[CompanionOrchestrator] WeCom temp media upload failed (${att.filename}): ${uploaded.error ?? 'unknown'}`
+              );
+              continue;
+            }
+            const sent = await this.wecomClient.sendMediaMessage({
+              openKfId: client.openKfId,
+              externalUserId: client.externalUserId,
+              kind: prepared.kind,
+              mediaId: uploaded.mediaId
+            });
+            if (!sent.ok) {
+              console.warn(
+                `[CompanionOrchestrator] WeCom send ${prepared.kind} failed (${att.filename}): ${sent.error ?? 'unknown'}`
+              );
+            }
+          } catch (err) {
+            console.warn(
+              `[CompanionOrchestrator] Failed to deliver outbound media (${att.filename}) via WeCom:`,
+              err instanceof Error ? err.message : String(err)
+            );
+          }
+        }
       }
     }
 
@@ -3237,6 +3281,7 @@ export class CompanionOrchestrator implements HandoffNotifier {
           role: 'assistant',
           content: output.replyText,
           reasoningText: output.reasoningText,
+          attachments: output.attachments,
           toolTraces: output.toolTraces,
           citations: output.citations,
           modelUsed: output.modelUsed

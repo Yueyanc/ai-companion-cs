@@ -268,6 +268,125 @@ export class WeComKfClient {
   }
 
   /**
+   * 2b. `media/upload`: Uploads a temporary image (<=10MB) or MP4 video (<=10MB) to Enterprise WeChat
+   * and returns the temporary `media_id` (valid for 3 days) for `kf/send_msg`.
+   */
+  async uploadTempMedia(params: {
+    type: 'image' | 'video';
+    buffer: Buffer;
+    filename: string;
+    mediaType: string;
+  }): Promise<{ ok: boolean; mediaId?: string; error?: string }> {
+    if (!this.isConfigured()) {
+      return { ok: false, error: '未配置企业微信「微信客服」凭据' };
+    }
+    try {
+      const accessToken = await this.getAccessToken();
+      const form = new FormData();
+      const safeName =
+        params.filename.trim().replace(/["\r\n]/g, '') ||
+        (params.type === 'video' ? 'video.mp4' : 'image.jpg');
+      form.append(
+        'media',
+        new Blob([new Uint8Array(params.buffer)], {
+          type: params.mediaType || (params.type === 'video' ? 'video/mp4' : 'image/jpeg')
+        }),
+        safeName
+      );
+
+      const res = await fetch(
+        `${WECOM_API_BASE}/media/upload?access_token=${encodeURIComponent(accessToken)}&type=${encodeURIComponent(params.type)}`,
+        {
+          method: 'POST',
+          body: form
+        }
+      );
+      const json = (await res.json()) as {
+        errcode?: number;
+        errmsg?: string;
+        media_id?: string;
+      };
+      if (!res.ok || json.errcode !== 0 || !json.media_id) {
+        return {
+          ok: false,
+          error: json.errmsg || `media/upload 上传失败 (${json.errcode ?? res.status})`
+        };
+      }
+      return { ok: true, mediaId: json.media_id };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : '企微临时素材上传异常'
+      };
+    }
+  }
+
+  /**
+   * 2c. `kf/send_msg` (image / video): Sends a previously uploaded temporary image or video to a customer.
+   */
+  async sendMediaMessage(params: {
+    openKfId: string;
+    externalUserId: string;
+    kind: 'image' | 'video';
+    mediaId: string;
+    msgid?: string;
+  }): Promise<{ ok: boolean; msgid?: string; error?: string }> {
+    if (!this.isConfigured()) {
+      return { ok: false, error: '未配置企业微信「微信客服」凭据' };
+    }
+    try {
+      const accessToken = await this.getAccessToken();
+      const payload: Record<string, unknown> = {
+        touser: params.externalUserId,
+        open_kfid: params.openKfId,
+        msgtype: params.kind,
+        [params.kind]: { media_id: params.mediaId }
+      };
+      if (params.msgid) payload.msgid = params.msgid;
+
+      const res = await fetch(
+        `${WECOM_API_BASE}/kf/send_msg?access_token=${encodeURIComponent(accessToken)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        }
+      );
+      const json = (await res.json()) as { errcode?: number; errmsg?: string; msgid?: string };
+      if (!res.ok || json.errcode !== 0) {
+        return {
+          ok: false,
+          error: json.errmsg || `kf/send_msg (${params.kind}) 返回错误 (${json.errcode ?? res.status})`
+        };
+      }
+      return { ok: true, msgid: json.msgid };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : '微信客服发送媒体消息异常'
+      };
+    }
+  }
+
+  sendImageMessage(params: {
+    openKfId: string;
+    externalUserId: string;
+    mediaId: string;
+    msgid?: string;
+  }) {
+    return this.sendMediaMessage({ ...params, kind: 'image' });
+  }
+
+  sendVideoMessage(params: {
+    openKfId: string;
+    externalUserId: string;
+    mediaId: string;
+    msgid?: string;
+  }) {
+    return this.sendMediaMessage({ ...params, kind: 'video' });
+  }
+
+  /**
    * 3. `kf/service_state/get`: Queries current session reception state (0/1/2/3/4).
    */
   async getServiceState(params: {
