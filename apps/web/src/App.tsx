@@ -1,7 +1,7 @@
 import type { UserRole } from '@companion/protocol';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Component, lazy, Suspense, useEffect, useState, type ErrorInfo, type ReactNode } from 'react';
-import { Navigate, Route, Routes } from 'react-router';
+import { Navigate, Route, Routes, useLocation } from 'react-router';
 import { Toaster, toast } from 'sonner';
 import { companionApi, setUnauthorizedHandler } from './api/client';
 import { AppShell } from './components/layout/AppShell';
@@ -41,6 +41,11 @@ const PersonalPlansView = lazy(() =>
 const SettingsView = lazy(() =>
   import('./features/settings/SettingsView').then(m => ({
     default: m.SettingsView
+  }))
+);
+const PublicWebChatView = lazy(() =>
+  import('./features/public-chat/PublicWebChatView').then(m => ({
+    default: m.PublicWebChatView
   }))
 );
 
@@ -99,6 +104,29 @@ class AppErrorBoundary extends Component<
 }
 
 export function App() {
+  const location = useLocation();
+  const { resolvedTheme } = useTheme();
+  const isPublicChatRoute =
+    location.pathname === '/chat' ||
+    location.pathname.startsWith('/chat/') ||
+    location.pathname === '/support' ||
+    location.pathname.startsWith('/support/');
+
+  if (isPublicChatRoute) {
+    return (
+      <AppErrorBoundary>
+        <Suspense fallback={<div className="h-[100dvh] bg-[var(--surface-canvas)]" />}>
+          <PublicWebChatView />
+        </Suspense>
+        <Toaster theme={resolvedTheme} richColors position="top-center" />
+      </AppErrorBoundary>
+    );
+  }
+
+  return <AdminWorkspaceApp />;
+}
+
+function AdminWorkspaceApp() {
   const { resolvedTheme } = useTheme();
   const qc = useQueryClient();
   const [changePwdOpen, setChangePwdOpen] = useState(false);

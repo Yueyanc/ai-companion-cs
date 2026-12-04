@@ -25,6 +25,7 @@ import { registerClientRoutes } from './routes/client-routes.js';
 import { registerConversationRoutes } from './routes/conversation-routes.js';
 import { registerKnowledgeRoutes } from './routes/knowledge-routes.js';
 import { registerMediaRoutes } from './routes/media-routes.js';
+import { registerPublicChatRoutes } from './routes/public-chat-routes.js';
 import { registerSettingsRoutes } from './routes/settings-routes.js';
 import { registerSystemRoutes } from './routes/system-routes.js';
 import { registerTaskRoutes } from './routes/task-routes.js';
@@ -188,6 +189,15 @@ export async function createCompanionServer(
   registerWeComKfRoutes(app, { wecomClient, orchestrator });
   registerKnowledgeRoutes(app, { knowledgeRepo, embedder, orchestrator, feishuAuthManager, mediaStore });
   registerMediaRoutes(app, { mediaStore, feishuClient });
+  registerPublicChatRoutes(app, {
+    authManager,
+    clientRepo,
+    conversationRepo,
+    orchestrator,
+    mediaStore,
+    feishuClient,
+    getBrandName: () => config.agent.brandName
+  });
   registerClientRoutes(app, { clientRepo, followupRepo, orchestrator });
   registerConversationRoutes(app, {
     db,

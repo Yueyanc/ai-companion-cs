@@ -16,6 +16,8 @@ const PUBLIC_API_PATHS = new Set([
   '/api/auth/logout'
 ]);
 
+const PUBLIC_API_PREFIXES = ['/api/public/chat'];
+
 function normalizeApiPath(rawUrl: string): string {
   const pathOnly = (rawUrl.split('?')[0] ?? rawUrl).trim();
   const collapsed = pathOnly.replace(/\/+/g, '/');
@@ -168,6 +170,43 @@ export function verifySessionToken(
   }
 }
 
+export function issueSignedPublicToken<T extends Record<string, unknown>>(
+  payload: T,
+  secret: string,
+  ttlSeconds: number
+): string {
+  const wrapped = {
+    ...payload,
+    exp: Math.floor(Date.now() / 1000) + ttlSeconds
+  };
+  const encoded = Buffer.from(JSON.stringify(wrapped), 'utf8').toString('base64url');
+  const sig = createHmac('sha256', secret).update(`pub:${encoded}`).digest('hex');
+  return `${encoded}.${sig}`;
+}
+
+export function verifySignedPublicToken<T extends Record<string, unknown>>(
+  token: string | undefined,
+  secret: string
+): (T & { exp: number }) | null {
+  if (!token || !secret) return null;
+  const dot = token.lastIndexOf('.');
+  if (dot <= 0) return null;
+  const encoded = token.slice(0, dot);
+  const sig = token.slice(dot + 1);
+  const expected = createHmac('sha256', secret).update(`pub:${encoded}`).digest('hex');
+  if (!safeEqual(sig, expected)) return null;
+  try {
+    const parsed = JSON.parse(
+      Buffer.from(encoded, 'base64url').toString('utf8')
+    ) as T & { exp?: unknown };
+    if (typeof parsed.exp !== 'number' || !Number.isFinite(parsed.exp)) return null;
+    if (parsed.exp <= Math.floor(Date.now() / 1000)) return null;
+    return parsed as T & { exp: number };
+  } catch {
+    return null;
+  }
+}
+
 export interface AdminAuthManagerOptions {
   authRequired: boolean;
   initialUsername: string;
@@ -212,8 +251,6 @@ export class AdminAuthManager {
   }
 
   async initialize(): Promise<void> {
-    if (!this.authRequired) return;
-
     if (!this.sessionSecret) {
       const stored = await this.opts.followupRepo.getCursor(SESSION_SECRET_KV_KEY);
       if (stored && stored.trim().length >= 32) {
@@ -224,11 +261,17 @@ export class AdminAuthManager {
       }
     }
 
+    if (!this.authRequired) return;
+
     const seeded = await this.opts.adminUserRepo.ensureInitialAdmin(
       this.opts.initialUsername || 'admin',
       hashPassword(this.opts.initialPassword)
     );
     this.cacheUser(seeded);
+  }
+
+  getSigningSecret(): string {
+    return this.sessionSecret;
   }
 
   async verifyCookie(cookie: string | undefined): Promise<VerifiedSession> {
@@ -520,6 +563,13 @@ export function createAdminAuthPreHandler(authManager: AdminAuthManager) {
     const path = normalizeApiPath(request.url);
     if (!path.startsWith('/api/')) return;
     if (PUBLIC_API_PATHS.has(path)) return;
+    if (
+      !path.includes('..') &&
+      !/%2e/i.test(path) &&
+      PUBLIC_API_PREFIXES.some(prefix => matchesPrefix(path, prefix))
+    ) {
+      return;
+    }
     if (!authManager.authRequired) return;
 
     const cookie = request.cookies?.[ADMIN_COOKIE_NAME];

@@ -40,6 +40,10 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     const root = document.documentElement;
     root.classList.toggle('dark', resolvedTheme === 'dark');
     root.dataset.theme = resolvedTheme;
+    const color = resolvedTheme === 'dark' ? '#161615' : '#faf9f7';
+    document.querySelectorAll<HTMLMetaElement>('meta[name="theme-color"]').forEach(meta => {
+      meta.content = color;
+    });
   }, [resolvedTheme]);
 
   const setTheme = (next: ThemePreference) => {

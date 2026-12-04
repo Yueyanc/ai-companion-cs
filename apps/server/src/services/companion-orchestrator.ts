@@ -194,6 +194,13 @@ function buildRunSummary(counts: {
   return parts.length > 0 ? parts.join(' · ') : '暂无需要更新的新知识';
 }
 
+export const PUBLIC_WEB_OPEN_KF_ID = 'web_public';
+
+function isWeComKfChannel(openKfId: string | null | undefined): boolean {
+  if (!openKfId) return false;
+  return !openKfId.startsWith('sim_') && !openKfId.startsWith('web_');
+}
+
 export class CompanionOrchestrator implements HandoffNotifier {
   private debouncer: WeComMessageDebouncer | null = null;
   private readonly activeTurns = new ActiveTurnRegistry();
@@ -4739,7 +4746,7 @@ export class CompanionOrchestrator implements HandoffNotifier {
 
       // Now that the AI's farewell reply (and any attachments) have been delivered while
       // service_state is still 0/1, hand the session over to the human servicer in WeCom.
-      if (agentOutput.handedOff && !client.openKfId.startsWith('sim_')) {
+      if (agentOutput.handedOff && isWeComKfChannel(client.openKfId)) {
         const transRes = await this.wecomClient.transitionServiceState({
           openKfId: client.openKfId,
           externalUserId: client.externalUserId,
@@ -4917,6 +4924,166 @@ export class CompanionOrchestrator implements HandoffNotifier {
     return { ok: true, mode: 'steered', messageId: message.id };
   }
 
+  /**
+   * Streams an anonymous public web customer-support turn (`open_kfid = 'web_public'`).
+   * Persists both customer and assistant messages so conversations appear live in
+   * the admin Conversations & Human Handoff console while keeping internal telemetry private.
+   */
+  async streamPublicWebTurn(params: {
+    visitorId: string;
+    nickname: string;
+    content: string;
+    attachments?: MessageAttachment[];
+    abortSignal?: AbortSignal;
+  }): Promise<{
+    client: Client;
+    conversation: Conversation;
+    customerMessage: ConversationMessage;
+    mode: Conversation['mode'];
+    stream: ReadableStream<UIMessageChunk> | null;
+    completion: Promise<{ assistantMessage: ConversationMessage | null; handedOff: boolean }>;
+  }> {
+    let client = await this.clientRepo.upsertClient({
+      openKfId: PUBLIC_WEB_OPEN_KF_ID,
+      externalUserId: params.visitorId,
+      nickname: params.nickname,
+      tier: 'personal',
+      allowedScopes: ['*']
+    });
+    if (params.nickname && client.nickname !== params.nickname) {
+      client =
+        (await this.clientRepo.updateClient(client.id, { nickname: params.nickname })) ?? client;
+    }
+
+    client = (await this.clientRepo.recordCustomerInbound(client.id)) ?? client;
+
+    const conversation = await this.conversationRepo.getOrCreateActiveConversation({
+      clientId: client.id,
+      openKfId: client.openKfId,
+      externalUserId: client.externalUserId
+    });
+
+    const attachments = params.attachments ?? [];
+    const { message: customerMessage } = await this.conversationRepo.appendMessage({
+      conversationId: conversation.id,
+      role: 'customer',
+      content: params.content,
+      attachments
+    });
+
+    if (conversation.mode === 'human_handoff') {
+      return {
+        client,
+        conversation,
+        customerMessage,
+        mode: 'human_handoff',
+        stream: null,
+        completion: Promise.resolve({ assistantMessage: null, handedOff: true })
+      };
+    }
+
+    const steeringSession = this.activeTurns.begin({
+      conversationId: conversation.id,
+      openKfId: client.openKfId,
+      externalUserId: client.externalUserId,
+      mediaStore: this.mediaStore
+    });
+
+    let resolveCompletion!: (value: {
+      assistantMessage: ConversationMessage | null;
+      handedOff: boolean;
+    }) => void;
+    const completion = new Promise<{
+      assistantMessage: ConversationMessage | null;
+      handedOff: boolean;
+    }>(resolve => {
+      resolveCompletion = resolve;
+    });
+
+    const recentMessages = await this.conversationRepo.listMessages(conversation.id, 60);
+    const stream = this.getAgent().streamCustomerTurn({
+      client,
+      conversation,
+      recentMessages,
+      userMessage: params.content,
+      attachments,
+      abortSignal: params.abortSignal,
+      steeringSession,
+      onComplete: async output => {
+        const { message: saved } = await this.conversationRepo.appendMessage({
+          conversationId: conversation.id,
+          role: 'assistant',
+          content: output.replyText,
+          reasoningText: output.reasoningText,
+          attachments: output.attachments,
+          toolTraces: output.toolTraces,
+          citations: output.citations,
+          modelUsed: output.modelUsed
+        });
+        this.compactor.scheduleAutoCompaction(conversation.id);
+        resolveCompletion({ assistantMessage: saved, handedOff: output.handedOff });
+      }
+    });
+
+    return {
+      client,
+      conversation,
+      customerMessage,
+      mode: 'ai_active',
+      stream,
+      completion
+    };
+  }
+
+  /**
+   * Explicitly switches a public web visitor's conversation into `human_handoff` mode
+   * and alerts ops on Feishu when the visitor clicks "联系人工老师".
+   */
+  async requestPublicWebHandoff(params: {
+    visitorId: string;
+    nickname: string;
+    reason?: string;
+  }): Promise<{
+    conversation: Conversation;
+    noticeMessage: ConversationMessage;
+  }> {
+    const client = await this.clientRepo.upsertClient({
+      openKfId: PUBLIC_WEB_OPEN_KF_ID,
+      externalUserId: params.visitorId,
+      nickname: params.nickname,
+      tier: 'personal',
+      allowedScopes: ['*']
+    });
+    const conv = await this.conversationRepo.getOrCreateActiveConversation({
+      clientId: client.id,
+      openKfId: client.openKfId,
+      externalUserId: client.externalUserId
+    });
+    const reason = params.reason?.trim() || '网页访客主动点击转人工';
+    const updated =
+      (await this.conversationRepo.setConversationMode(conv.id, 'human_handoff', {
+        handoffReason: reason
+      })) ?? conv;
+
+    const { message: noticeMessage } = await this.conversationRepo.appendMessage({
+      conversationId: updated.id,
+      role: 'assistant',
+      content:
+        '好的，已经帮你通知真人运营老师啦！你先把具体问题、账号或截图发在这里，老师看到后会直接在这个页面实时回复你。',
+      modelUsed: 'handoff-notice'
+    });
+
+    await this.onHumanHandoff({
+      client,
+      conversation: updated,
+      reason,
+      urgency: 'normal',
+      summary: `匿名网页访客「${client.nickname}」请求人工接待，请前往中控台「会话与人工接管」回复。`
+    });
+
+    return { conversation: updated, noticeMessage };
+  }
+
   // ==================== HUMAN TAKEOVER & KNOWLEDGE LOOPBACK ====================
 
   async sendHumanReply(
@@ -4942,7 +5109,7 @@ export class CompanionOrchestrator implements HandoffNotifier {
     this.compactor.scheduleAutoCompaction(conv.id);
 
     let finalMessage = message;
-    if (this.wecomClient.isConfigured() && !conv.openKfId.startsWith('sim_')) {
+    if (this.wecomClient.isConfigured() && isWeComKfChannel(conv.openKfId)) {
       const delivered = await this.deliverWeComTextChunks({
         clientId: conv.clientId,
         openKfId: conv.openKfId,
@@ -4980,7 +5147,7 @@ export class CompanionOrchestrator implements HandoffNotifier {
   async releaseConversationToAi(conversationId: string): Promise<Conversation | null> {
     const conv = await this.conversationRepo.getConversationById(conversationId);
     if (!conv) return null;
-    if (this.wecomClient.isConfigured() && !conv.openKfId.startsWith('sim_')) {
+    if (this.wecomClient.isConfigured() && isWeComKfChannel(conv.openKfId)) {
       const toAiRes = await this.wecomClient.transitionServiceState({
         openKfId: conv.openKfId,
         externalUserId: conv.externalUserId,
@@ -5053,9 +5220,9 @@ export class CompanionOrchestrator implements HandoffNotifier {
         continue;
       }
 
-      const isSimulator = client.openKfId.startsWith('sim_');
+      const isNonWeCom = !isWeComKfChannel(client.openKfId);
       const windowValid =
-        isSimulator ||
+        isNonWeCom ||
         (Boolean(client.windowExpiresAt && Date.parse(client.windowExpiresAt) > Date.now()) &&
           client.windowQuotaLeft > 0);
 
@@ -5084,7 +5251,7 @@ export class CompanionOrchestrator implements HandoffNotifier {
         });
 
         let followupDelivery: MessageDelivery | null = null;
-        if (!isSimulator && this.wecomClient.isConfigured()) {
+        if (!isNonWeCom && this.wecomClient.isConfigured()) {
           const delivered = await this.deliverWeComTextChunks({
             clientId: client.id,
             openKfId: client.openKfId,

@@ -149,6 +149,36 @@ export const PromoteReplyToQaInputSchema = z.object({
 });
 export type PromoteReplyToQaInput = z.infer<typeof PromoteReplyToQaInputSchema>;
 
+export const PublicChatMessageSchema = z.object({
+  id: z.string(),
+  role: z.enum(['customer', 'assistant', 'human_agent']),
+  content: z.string(),
+  attachments: z.array(MessageAttachmentSchema).default([]),
+  createdAt: z.string()
+});
+export type PublicChatMessage = z.infer<typeof PublicChatMessageSchema>;
+
+export const PublicChatSessionResponseSchema = z.object({
+  visitorId: z.string(),
+  visitorToken: z.string(),
+  nickname: z.string(),
+  brandName: z.string(),
+  conversationId: z.string().nullable(),
+  mode: ConversationModeSchema.default('ai_active'),
+  messages: z.array(PublicChatMessageSchema).default([])
+});
+export type PublicChatSessionResponse = z.infer<typeof PublicChatSessionResponseSchema>;
+
+export const PublicChatSendInputSchema = z
+  .object({
+    content: z.string().trim().max(4000).default(''),
+    attachments: z.array(MessageAttachmentSchema).max(4).default([])
+  })
+  .refine(d => d.content.length > 0 || d.attachments.length > 0, {
+    message: '请输入消息内容或上传图片'
+  });
+export type PublicChatSendInput = z.infer<typeof PublicChatSendInputSchema>;
+
 export const SystemOverviewStatsSchema = z.object({
   databaseDriver: z.enum(['postgres', 'pglite']),
   llmConfigured: z.boolean(),

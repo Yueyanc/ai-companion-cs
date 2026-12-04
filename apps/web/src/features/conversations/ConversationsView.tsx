@@ -4,6 +4,10 @@ import {
   AlertCircle,
   AlertTriangle,
   Bot,
+  Check,
+  Copy,
+  ExternalLink,
+  Globe,
   Loader2,
   RefreshCw,
   Send,
@@ -19,12 +23,50 @@ import { Skeleton } from '../../components/ui/skeleton';
 import { queryKeys } from '../../lib/query-client';
 import { cn } from '../../lib/utils';
 
+function renderChannelBadge(openKfId: string) {
+  if (openKfId.startsWith('web_')) {
+    return (
+      <span className="inline-flex items-center gap-0.5 rounded-md bg-sky-500/12 px-1.5 py-0.5 text-[10px] font-medium text-sky-700 dark:text-sky-300">
+        <Globe className="h-2.5 w-2.5" />
+        网页访客
+      </span>
+    );
+  }
+  if (openKfId.startsWith('sim_')) {
+    return (
+      <span className="rounded-md bg-[var(--surface-subtle)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-muted)]">
+        模拟器
+      </span>
+    );
+  }
+  return (
+    <span className="rounded-md bg-emerald-500/12 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
+      微信客服
+    </span>
+  );
+}
+
 export function ConversationsView({ canPromoteQa = true }: { canPromoteQa?: boolean }) {
   const qc = useQueryClient();
   const [filter, setFilter] = useState<'all' | ConversationMode>('all');
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [replyText, setReplyText] = useState('');
   const [sending, setSending] = useState(false);
+  const [copiedChatLink, setCopiedChatLink] = useState(false);
+
+  const publicChatUrl =
+    typeof window !== 'undefined' ? `${window.location.origin}/chat` : '/chat';
+
+  async function handleCopyPublicChatLink() {
+    try {
+      await navigator.clipboard.writeText(publicChatUrl);
+      setCopiedChatLink(true);
+      toast.success('已复制匿名网页客服链接', { description: publicChatUrl });
+      window.setTimeout(() => setCopiedChatLink(false), 1800);
+    } catch {
+      toast.error('复制失败，请手动打开 /chat');
+    }
+  }
 
   const {
     data: conversations = [],
@@ -127,9 +169,34 @@ export function ConversationsView({ canPromoteQa = true }: { canPromoteQa?: bool
               </button>
             ))}
           </div>
-          <Button variant="ghost" size="icon" onClick={() => void refetch()}>
-            <RefreshCw className={cn('h-3.5 w-3.5', isFetching && 'animate-spin')} />
-          </Button>
+          <div className="flex items-center gap-1">
+            <Button
+              variant="ghost"
+              size="sm"
+              className="h-7 gap-1 px-2 text-[11px] text-[var(--text-secondary)]"
+              onClick={() => void handleCopyPublicChatLink()}
+              title={`复制匿名客服网页链接：${publicChatUrl}`}
+            >
+              {copiedChatLink ? (
+                <Check className="h-3 w-3 text-emerald-500" />
+              ) : (
+                <Copy className="h-3 w-3" />
+              )}
+              网页客服
+            </Button>
+            <a
+              href="/chat"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="pressable inline-flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
+              title="新标签页打开匿名网页客服"
+            >
+              <ExternalLink className="h-3.5 w-3.5" />
+            </a>
+            <Button variant="ghost" size="icon" onClick={() => void refetch()}>
+              <RefreshCw className={cn('h-3.5 w-3.5', isFetching && 'animate-spin')} />
+            </Button>
+          </div>
         </div>
 
         <div className="flex-1 divide-y divide-[var(--border-subtle)] overflow-y-auto">
@@ -155,12 +222,15 @@ export function ConversationsView({ canPromoteQa = true }: { canPromoteQa?: bool
                 )}
               >
                 <div className="flex items-center justify-between gap-2">
-                  <span className="truncate text-xs font-semibold">
-                    {conv.clientNickname || conv.externalUserId}
-                  </span>
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    <span className="truncate text-xs font-semibold">
+                      {conv.clientNickname || conv.externalUserId}
+                    </span>
+                    {renderChannelBadge(conv.openKfId)}
+                  </div>
                   <span
                     className={cn(
-                      'rounded-full px-2 py-0.5 text-[10px] font-medium',
+                      'shrink-0 rounded-full px-2 py-0.5 text-[10px] font-medium',
                       conv.mode === 'human_handoff'
                         ? 'bg-rose-500/15 text-rose-600 dark:text-rose-300'
                         : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
@@ -186,6 +256,7 @@ export function ConversationsView({ canPromoteQa = true }: { canPromoteQa?: bool
               <div>
                 <div className="flex items-center gap-2">
                   <h3 className="text-sm font-semibold">{detail.conversation.clientNickname}</h3>
+                  {renderChannelBadge(detail.conversation.openKfId)}
                   <span className="rounded-md bg-[var(--surface-subtle)] px-2 py-0.5 text-[10px] text-[var(--text-secondary)]">
                     {detail.conversation.clientTier === 'agency' ? '重点合作团长' : 'C 端陪跑学员'}
                   </span>
