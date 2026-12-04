@@ -124,7 +124,6 @@ export function PublicWebChatView() {
   const [isStreaming, setIsStreaming] = useState(false);
   const [streamingText, setStreamingText] = useState('');
   const [streamingStatus, setStreamingStatus] = useState<string | null>(null);
-  const [handoffPending, setHandoffPending] = useState(false);
 
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
@@ -257,12 +256,14 @@ export function PublicWebChatView() {
     }
   }, [messages.length, streamingText, streamingStatus, scrollToBottom]);
 
-  // Auto-grow composer textarea
+  // Auto-grow composer textarea without showing a stray scrollbar on short inputs
   useEffect(() => {
     const ta = textareaRef.current;
     if (!ta) return;
-    ta.style.height = 'auto';
-    ta.style.height = `${Math.min(ta.scrollHeight, 136)}px`;
+    ta.style.height = '0px';
+    const nextHeight = Math.min(Math.max(ta.scrollHeight, 36), 132);
+    ta.style.height = `${nextHeight}px`;
+    ta.style.overflowY = ta.scrollHeight > 132 ? 'auto' : 'hidden';
   }, [input]);
 
   const uploadImageFiles = useCallback(
@@ -501,37 +502,6 @@ export function PublicWebChatView() {
     [input, pendingAttachments, isStreaming, uploadingCount, mode, buildHeaders]
   );
 
-  const handleRequestHandoff = useCallback(async () => {
-    if (handoffPending || mode === 'human_handoff') return;
-    setHandoffPending(true);
-    try {
-      const res = await fetch('/api/public/chat/handoff', {
-        method: 'POST',
-        credentials: 'include',
-        headers: buildHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({ reason: '网页访客主动点击联系人工老师' })
-      });
-      if (!res.ok) throw new Error('转接人工失败，请稍后再试');
-      const data = (await res.json()) as {
-        mode?: ConversationMode;
-        message?: PublicChatMessage | null;
-      };
-      if (data.mode) setMode(data.mode);
-      if (data.message) {
-        setMessages(prev => {
-          if (prev.some(m => m.id === data.message!.id)) return prev;
-          return [...prev, data.message!];
-        });
-      }
-      isNearBottomRef.current = true;
-      toast.success('已为你呼叫真人老师');
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : '转接人工失败');
-    } finally {
-      setHandoffPending(false);
-    }
-  }, [handoffPending, mode, buildHeaders]);
-
   const handleCopy = useCallback(async (id: string, text: string) => {
     try {
       await navigator.clipboard.writeText(text);
@@ -616,28 +586,13 @@ export function PublicWebChatView() {
               </div>
             </div>
 
-            <div className="flex shrink-0 items-center gap-1 sm:gap-1.5">
-              {mode === 'ai_active' ? (
-                <button
-                  type="button"
-                  disabled={handoffPending}
-                  onClick={() => void handleRequestHandoff()}
-                  className="pressable inline-flex h-9 items-center gap-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-subtle)]/75 px-2.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
-                  title="呼叫真人老师"
-                >
-                  {handoffPending ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  ) : (
-                    <Headphones className="h-3.5 w-3.5" />
-                  )}
-                  <span className="text-[11px] sm:text-xs">转人工</span>
-                </button>
-              ) : (
+            <div className="flex shrink-0 items-center gap-1">
+              {mode === 'human_handoff' ? (
                 <span className="inline-flex h-7 items-center gap-1 rounded-full bg-emerald-500/12 px-2.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
                   <Headphones className="h-3 w-3" />
                   人工中
                 </span>
-              )}
+              ) : null}
 
               <button
                 type="button"
@@ -913,7 +868,7 @@ export function PublicWebChatView() {
               </div>
             ) : null}
 
-            <div className="flex items-end gap-2 rounded-2xl border border-[var(--border-strong)] bg-[var(--surface-canvas)]/75 px-2 py-1.5 focus-within:border-[var(--brand)] focus-within:bg-[var(--surface-card)] focus-within:ring-2 focus-within:ring-[var(--brand-soft)] transition-colors">
+            <div className="flex items-end gap-1.5 rounded-[22px] border border-[var(--border-strong)] bg-[var(--surface-canvas)]/90 p-1.5 shadow-[var(--shadow-xs)] focus-within:border-[var(--brand)] focus-within:bg-[var(--surface-card)] focus-within:ring-2 focus-within:ring-[var(--brand-soft)] transition-colors">
               <input
                 ref={fileInputRef}
                 type="file"
@@ -931,11 +886,11 @@ export function PublicWebChatView() {
                 type="button"
                 disabled={isStreaming || pendingAttachments.length >= 4}
                 onClick={() => fileInputRef.current?.click()}
-                className="pressable mb-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-[var(--text-secondary)] hover:bg-[var(--surface-subtle)] hover:text-[var(--text-primary)] disabled:opacity-40"
+                className="pressable flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-[var(--text-secondary)] hover:bg-[var(--surface-subtle)] hover:text-[var(--text-primary)] disabled:opacity-40"
                 title="上传图片或截图（支持粘贴或拖拽）"
                 aria-label="上传图片"
               >
-                <ImagePlus className="h-4.5 w-4.5" />
+                <ImagePlus className="h-[18px] w-[18px]" />
               </button>
 
               <textarea
@@ -947,18 +902,16 @@ export function PublicWebChatView() {
                 onPaste={handlePaste}
                 enterKeyHint="send"
                 placeholder={
-                  mode === 'human_handoff'
-                    ? '发消息或截图给真人老师…'
-                    : '输入你想咨询的问题，或粘贴截图…'
+                  mode === 'human_handoff' ? '发消息给真人老师…' : '输入问题，随时咨询…'
                 }
-                className="public-chat-input max-h-[136px] min-h-[38px] flex-1 resize-none bg-transparent py-2 text-[16px] leading-[1.45] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none md:text-[14px]"
+                className="public-chat-input max-h-[132px] min-h-[36px] flex-1 resize-none overflow-hidden bg-transparent px-1 py-[7px] text-[16px] leading-[22px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none md:py-[8px] md:text-[14px] md:leading-[20px]"
               />
 
               {isStreaming ? (
                 <button
                   type="button"
                   onClick={() => abortRef.current?.abort()}
-                  className="pressable mb-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-rose-500/15 text-rose-600 hover:bg-rose-500/25 dark:text-rose-300"
+                  className="pressable flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-rose-500/15 text-rose-600 hover:bg-rose-500/25 dark:text-rose-300"
                   title="停止生成"
                   aria-label="停止生成"
                 >
@@ -970,7 +923,7 @@ export function PublicWebChatView() {
                   disabled={!canSend}
                   onClick={() => void handleSend()}
                   className={cn(
-                    'pressable mb-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl transition-colors',
+                    'pressable flex h-9 w-9 shrink-0 items-center justify-center rounded-full transition-colors',
                     canSend
                       ? 'bg-[var(--brand)] text-white shadow-[var(--shadow-xs)] hover:bg-[var(--brand-hover)]'
                       : 'bg-[var(--surface-subtle)] text-[var(--text-muted)] opacity-60'
@@ -978,7 +931,7 @@ export function PublicWebChatView() {
                   title="发送消息"
                   aria-label="发送消息"
                 >
-                  <ArrowUp className="h-4.5 w-4.5" />
+                  <ArrowUp className="h-[18px] w-[18px]" />
                 </button>
               )}
             </div>
