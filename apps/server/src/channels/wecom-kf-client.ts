@@ -504,9 +504,15 @@ export class WeComKfClient {
       );
       const json = (await res.json()) as { errcode?: number; errmsg?: string; msgid?: string };
       if (!res.ok || json.errcode !== 0) {
+        const friendly95018 =
+          json.errcode === 95018
+            ? '会话当前已转交企微人工接待或已超 48h 窗口，无法再通过 API 发消息（请到企微客户端回复，或先点「交还 AI 陪跑」）'
+            : null;
         return {
           ok: false,
-          error: `kf/send_msg 返回错误 (${json.errcode ?? res.status})${json.errmsg ? `: ${json.errmsg}` : ''}`
+          error:
+            friendly95018 ??
+            `kf/send_msg 返回错误 (${json.errcode ?? res.status})${json.errmsg ? `: ${json.errmsg}` : ''}`
         };
       }
       return { ok: true, msgid: json.msgid };

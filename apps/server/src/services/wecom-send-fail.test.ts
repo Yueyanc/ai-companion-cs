@@ -228,4 +228,72 @@ describe('WeCom KF msg_send_fail receipt & fail_type=13 one-shot safe retry', ()
     expect(humanAfterFail?.delivery?.failType).toBe(13);
     expect(humanAfterFail?.delivery?.autoRetried).toBe(false);
   });
+
+  it('delivers AI handoff farewell reply BEFORE transitioning WeCom service_state to 3 (avoiding errcode 95018) and falls back to state 4 on release', async () => {
+    const callOrder: string[] = [];
+    let sessionState = 0;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes('/gettoken')) {
+        return new Response(
+          JSON.stringify({ errcode: 0, errmsg: 'ok', access_token: 'tok_mock', expires_in: 7200 }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('/kf/send_msg')) {
+        callOrder.push(`send_msg@state=${sessionState}`);
+        // Enforce real WeCom rule: once service_state becomes 3, kf/send_msg fails with 95018!
+        if (sessionState !== 0 && sessionState !== 1) {
+          return new Response(
+            JSON.stringify({ errcode: 95018, errmsg: 'send msg session status invalid' }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return new Response(
+          JSON.stringify({ errcode: 0, errmsg: 'ok', msgid: 'wecom_handoff_farewell_1' }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('/kf/service_state/trans')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { service_state: number };
+        callOrder.push(`trans:${sessionState}->${body.service_state}`);
+        if (sessionState === 3 && body.service_state === 1) {
+          return new Response(
+            JSON.stringify({ errcode: 95018, errmsg: 'invalid state transition 3->1' }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        sessionState = body.service_state;
+        return new Response(JSON.stringify({ errcode: 0, errmsg: 'ok' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' }
+        });
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    });
+
+    rt = await createCompanionServer({ config: makeTestConfig(), logger: false });
+
+    // Trigger immediate handoff via explicit keyword ("转人工")
+    const turn = await rt.orchestrator.processCustomerMessageBatch({
+      openKfId: 'wk_test_kf',
+      externalUserId: 'wm_handoff_user',
+      messages: [{ externalMsgId: 'in_handoff_1', content: '我要找人工处理退款' }],
+      combinedContent: '我要找人工处理退款',
+      deliverViaWeCom: true
+    });
+
+    expect(turn.agentOutput.handedOff).toBe(true);
+    expect(turn.assistantMessage?.delivery?.state).toBe('sent');
+    expect(turn.assistantMessage?.delivery?.wecomMsgIds).toEqual(['wecom_handoff_farewell_1']);
+    expect(callOrder).toEqual(['send_msg@state=0', 'trans:0->3']);
+    expect(sessionState).toBe(3);
+
+    // Releasing conversation back to AI should gracefully fall back from 3->1 to 3->4
+    const released = await rt.orchestrator.releaseConversationToAi(turn.conversation.id);
+    expect(released?.mode).toBe('ai_active');
+    expect(callOrder).toEqual(['send_msg@state=0', 'trans:0->3', 'trans:3->1', 'trans:3->4']);
+    expect(sessionState).toBe(4);
+  });
 });

@@ -444,15 +444,10 @@ export class CompanionOrchestrator implements HandoffNotifier {
     summary: string;
     draftReply?: string;
   }): Promise<void> {
-    if (this.wecomClient.isConfigured() && !params.client.openKfId.startsWith('sim_')) {
-      await this.wecomClient.transitionServiceState({
-        openKfId: params.client.openKfId,
-        externalUserId: params.client.externalUserId,
-        targetState: 3,
-        servicerUserId: params.client.assignedServicerId ?? undefined
-      });
-    }
-
+    // Note: Do NOT call WeCom `kf/service_state/trans` (-> 3 human servicer) here mid-turn!
+    // WeCom rejects `kf/send_msg` with errcode 95018 once service_state becomes 3, which would
+    // block the AI's own handoff farewell reply. The state transition is deferred until right
+    // after `deliverWeComTextChunks` finishes in `processCustomerMessageBatch`.
     const urgencyBadge = params.urgency === 'high' ? '🚨【紧急转人工】' : '🔔【学员转人工提醒】';
     const lines = [
       `${urgencyBadge} ${params.client.nickname}（${params.client.tier === 'agency' ? '重点/团长合作达人' : 'C 端拉新陪跑学员'}）`,
@@ -4741,6 +4736,22 @@ export class CompanionOrchestrator implements HandoffNotifier {
             })) ?? savedAssistantMessage;
         }
       }
+
+      // Now that the AI's farewell reply (and any attachments) have been delivered while
+      // service_state is still 0/1, hand the session over to the human servicer in WeCom.
+      if (agentOutput.handedOff && !client.openKfId.startsWith('sim_')) {
+        const transRes = await this.wecomClient.transitionServiceState({
+          openKfId: client.openKfId,
+          externalUserId: client.externalUserId,
+          targetState: 3,
+          servicerUserId: client.assignedServicerId ?? undefined
+        });
+        if (!transRes.ok) {
+          console.warn(
+            `[CompanionOrchestrator] WeCom post-reply handoff transition (->3) failed for client ${client.id}: ${transRes.error ?? 'unknown'}`
+          );
+        }
+      }
     }
 
     const refreshedConv =
@@ -4970,11 +4981,25 @@ export class CompanionOrchestrator implements HandoffNotifier {
     const conv = await this.conversationRepo.getConversationById(conversationId);
     if (!conv) return null;
     if (this.wecomClient.isConfigured() && !conv.openKfId.startsWith('sim_')) {
-      await this.wecomClient.transitionServiceState({
+      const toAiRes = await this.wecomClient.transitionServiceState({
         openKfId: conv.openKfId,
         externalUserId: conv.externalUserId,
         targetState: 1
       });
+      // WeCom does not always allow direct 3 -> 1 transition from human servicer mode;
+      // fall back to ending the human session (-> 4) so the customer's next message resumes in AI mode.
+      if (!toAiRes.ok) {
+        const endRes = await this.wecomClient.transitionServiceState({
+          openKfId: conv.openKfId,
+          externalUserId: conv.externalUserId,
+          targetState: 4
+        });
+        if (!endRes.ok) {
+          console.warn(
+            `[CompanionOrchestrator] WeCom releaseConversationToAi failed (1: ${toAiRes.error ?? 'unknown'}; 4: ${endRes.error ?? 'unknown'})`
+          );
+        }
+      }
     }
     return this.conversationRepo.setConversationMode(conversationId, 'ai_active');
   }
