@@ -33,6 +33,134 @@ export interface WeComSyncedMessage {
 export interface WeComCallbackEvent {
   token: string;
   openKfId: string;
+  msgType?: string;
+  eventType?: string;
+}
+
+export const WECOM_TEXT_MAX_UTF8_BYTES = 2048;
+export const WECOM_TEXT_CHUNK_MAX_UTF8_BYTES = 1900;
+
+/**
+ * Truncates a string so its UTF-8 byte length never exceeds `maxBytes`,
+ * iterating by Unicode code points to avoid splitting multi-byte chars or surrogate pairs.
+ */
+export function truncateUtf8Bytes(input: string, maxBytes = WECOM_TEXT_MAX_UTF8_BYTES): string {
+  if (maxBytes <= 0 || !input) return '';
+  if (Buffer.byteLength(input, 'utf8') <= maxBytes) return input;
+  let out = '';
+  let usedBytes = 0;
+  for (const ch of input) {
+    const chBytes = Buffer.byteLength(ch, 'utf8');
+    if (usedBytes + chBytes > maxBytes) break;
+    out += ch;
+    usedBytes += chBytes;
+  }
+  return out;
+}
+
+function splitCodepointsByUtf8Bytes(input: string, maxBytes: number): string[] {
+  const chunks: string[] = [];
+  let current = '';
+  let usedBytes = 0;
+  for (const ch of input) {
+    const chBytes = Buffer.byteLength(ch, 'utf8');
+    if (current && usedBytes + chBytes > maxBytes) {
+      chunks.push(current);
+      current = ch;
+      usedBytes = chBytes;
+    } else {
+      current += ch;
+      usedBytes += chBytes;
+    }
+  }
+  if (current) chunks.push(current);
+  return chunks;
+}
+
+function packSegmentsByUtf8Bytes(
+  segments: string[],
+  joiner: string,
+  maxBytes: number,
+  splitOversized: (segment: string) => string[]
+): string[] {
+  const result: string[] = [];
+  let current = '';
+
+  const flush = () => {
+    const trimmed = current.trim();
+    if (trimmed) result.push(trimmed);
+    current = '';
+  };
+
+  for (const raw of segments) {
+    const seg = raw.trim();
+    if (!seg) continue;
+
+    if (Buffer.byteLength(seg, 'utf8') > maxBytes) {
+      flush();
+      for (const sub of splitOversized(seg)) {
+        const subTrimmed = sub.trim();
+        if (subTrimmed) result.push(subTrimmed);
+      }
+      continue;
+    }
+
+    if (!current) {
+      current = seg;
+      continue;
+    }
+
+    const candidate = `${current}${joiner}${seg}`;
+    if (Buffer.byteLength(candidate, 'utf8') <= maxBytes) {
+      current = candidate;
+    } else {
+      flush();
+      current = seg;
+    }
+  }
+
+  flush();
+  return result;
+}
+
+/**
+ * Splits a long WeCom KF text message into UTF-8 byte-safe chunks (<= maxBytes, default 1900B
+ * under WeCom's hard 2048-byte limit) at paragraph -> line -> URL-safe sentence -> codepoint boundaries.
+ */
+export function splitWeComTextByUtf8Bytes(
+  input: string,
+  maxBytes = WECOM_TEXT_CHUNK_MAX_UTF8_BYTES
+): string[] {
+  const normalized = input.replace(/\r\n?/g, '\n').trim();
+  if (!normalized) return [];
+  const limit = Math.max(16, Math.min(maxBytes, WECOM_TEXT_MAX_UTF8_BYTES));
+  if (Buffer.byteLength(normalized, 'utf8') <= limit) {
+    return [normalized];
+  }
+
+  const splitBySentenceOrCodepoint = (line: string): string[] => {
+    const sentences = line
+      .split(/(?<=[。！？；])|(?<=[!?])\s+/)
+      .map(s => s.trim())
+      .filter(Boolean);
+    if (sentences.length <= 1) {
+      return splitCodepointsByUtf8Bytes(line, limit);
+    }
+    return packSegmentsByUtf8Bytes(sentences, '', limit, seg =>
+      splitCodepointsByUtf8Bytes(seg, limit)
+    );
+  };
+
+  const splitByLine = (para: string): string[] => {
+    const lines = para.split('\n');
+    if (lines.length <= 1) {
+      return splitBySentenceOrCodepoint(para);
+    }
+    return packSegmentsByUtf8Bytes(lines, '\n', limit, splitBySentenceOrCodepoint);
+  };
+
+  const paragraphs = normalized.split(/\n{2,}/);
+  return packSegmentsByUtf8Bytes(paragraphs, '\n\n', limit, splitByLine);
 }
 
 const WECOM_API_BASE = 'https://qyapi.weixin.qq.com/cgi-bin';
@@ -110,11 +238,13 @@ export class WeComKfClient {
 
     const decoded = decrypt(this.config.encodingAesKey, encrypted);
     const inner = xmlParser.parse(decoded.message) as {
-      xml?: { Token?: string; OpenKfId?: string };
+      xml?: { MsgType?: string; Event?: string; Token?: string; OpenKfId?: string };
     };
     return {
       token: String(inner.xml?.Token ?? ''),
-      openKfId: String(inner.xml?.OpenKfId ?? this.config.defaultOpenKfId)
+      openKfId: String(inner.xml?.OpenKfId ?? this.config.defaultOpenKfId),
+      msgType: inner.xml?.MsgType ? String(inner.xml.MsgType) : undefined,
+      eventType: inner.xml?.Event ? String(inner.xml.Event) : undefined
     };
   }
 
@@ -242,7 +372,7 @@ export class WeComKfClient {
         touser: params.externalUserId,
         open_kfid: params.openKfId,
         msgtype: 'text',
-        text: { content: params.content.slice(0, 2048) }
+        text: { content: truncateUtf8Bytes(params.content, WECOM_TEXT_MAX_UTF8_BYTES) }
       };
       if (params.msgid) payload.msgid = params.msgid;
 
@@ -258,7 +388,7 @@ export class WeComKfClient {
       if (!res.ok || json.errcode !== 0) {
         return {
           ok: false,
-          error: json.errmsg || `kf/send_msg 返回错误 (${json.errcode ?? res.status})`
+          error: `kf/send_msg 返回错误 (${json.errcode ?? res.status})${json.errmsg ? `: ${json.errmsg}` : ''}`
         };
       }
       return { ok: true, msgid: json.msgid };

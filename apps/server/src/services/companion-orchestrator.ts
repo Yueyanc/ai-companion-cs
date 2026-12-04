@@ -71,10 +71,11 @@ import {
   type SourceChatMessage
 } from '../channels/qa-distiller.js';
 import type { WeComMessageDebouncer } from '../channels/wecom-debouncer.js';
-import type {
-  WeComCallbackEvent,
-  WeComKfClient,
-  WeComSyncedMessage
+import {
+  splitWeComTextByUtf8Bytes,
+  type WeComCallbackEvent,
+  type WeComKfClient,
+  type WeComSyncedMessage
 } from '../channels/wecom-kf-client.js';
 import {
   BackgroundTaskManager,
@@ -4207,6 +4208,56 @@ export class CompanionOrchestrator implements HandoffNotifier {
 
   // ==================== CUSTOMER CONVERSATION & WECOM KF FLOW ====================
 
+  private async deliverWeComTextChunks(params: {
+    clientId: string;
+    openKfId: string;
+    externalUserId: string;
+    content: string;
+    context: 'ai_reply' | 'human_reply' | 'proactive_followup';
+  }): Promise<{ ok: boolean; sentCount: number; quotaExhausted: boolean; error?: string }> {
+    const chunks = splitWeComTextByUtf8Bytes(params.content);
+    if (chunks.length === 0) {
+      return { ok: true, sentCount: 0, quotaExhausted: false };
+    }
+
+    let sentCount = 0;
+    for (let i = 0; i < chunks.length; i += 1) {
+      const chunk = chunks[i]!;
+      const hasQuota = await this.clientRepo.consumeWeComWindowQuota(params.clientId);
+      if (!hasQuota) {
+        console.warn(
+          `[CompanionOrchestrator] WeCom 48h/5-msg window exhausted during ${params.context} for client ${params.clientId} (sent ${sentCount}/${chunks.length} chunks)`
+        );
+        return {
+          ok: sentCount > 0,
+          sentCount,
+          quotaExhausted: true,
+          error: '48h 窗口额度不足'
+        };
+      }
+
+      const sendRes = await this.wecomClient.sendTextMessage({
+        openKfId: params.openKfId,
+        externalUserId: params.externalUserId,
+        content: chunk
+      });
+      if (!sendRes.ok) {
+        console.error(
+          `[CompanionOrchestrator] WeCom kf/send_msg failed (${params.context}, chunk ${i + 1}/${chunks.length}, ${Buffer.byteLength(chunk, 'utf8')}B, client=${params.clientId}): ${sendRes.error ?? 'unknown'}`
+        );
+        return {
+          ok: false,
+          sentCount,
+          quotaExhausted: false,
+          error: sendRes.error ?? '微信客服发送失败'
+        };
+      }
+      sentCount += 1;
+    }
+
+    return { ok: true, sentCount, quotaExhausted: false };
+  }
+
   async handleWeComCallbackEvent(event: WeComCallbackEvent): Promise<void> {
     const openKfId = event.openKfId || this.getDefaultOpenKfId();
     const cursorKey = `wecom:kf:cursor:${openKfId || 'default'}`;
@@ -4457,14 +4508,13 @@ export class CompanionOrchestrator implements HandoffNotifier {
     this.compactor.scheduleAutoCompaction(conversation.id);
 
     if (params.deliverViaWeCom && this.wecomClient.isConfigured()) {
-      const hasQuota = await this.clientRepo.consumeWeComWindowQuota(client.id);
-      if (hasQuota) {
-        await this.wecomClient.sendTextMessage({
-          openKfId: client.openKfId,
-          externalUserId: client.externalUserId,
-          content: agentOutput.replyText
-        });
-      }
+      await this.deliverWeComTextChunks({
+        clientId: client.id,
+        openKfId: client.openKfId,
+        externalUserId: client.externalUserId,
+        content: agentOutput.replyText,
+        context: 'ai_reply'
+      });
 
       if (agentOutput.attachments.length > 0 && this.mediaStore) {
         for (const att of agentOutput.attachments) {
@@ -4698,14 +4748,13 @@ export class CompanionOrchestrator implements HandoffNotifier {
     this.compactor.scheduleAutoCompaction(conv.id);
 
     if (this.wecomClient.isConfigured() && !conv.openKfId.startsWith('sim_')) {
-      const hasQuota = await this.clientRepo.consumeWeComWindowQuota(conv.clientId);
-      if (hasQuota) {
-        await this.wecomClient.sendTextMessage({
-          openKfId: conv.openKfId,
-          externalUserId: conv.externalUserId,
-          content
-        });
-      }
+      await this.deliverWeComTextChunks({
+        clientId: conv.clientId,
+        openKfId: conv.openKfId,
+        externalUserId: conv.externalUserId,
+        content,
+        context: 'human_reply'
+      });
     }
 
     // Autonomous background learning: observe real human answers and curate reusable Q&A
@@ -4815,22 +4864,23 @@ export class CompanionOrchestrator implements HandoffNotifier {
         });
 
         if (!isSimulator && this.wecomClient.isConfigured()) {
-          const consumed = await this.clientRepo.consumeWeComWindowQuota(client.id);
-          if (!consumed) {
+          const delivered = await this.deliverWeComTextChunks({
+            clientId: client.id,
+            openKfId: client.openKfId,
+            externalUserId: client.externalUserId,
+            content: text,
+            context: 'proactive_followup'
+          });
+          if (delivered.quotaExhausted && delivered.sentCount === 0) {
             await this.followupRepo.markJobOutcome(job.id, 'need_human_wakeup', {
               errorMessage: '48h 窗口额度不足'
             });
             needWakeup += 1;
             continue;
           }
-          const sendRes = await this.wecomClient.sendTextMessage({
-            openKfId: client.openKfId,
-            externalUserId: client.externalUserId,
-            content: text
-          });
-          if (!sendRes.ok) {
+          if (!delivered.ok) {
             await this.followupRepo.markJobOutcome(job.id, 'failed', {
-              errorMessage: sendRes.error ?? '微信客服发送失败'
+              errorMessage: delivered.error ?? '微信客服发送失败'
             });
             failed += 1;
             continue;

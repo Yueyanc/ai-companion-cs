@@ -50,8 +50,26 @@ export function registerWeComKfRoutes(
         rawXmlBody: typeof request.body === 'string' ? request.body : ''
       });
 
+      // Self-built apps subscribed to multiple callback types may deliver non-KF events
+      // (e.g. enter_agent, internal chat). Acknowledge with 200 without triggering kf/sync_msg.
+      const isNonKfEvent =
+        (event.eventType && event.eventType !== 'kf_msg_or_event') ||
+        (!event.token && event.msgType && event.msgType !== 'event');
+      if (isNonKfEvent) {
+        request.log.info(
+          { msgType: event.msgType, eventType: event.eventType },
+          'Ignored non-KF WeCom callback event'
+        );
+        return reply.type('text/plain').send('success');
+      }
+
       // Respond within 5s requirement and pull messages asynchronously via kf/sync_msg
-      void deps.orchestrator.handleWeComCallbackEvent(event).catch(() => {});
+      void deps.orchestrator.handleWeComCallbackEvent(event).catch(err => {
+        request.log.error(
+          { err, openKfId: event.openKfId },
+          'WeCom KF callback processing failed'
+        );
+      });
       return reply.type('text/plain').send('success');
     } catch (err) {
       return reply.code(403).send(err instanceof Error ? err.message : 'Invalid callback');
