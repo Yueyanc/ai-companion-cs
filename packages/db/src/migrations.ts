@@ -426,6 +426,16 @@ const MIGRATIONS: readonly MigrationDef[] = [
           ADD COLUMN IF NOT EXISTS disabled BOOLEAN NOT NULL DEFAULT FALSE;
       `;
     }
+  },
+  {
+    version: 13,
+    name: 'messages_delivery_status',
+    buildSql() {
+      return `
+        ALTER TABLE messages
+          ADD COLUMN IF NOT EXISTS delivery_json TEXT;
+      `;
+    }
   }
 ];
 

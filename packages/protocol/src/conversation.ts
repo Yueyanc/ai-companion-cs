@@ -56,6 +56,21 @@ export const ConversationSchema = z.object({
 });
 export type Conversation = z.infer<typeof ConversationSchema>;
 
+export const MessageDeliveryStateSchema = z.enum(['sent', 'failed', 'recovered']);
+export type MessageDeliveryState = z.infer<typeof MessageDeliveryStateSchema>;
+
+export const MessageDeliverySchema = z.object({
+  channel: z.literal('wecom_kf').default('wecom_kf'),
+  state: MessageDeliveryStateSchema.default('sent'),
+  wecomMsgIds: z.array(z.string()).default([]),
+  failType: z.number().int().nullable().default(null),
+  failReason: z.string().nullable().default(null),
+  failedAt: z.string().nullable().default(null),
+  autoRetried: z.boolean().default(false),
+  retryMessageId: z.string().nullable().default(null)
+});
+export type MessageDelivery = z.infer<typeof MessageDeliverySchema>;
+
 export const ConversationMessageSchema = z.object({
   id: z.string(),
   conversationId: z.string(),
@@ -67,6 +82,7 @@ export const ConversationMessageSchema = z.object({
   toolTraces: z.array(ToolTraceEntrySchema).default([]),
   citations: z.array(CitationRefSchema).default([]),
   modelUsed: z.string().nullable().default(null),
+  delivery: MessageDeliverySchema.nullable().default(null),
   createdAt: z.string()
 });
 export type ConversationMessage = z.infer<typeof ConversationMessageSchema>;

@@ -6,6 +6,7 @@ import type {
   ConversationMessage,
   ConversationMode,
   MessageAttachment,
+  MessageDelivery,
   ToolTraceEntry
 } from '@companion/protocol';
 import type { CompanionDatabase } from './client.js';
@@ -42,6 +43,7 @@ interface MessageRow {
   tool_traces_json: string;
   citations_json: string;
   model_used: string | null;
+  delivery_json?: string | null;
   created_at: string | Date;
 }
 
@@ -97,6 +99,14 @@ export class ConversationRepository {
     } catch {
       attachments = [];
     }
+    let delivery: MessageDelivery | null = null;
+    try {
+      if (row.delivery_json) {
+        delivery = JSON.parse(row.delivery_json) as MessageDelivery;
+      }
+    } catch {
+      delivery = null;
+    }
     return {
       id: row.id,
       conversationId: row.conversation_id,
@@ -108,6 +118,7 @@ export class ConversationRepository {
       toolTraces,
       citations,
       modelUsed: row.model_used,
+      delivery,
       createdAt: toIso(row.created_at)
     };
   }
@@ -272,6 +283,7 @@ export class ConversationRepository {
     toolTraces?: ToolTraceEntry[];
     citations?: CitationRef[];
     modelUsed?: string | null;
+    delivery?: MessageDelivery | null;
   }): Promise<{ message: ConversationMessage; inserted: boolean }> {
     if (params.externalMsgId) {
       const dup = await this.db.query<MessageRow>(
@@ -288,8 +300,8 @@ export class ConversationRepository {
     await this.db.query(
       `INSERT INTO messages (
          id, conversation_id, external_msg_id, role, content, reasoning_text, attachments_json,
-         tool_traces_json, citations_json, model_used
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+         tool_traces_json, citations_json, model_used, delivery_json
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
       [
         id,
         params.conversationId,
@@ -300,7 +312,8 @@ export class ConversationRepository {
         JSON.stringify(attachments),
         JSON.stringify(params.toolTraces ?? []),
         JSON.stringify(params.citations ?? []),
-        params.modelUsed ?? null
+        params.modelUsed ?? null,
+        params.delivery ? JSON.stringify(params.delivery) : null
       ]
     );
 
@@ -441,6 +454,68 @@ export class ConversationRepository {
 
   async getMessageById(messageId: string): Promise<ConversationMessage | null> {
     const res = await this.db.query<MessageRow>('SELECT * FROM messages WHERE id = $1', [messageId]);
+    return res.rows[0] ? this.mapMessage(res.rows[0]) : null;
+  }
+
+  async updateMessageDelivery(
+    messageId: string,
+    delivery: MessageDelivery
+  ): Promise<ConversationMessage | null> {
+    await this.db.query('UPDATE messages SET delivery_json = $2 WHERE id = $1', [
+      messageId,
+      JSON.stringify(delivery)
+    ]);
+    return this.getMessageById(messageId);
+  }
+
+  async findMessageByWeComMsgId(
+    wecomMsgId: string,
+    conversationId?: string
+  ): Promise<ConversationMessage | null> {
+    const trimmed = wecomMsgId.trim();
+    if (!trimmed) return null;
+    const likePattern = `%${trimmed}%`;
+    const res = conversationId
+      ? await this.db.query<MessageRow>(
+          `SELECT * FROM messages
+           WHERE conversation_id = $1
+             AND delivery_json IS NOT NULL
+             AND delivery_json LIKE $2
+           ORDER BY created_at DESC, ctid DESC
+           LIMIT 10`,
+          [conversationId, likePattern]
+        )
+      : await this.db.query<MessageRow>(
+          `SELECT * FROM messages
+           WHERE delivery_json IS NOT NULL
+             AND delivery_json LIKE $1
+           ORDER BY created_at DESC, ctid DESC
+           LIMIT 10`,
+          [likePattern]
+        );
+    for (const row of res.rows) {
+      const mapped = this.mapMessage(row);
+      if (mapped.delivery?.wecomMsgIds.includes(trimmed)) {
+        return mapped;
+      }
+    }
+    return null;
+  }
+
+  async findLatestOutboundMessage(
+    conversationId: string,
+    withinMinutes = 10
+  ): Promise<ConversationMessage | null> {
+    const cutoff = new Date(Date.now() - Math.max(1, withinMinutes) * 60_000).toISOString();
+    const res = await this.db.query<MessageRow>(
+      `SELECT * FROM messages
+       WHERE conversation_id = $1
+         AND role IN ('assistant', 'human_agent')
+         AND created_at >= $2
+       ORDER BY created_at DESC, ctid DESC
+       LIMIT 1`,
+      [conversationId, cutoff]
+    );
     return res.rows[0] ? this.mapMessage(res.rows[0]) : null;
   }
 

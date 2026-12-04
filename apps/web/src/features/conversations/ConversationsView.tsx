@@ -2,10 +2,12 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import type { Conversation, ConversationMode } from '@companion/protocol';
 import {
   AlertCircle,
+  AlertTriangle,
   Bot,
   Loader2,
   RefreshCw,
   Send,
+  ShieldCheck,
   Sparkles,
   UserCheck
 } from 'lucide-react';
@@ -31,7 +33,8 @@ export function ConversationsView({ canPromoteQa = true }: { canPromoteQa?: bool
     refetch
   } = useQuery({
     queryKey: queryKeys.conversations(filter),
-    queryFn: () => companionApi.listConversations(filter === 'all' ? undefined : filter)
+    queryFn: () => companionApi.listConversations(filter === 'all' ? undefined : filter),
+    refetchInterval: 5000
   });
 
   useEffect(() => {
@@ -43,21 +46,28 @@ export function ConversationsView({ canPromoteQa = true }: { canPromoteQa?: bool
   const { data: detail } = useQuery({
     queryKey: queryKeys.conversation(selectedId ?? ''),
     queryFn: () => companionApi.getConversationDetail(selectedId!),
-    enabled: Boolean(selectedId)
+    enabled: Boolean(selectedId),
+    refetchInterval: 5000
   });
 
   async function handleSendHumanReply() {
     if (!selectedId || !replyText.trim()) return;
     setSending(true);
     try {
-      await companionApi.sendHumanReply(selectedId, replyText.trim());
+      const sent = await companionApi.sendHumanReply(selectedId, replyText.trim());
       setReplyText('');
       await Promise.all([
         qc.invalidateQueries({ queryKey: queryKeys.conversation(selectedId) }),
         qc.invalidateQueries({ queryKey: ['conversations'] }),
         qc.invalidateQueries({ queryKey: queryKeys.overview })
       ]);
-      toast.success('人工回复已发送');
+      if (sent.message.delivery?.state === 'failed') {
+        toast.error('微信未送达', {
+          description: sent.message.delivery.failReason || '企微客服下发失败'
+        });
+      } else {
+        toast.success('人工回复已发送');
+      }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '发送失败');
     } finally {
@@ -226,12 +236,19 @@ export function ConversationsView({ canPromoteQa = true }: { canPromoteQa?: bool
                     msg.role === 'customer' ? 'items-start' : 'items-end'
                   }`}
                 >
-                  <div className="mb-0.5 text-[10px] text-[var(--text-muted)]">
-                    {msg.role === 'customer'
-                      ? detail.conversation.clientNickname
-                      : msg.role === 'human_agent'
-                        ? '真人导师回复'
-                        : `AI 陪跑 (${msg.modelUsed || 'agent'})`}
+                  <div className="mb-0.5 flex items-center gap-1.5 text-[10px] text-[var(--text-muted)]">
+                    {msg.role === 'customer' ? (
+                      detail.conversation.clientNickname
+                    ) : msg.role === 'human_agent' ? (
+                      '真人导师回复'
+                    ) : msg.modelUsed === 'wecom-safe-retry' ? (
+                      <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400 font-medium">
+                        <ShieldCheck className="h-3 w-3" />
+                        AI 陪跑 · 合规自动补发
+                      </span>
+                    ) : (
+                      `AI 陪跑 (${msg.modelUsed || 'agent'})`
+                    )}
                   </div>
                   <div
                     className={cn(
@@ -240,7 +257,9 @@ export function ConversationsView({ canPromoteQa = true }: { canPromoteQa?: bool
                         ? 'border border-[var(--border-subtle)] bg-[var(--surface-canvas)]'
                         : msg.role === 'human_agent'
                           ? 'bg-emerald-600 text-white shadow-[var(--shadow-xs)]'
-                          : 'bg-[var(--brand)] text-white shadow-[var(--shadow-xs)]'
+                          : 'bg-[var(--brand)] text-white shadow-[var(--shadow-xs)]',
+                      msg.delivery?.state === 'failed' && 'ring-2 ring-rose-500/50 opacity-85',
+                      msg.delivery?.state === 'recovered' && 'ring-1 ring-amber-500/50 opacity-75'
                     )}
                   >
                     {msg.attachments && msg.attachments.length > 0 ? (
@@ -284,6 +303,28 @@ export function ConversationsView({ canPromoteQa = true }: { canPromoteQa?: bool
                     ) : null}
                     {msg.content ? <div>{msg.content}</div> : null}
                   </div>
+                  {msg.delivery?.state === 'failed' ? (
+                    <div className="mt-1 inline-flex max-w-[82%] items-center gap-1 rounded-md border border-rose-500/30 bg-rose-500/10 px-2 py-0.5 text-[10px] font-medium text-rose-600 dark:text-rose-300">
+                      <AlertTriangle className="h-3 w-3 shrink-0" />
+                      <span>
+                        微信未送达：{msg.delivery.failReason || '企微下发失败'}
+                        {msg.delivery.failType !== null && msg.delivery.failType !== undefined
+                          ? ` (fail_type=${msg.delivery.failType})`
+                          : ''}
+                      </span>
+                    </div>
+                  ) : msg.delivery?.state === 'recovered' ? (
+                    <div className="mt-1 inline-flex max-w-[82%] items-center gap-1 rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300">
+                      <AlertTriangle className="h-3 w-3 shrink-0" />
+                      <span>
+                        原消息被微信拦截
+                        {msg.delivery.failType !== null && msg.delivery.failType !== undefined
+                          ? ` (fail_type=${msg.delivery.failType})`
+                          : ''}
+                        {' · 已自动脱敏补发'}
+                      </span>
+                    </div>
+                  ) : null}
                   {canPromoteQa && msg.role === 'human_agent' ? (
                     <button
                       type="button"

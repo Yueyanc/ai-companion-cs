@@ -27,6 +27,124 @@ export interface WeComSyncedMessage {
     external_userid?: string;
     scene?: string;
     welcome_code?: string;
+    fail_msgid?: string;
+    fail_type?: number;
+  };
+}
+
+export const WECOM_FAIL_TYPE_LABELS: Record<number, string> = {
+  0: '未知原因',
+  1: '客服账号已删除',
+  2: '应用已关闭',
+  4: '会话已过期（超过 48 小时未互动）',
+  5: '会话已关闭',
+  6: '超过 48 小时 5 条回复上限',
+  7: '未绑定视频号',
+  8: '主体未验证',
+  9: '未绑定视频号且主体未验证',
+  10: '客户拒收消息',
+  11: '企业微信内部错误',
+  12: '企业未认证或接待人数达上限',
+  13: '触发微信安全风控限制（含敏感词或外部链接）',
+  14: '其他下发失败'
+};
+
+export function describeWeComFailType(failType?: number | null): string {
+  if (typeof failType !== 'number' || !Number.isFinite(failType)) {
+    return '微信下发失败';
+  }
+  return WECOM_FAIL_TYPE_LABELS[failType] ?? `微信下发失败（错误码 ${failType}）`;
+}
+
+const WECOM_URL_REGEX = /https?:\/\/[^\s\u4e00-\u9fff<>'"）)】」》]+/gi;
+const WECOM_NAKED_DOMAIN_REGEX =
+  /(?<![@\w/])(?:www\.)?[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.(?:com|cn|net|org|io|one|tel|cc|top|xyz|app|me|co|vip|shop|site|store|info|biz|tv|gg|hk|tw|uk|us|de|jp)(?:\/[^\s\u4e00-\u9fff<>'"）)】」》]*)?/gi;
+
+const WECOM_RISKY_TERM_REPLACEMENTS: Array<[RegExp, string]> = [
+  [/苹果\s*ID\s*购买|买苹果\s*ID|海外\s*Apple\s*ID\s*购买/gi, '海外 Apple 账号准备'],
+  [/邮箱和?账号购买|账号购买|买号|卖号/gi, '账号准备'],
+  [/满月白号|白号/gi, '常用稳定邮箱号'],
+  [/电脑端?的?魔法|魔法工具|魔法上网|魔法/gi, '合规海外网络环境'],
+  [/机场共享网络|机场线路|机场/gi, '公共共享线路'],
+  [/科学上网|翻墙|梯子|小火箭|VPN/gi, '海外网络工具'],
+  [/破解版|盗版/gi, '常用历史版本'],
+  [/接码平台|海外接码|接码/gi, '海外手机号验证'],
+  [/提取码\s*[:：]?\s*[a-zA-Z0-9]{4,8}/gi, '']
+];
+
+export interface WeComSafetySanitizeResult {
+  text: string;
+  changed: boolean;
+  strippedUrlCount: number;
+  replacedTerms: string[];
+}
+
+/**
+ * Deterministically removes external URLs / naked domains and replaces high-risk
+ * keywords that trigger Enterprise WeChat `msg_send_fail` (`fail_type=13`).
+ */
+export function sanitizeForWeComSafety(input: string): WeComSafetySanitizeResult {
+  let text = input.replace(/\r\n?/g, '\n');
+  let strippedUrlCount = 0;
+  const replacedTerms: string[] = [];
+
+  text = text.replace(WECOM_URL_REGEX, () => {
+    strippedUrlCount += 1;
+    return '';
+  });
+
+  text = text.replace(WECOM_NAKED_DOMAIN_REGEX, () => {
+    strippedUrlCount += 1;
+    return '';
+  });
+
+  for (const [pattern, replacement] of WECOM_RISKY_TERM_REPLACEMENTS) {
+    text = text.replace(pattern, matched => {
+      if (!replacedTerms.includes(matched)) replacedTerms.push(matched);
+      return replacement;
+    });
+  }
+
+  // Clean up lines that became empty label stubs after stripping URLs (e.g. "备用：" or "或者  或")
+  const cleanedLines: string[] = [];
+  for (const rawLine of text.split('\n')) {
+    let line = rawLine
+      .replace(/[ \t]{2,}/g, ' ')
+      .replace(/^\s*(?:或者|或|以及|和)\s*(?:或者|或)?\s*$/u, '')
+      .replace(/\s*(?:或者|或)\s*$/u, '')
+      .trim();
+
+    if (!line) {
+      if (cleanedLines.length > 0 && cleanedLines[cleanedLines.length - 1] !== '') {
+        cleanedLines.push('');
+      }
+      continue;
+    }
+
+    // Drop dangling stub lines like "备用：" / "苹果 ID 购买：" / "下载地址：" that only introduced a URL
+    if (
+      /^(?:备用|地址|链接|入口|下载地址|电脑[^\n：:]{0,12}地址|[^\n：:]{1,12}购买|[^\n：:]{1,12}准备|[^\n：:]{1,12}验证|剪映[^\n：:]{0,8}|剪流)\s*[:：]\s*$/u.test(
+        line
+      )
+    ) {
+      continue;
+    }
+
+    // Trim trailing colon left when URL was stripped at end of a sentence
+    line = line.replace(/(?:可以用|参考|见|打开|访问|下载)\s*[:：]?\s*$/u, '（具体入口请在教程文档里查看）');
+    cleanedLines.push(line);
+  }
+
+  const finalText = cleanedLines
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+
+  return {
+    text: finalText,
+    changed: finalText !== input.replace(/\r\n?/g, '\n').trim(),
+    strippedUrlCount,
+    replacedTerms
   };
 }
 

@@ -27,6 +27,7 @@ import type {
 } from '@companion/db';
 import { z } from 'zod';
 import type { FeishuSyncClient } from '../channels/feishu-sync-client.js';
+import { sanitizeForWeComSafety } from '../channels/wecom-kf-client.js';
 import {
   isSafePublicHttpUrl,
   MAX_IMAGE_BYTES,
@@ -1699,6 +1700,67 @@ export class CompanionAgent {
     );
   }
 
+  /**
+   * Rewrites a blocked WeCom KF reply (e.g. `msg_send_fail` `fail_type=13` security restriction)
+   * into a 100% URL-free, compliant plain-text version so the learner always gets a clear answer.
+   */
+  async rewriteSafeWeComReply(originalReply: string, failReason?: string | null): Promise<string> {
+    const fallbackNotice =
+      '刚才那条消息里带了外部链接被微信拦截了，我把核心步骤整理成纯文字重发给你（具体工具和资料链接在咱们学习教程文档里可以直接拿）：';
+
+    const buildDeterministicFallback = (source: string): string => {
+      const sanitized = sanitizeForWeComSafety(stripMarkdownToPlainText(source));
+      const body = sanitized.text.trim();
+      if (!body) {
+        return `${fallbackNotice}\n\n你告诉我你现在的设备和想做的方向，我一步步带你走哈。`;
+      }
+      if (body.includes('被微信拦截')) return body;
+      return `${fallbackNotice}\n\n${body}`;
+    };
+
+    if (!this.isLlmConfigured()) {
+      return buildDeterministicFallback(originalReply);
+    }
+
+    try {
+      const provider = createMultimodalOpenAICompatible({
+        name: 'companion-llm',
+        baseURL: this.llmCfg.baseUrl,
+        apiKey: this.llmCfg.apiKey
+      });
+      const brand = this.agentCfg.brandName.trim() || '绘唐 / 漫像工坊';
+      const stream = streamText({
+        model: provider(this.llmCfg.model),
+        system: [
+          `你是「${brand}」的一线真人运营陪跑老师。`,
+          `你刚才发给微信学员的消息被企业微信安全风控拦截了（原因：${failReason || '安全限制 fail_type=13'}）。`,
+          '请把原回复改写成 100% 符合微信客服安全规范的纯文本消息，必须严格满足：',
+          '1. 彻底删除所有 http/https 链接、网盘链接、提取码和任何域名（严禁出现 .com/.cn/.net/.one/.tel/.cc 等任何网址或变体域名）；',
+          '2. 严禁出现任何微信风控高敏词：禁止出现“魔法”“机场”“翻墙”“梯子”“VPN”“小火箭”“破解版”“买号”“卖号”“苹果ID购买”“接码”“满月白号”，统一改用自然合规说法（如“合规海外独享静态住宅网络”“海外区 Apple 账号”“稳定海外邮箱”“海外手机号验证”“剪映 5.9 历史版本”）；',
+          '3. 开头自然带一句说明“刚才那条带工具链接被微信拦截了，我把核心步骤整理成纯文字重发给你，具体工具入口去学习教程文档里拿就行”；',
+          '4. 完整保留原本给学员的核心指导步骤和结尾追问，只输出普通纯文本（严禁 Markdown），控制在 500 字以内。'
+        ].join('\n'),
+        prompt: `被拦截的原回复：\n${originalReply}`,
+        temperature: 0.3,
+        abortSignal: AbortSignal.timeout(45_000)
+      });
+
+      const rawText = (await stream.text).trim();
+      if (!rawText) {
+        return buildDeterministicFallback(originalReply);
+      }
+      // Always pass through deterministic sanitizer as final safety belt against residual URLs / risky terms
+      const safe = sanitizeForWeComSafety(stripMarkdownToPlainText(rawText));
+      return safe.text || buildDeterministicFallback(originalReply);
+    } catch (err) {
+      console.warn(
+        '[CompanionAgent] rewriteSafeWeComReply LLM failed, using deterministic sanitizer:',
+        err instanceof Error ? err.message : String(err)
+      );
+      return buildDeterministicFallback(originalReply);
+    }
+  }
+
   buildSystemPrompt(
     client: Client,
     memories: Array<{ id: string; category: string; fact: string }>,
@@ -1731,7 +1793,12 @@ export class CompanionAgent {
       '',
       '【输出格式要求：仅使用普通纯文本，严禁 Markdown】',
       '1. 消息会直接发到企业微信，企业微信不渲染 Markdown。必须只输出普通纯文本，严禁出现任何 Markdown 语法符号：禁止 **加粗**、*斜体*、# 标题、`代码`、```代码块```、> 引用、--- 分割线、[文字](链接)、Markdown 表格，也不要用 - 或 * 开头的无序列表。',
-      '2. 需要分点或写步骤时，直接用普通文本的换行和 1、 2、 3、 或 第一步： 第二步： 即可；发网址直接放纯链接文字。',
+      '2. 需要分点或写步骤时，直接用普通文本的换行和 1、 2、 3、 或 第一步： 第二步： 即可。',
+      '',
+      '【微信客服防风控发信规范（极其重要，防止触发微信 fail_type=13 拦截）】',
+      '1. 严禁裸发高风险第三方外部链接：微信安全风控会直接拦截含多个第三方网址、网盘链接（如 pan.baidu.com）、买号/发卡站、海外接码站或翻墙工具网址的消息。即使知识库原文带有这类链接，也绝对不要把原始网址或提取码直接粘贴进微信回复里；改为说明工具名称与操作要点，并自然引导学员去学习教程文档/达人后台查看具体入口。',
+      '2. 严禁使用微信高敏违禁词：不要出现“魔法”“机场”“翻墙”“梯子”“VPN”“小火箭”“破解版”“买号”“卖号”“苹果ID购买”“接码”“满月白号”等词，统一用自然合规表达替代（例如：“合规海外独享静态住宅网络”“海外区 Apple 账号”“稳定海外邮箱”“海外手机号验证”“剪映 5.9 历史版本”）。',
+      '3. 回复精炼聚焦：不要一次甩出几十行大清单，先讲清最关键的前几步（尽量控制在 500 字内），确认学员设备和进度后再一步步推进。',
       '',
       '【业务与工具原则】',
       '1. 先查再答，绝不瞎编：涉及项目单价、报备开白流程、发视频教程、违规词、回填与结算规则时，先调 search_qa，不够再调 search_docs；若某篇教程很关键，调 read_full_doc 看全文后再用通俗易懂的普通文本详细讲清楚，绝不直接照搬文档里的 Markdown 符号。特别注意：如果 search_docs 或 read_full_doc 返回的 SOP 正文里包含内嵌图片、画板或视频（如 ![文档图片](/api/media/feishu/...) 或 mediaRefs），且纯文字里没有直接覆盖学员的具体问题/细节（尤其是流程图、截图里的高亮问答、注意事项、按钮步骤），必须立刻调用 inspect_doc_media 识别对应图片或视频里的完整内容后再回答，严禁略过配图只靠周围文字猜测！',

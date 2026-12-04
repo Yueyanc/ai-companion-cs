@@ -26,6 +26,7 @@ import {
   type IngestQaTranscriptInput,
   type KnowledgeDoc,
   type MessageAttachment,
+  type MessageDelivery,
   type QaAutopilotConfig,
   type QaCurationEvent,
   type QaCurationRunResult,
@@ -72,6 +73,7 @@ import {
 } from '../channels/qa-distiller.js';
 import type { WeComMessageDebouncer } from '../channels/wecom-debouncer.js';
 import {
+  describeWeComFailType,
   splitWeComTextByUtf8Bytes,
   type WeComCallbackEvent,
   type WeComKfClient,
@@ -4208,19 +4210,28 @@ export class CompanionOrchestrator implements HandoffNotifier {
 
   // ==================== CUSTOMER CONVERSATION & WECOM KF FLOW ====================
 
+  private readonly handledWeComFailEventIds = new Set<string>();
+
   private async deliverWeComTextChunks(params: {
     clientId: string;
     openKfId: string;
     externalUserId: string;
     content: string;
-    context: 'ai_reply' | 'human_reply' | 'proactive_followup';
-  }): Promise<{ ok: boolean; sentCount: number; quotaExhausted: boolean; error?: string }> {
+    context: 'ai_reply' | 'human_reply' | 'proactive_followup' | 'safe_retry';
+  }): Promise<{
+    ok: boolean;
+    sentCount: number;
+    sentMsgIds: string[];
+    quotaExhausted: boolean;
+    error?: string;
+  }> {
     const chunks = splitWeComTextByUtf8Bytes(params.content);
     if (chunks.length === 0) {
-      return { ok: true, sentCount: 0, quotaExhausted: false };
+      return { ok: true, sentCount: 0, sentMsgIds: [], quotaExhausted: false };
     }
 
     let sentCount = 0;
+    const sentMsgIds: string[] = [];
     for (let i = 0; i < chunks.length; i += 1) {
       const chunk = chunks[i]!;
       const hasQuota = await this.clientRepo.consumeWeComWindowQuota(params.clientId);
@@ -4231,6 +4242,7 @@ export class CompanionOrchestrator implements HandoffNotifier {
         return {
           ok: sentCount > 0,
           sentCount,
+          sentMsgIds,
           quotaExhausted: true,
           error: '48h 窗口额度不足'
         };
@@ -4248,14 +4260,149 @@ export class CompanionOrchestrator implements HandoffNotifier {
         return {
           ok: false,
           sentCount,
+          sentMsgIds,
           quotaExhausted: false,
           error: sendRes.error ?? '微信客服发送失败'
         };
       }
       sentCount += 1;
+      if (sendRes.msgid) sentMsgIds.push(sendRes.msgid);
     }
 
-    return { ok: true, sentCount, quotaExhausted: false };
+    return { ok: true, sentCount, sentMsgIds, quotaExhausted: false };
+  }
+
+  /**
+   * Handles Enterprise WeChat asynchronous `msg_send_fail` receipt events (e.g. `fail_type=13`
+   * security restriction). Marks the original bubble as failed in DB and, for AI replies
+   * blocked by `fail_type=13`, performs a one-shot URL-free/desensitized rewrite & resend.
+   */
+  private async handleWeComSendFailEvent(params: {
+    openKfId: string;
+    externalUserId: string;
+    failMsgId: string;
+    failType: number | null;
+    eventMsgId: string;
+  }): Promise<void> {
+    if (params.eventMsgId) {
+      if (this.handledWeComFailEventIds.has(params.eventMsgId)) return;
+      this.handledWeComFailEventIds.add(params.eventMsgId);
+      if (this.handledWeComFailEventIds.size > 500) {
+        const firstKey = this.handledWeComFailEventIds.values().next().value;
+        if (firstKey) this.handledWeComFailEventIds.delete(firstKey);
+      }
+    }
+
+    const failReason = describeWeComFailType(params.failType);
+    const failedAt = new Date().toISOString();
+    console.warn(
+      `[CompanionOrchestrator] WeCom msg_send_fail received (fail_type=${params.failType ?? 'unknown'}, fail_msgid=${params.failMsgId || 'none'}, openKfId=${params.openKfId}, externalUserId=${params.externalUserId}): ${failReason}`
+    );
+
+    let convId: string | undefined;
+    let clientId: string | undefined;
+    if (params.openKfId && params.externalUserId) {
+      const client = await this.clientRepo.findByExternal(params.openKfId, params.externalUserId);
+      if (client) {
+        clientId = client.id;
+        const conv = await this.conversationRepo.getLatestConversationForClient(client.id);
+        convId = conv?.id;
+      }
+    }
+
+    let origMsg = params.failMsgId
+      ? await this.conversationRepo.findMessageByWeComMsgId(params.failMsgId, convId)
+      : null;
+    if (!origMsg && convId) {
+      origMsg = await this.conversationRepo.findLatestOutboundMessage(convId, 10);
+    }
+
+    if (!origMsg) {
+      console.warn(
+        `[CompanionOrchestrator] Could not match msg_send_fail fail_msgid=${params.failMsgId} to a stored message`
+      );
+      return;
+    }
+
+    const existingDelivery = origMsg.delivery;
+    const conv = await this.conversationRepo.getConversationById(origMsg.conversationId);
+    const shouldAutoRetry =
+      params.failType === 13 &&
+      origMsg.role === 'assistant' &&
+      origMsg.modelUsed !== 'wecom-safe-retry' &&
+      !existingDelivery?.autoRetried &&
+      conv?.mode === 'ai_active' &&
+      Boolean(clientId || conv?.clientId) &&
+      this.wecomClient.isConfigured();
+
+    const updatedDelivery: MessageDelivery = {
+      channel: 'wecom_kf',
+      state: 'failed',
+      wecomMsgIds: existingDelivery?.wecomMsgIds ?? (params.failMsgId ? [params.failMsgId] : []),
+      failType: params.failType,
+      failReason,
+      failedAt,
+      autoRetried: Boolean(existingDelivery?.autoRetried || shouldAutoRetry),
+      retryMessageId: existingDelivery?.retryMessageId ?? null
+    };
+
+    // Persist failed state (+ autoRetried lock) BEFORE calling LLM so duplicate chunk callbacks cannot double-retry
+    await this.conversationRepo.updateMessageDelivery(origMsg.id, updatedDelivery);
+
+    if (!shouldAutoRetry || !conv) {
+      return;
+    }
+
+    try {
+      const safeText = await this.getAgent().rewriteSafeWeComReply(origMsg.content, failReason);
+      const { message: retryMsg } = await this.conversationRepo.appendMessage({
+        conversationId: conv.id,
+        role: 'assistant',
+        content: safeText,
+        modelUsed: 'wecom-safe-retry',
+        delivery: {
+          channel: 'wecom_kf',
+          state: 'sent',
+          wecomMsgIds: [],
+          failType: null,
+          failReason: null,
+          failedAt: null,
+          autoRetried: true,
+          retryMessageId: null
+        }
+      });
+
+      const delivered = await this.deliverWeComTextChunks({
+        clientId: clientId ?? conv.clientId,
+        openKfId: conv.openKfId,
+        externalUserId: conv.externalUserId,
+        content: safeText,
+        context: 'safe_retry'
+      });
+
+      await this.conversationRepo.updateMessageDelivery(retryMsg.id, {
+        channel: 'wecom_kf',
+        state: delivered.ok ? 'sent' : 'failed',
+        wecomMsgIds: delivered.sentMsgIds,
+        failType: null,
+        failReason: delivered.ok ? null : (delivered.error ?? '合规补发失败'),
+        failedAt: delivered.ok ? null : new Date().toISOString(),
+        autoRetried: true,
+        retryMessageId: null
+      });
+
+      await this.conversationRepo.updateMessageDelivery(origMsg.id, {
+        ...updatedDelivery,
+        state: delivered.ok ? 'recovered' : 'failed',
+        autoRetried: true,
+        retryMessageId: retryMsg.id
+      });
+    } catch (err) {
+      console.error(
+        `[CompanionOrchestrator] Failed to auto-retry blocked WeCom message ${origMsg.id}:`,
+        err instanceof Error ? err.message : String(err)
+      );
+    }
   }
 
   async handleWeComCallbackEvent(event: WeComCallbackEvent): Promise<void> {
@@ -4277,6 +4424,17 @@ export class CompanionOrchestrator implements HandoffNotifier {
       }
 
       for (const item of syncRes.messages) {
+        if (item.msgtype === 'event' && item.event?.event_type === 'msg_send_fail') {
+          await this.handleWeComSendFailEvent({
+            openKfId: item.event.open_kfid || openKfId,
+            externalUserId: item.event.external_userid || item.external_userid || '',
+            failMsgId: item.event.fail_msgid || '',
+            failType: typeof item.event.fail_type === 'number' ? item.event.fail_type : null,
+            eventMsgId: item.msgid
+          });
+          continue;
+        }
+
         if (item.msgtype === 'event' && item.event?.event_type === 'enter_session') {
           const extId = item.event.external_userid;
           const kfId = item.event.open_kfid || openKfId;
@@ -4507,8 +4665,9 @@ export class CompanionOrchestrator implements HandoffNotifier {
     });
     this.compactor.scheduleAutoCompaction(conversation.id);
 
+    let savedAssistantMessage = assistantMessage;
     if (params.deliverViaWeCom && this.wecomClient.isConfigured()) {
-      await this.deliverWeComTextChunks({
+      const delivered = await this.deliverWeComTextChunks({
         clientId: client.id,
         openKfId: client.openKfId,
         externalUserId: client.externalUserId,
@@ -4516,7 +4675,21 @@ export class CompanionOrchestrator implements HandoffNotifier {
         context: 'ai_reply'
       });
 
+      const wecomMsgIds = [...delivered.sentMsgIds];
+      savedAssistantMessage =
+        (await this.conversationRepo.updateMessageDelivery(assistantMessage.id, {
+          channel: 'wecom_kf',
+          state: delivered.ok ? 'sent' : 'failed',
+          wecomMsgIds,
+          failType: null,
+          failReason: delivered.ok ? null : (delivered.error ?? '微信客服发送失败'),
+          failedAt: delivered.ok ? null : new Date().toISOString(),
+          autoRetried: false,
+          retryMessageId: null
+        })) ?? assistantMessage;
+
       if (agentOutput.attachments.length > 0 && this.mediaStore) {
+        let addedMediaMsgId = false;
         for (const att of agentOutput.attachments) {
           const hasMediaQuota = await this.clientRepo.consumeWeComWindowQuota(client.id);
           if (!hasMediaQuota) {
@@ -4549,6 +4722,9 @@ export class CompanionOrchestrator implements HandoffNotifier {
               console.warn(
                 `[CompanionOrchestrator] WeCom send ${prepared.kind} failed (${att.filename}): ${sent.error ?? 'unknown'}`
               );
+            } else if (sent.msgid) {
+              wecomMsgIds.push(sent.msgid);
+              addedMediaMsgId = true;
             }
           } catch (err) {
             console.warn(
@@ -4556,6 +4732,13 @@ export class CompanionOrchestrator implements HandoffNotifier {
               err instanceof Error ? err.message : String(err)
             );
           }
+        }
+        if (addedMediaMsgId && savedAssistantMessage.delivery) {
+          savedAssistantMessage =
+            (await this.conversationRepo.updateMessageDelivery(assistantMessage.id, {
+              ...savedAssistantMessage.delivery,
+              wecomMsgIds
+            })) ?? savedAssistantMessage;
         }
       }
     }
@@ -4568,7 +4751,7 @@ export class CompanionOrchestrator implements HandoffNotifier {
       client: refreshedClient,
       conversation: refreshedConv,
       customerMessage,
-      assistantMessage,
+      assistantMessage: savedAssistantMessage,
       agentOutput
     };
   }
@@ -4747,14 +4930,26 @@ export class CompanionOrchestrator implements HandoffNotifier {
     });
     this.compactor.scheduleAutoCompaction(conv.id);
 
+    let finalMessage = message;
     if (this.wecomClient.isConfigured() && !conv.openKfId.startsWith('sim_')) {
-      await this.deliverWeComTextChunks({
+      const delivered = await this.deliverWeComTextChunks({
         clientId: conv.clientId,
         openKfId: conv.openKfId,
         externalUserId: conv.externalUserId,
         content,
         context: 'human_reply'
       });
+      finalMessage =
+        (await this.conversationRepo.updateMessageDelivery(message.id, {
+          channel: 'wecom_kf',
+          state: delivered.ok ? 'sent' : 'failed',
+          wecomMsgIds: delivered.sentMsgIds,
+          failType: null,
+          failReason: delivered.ok ? null : (delivered.error ?? '微信客服发送失败'),
+          failedAt: delivered.ok ? null : new Date().toISOString(),
+          autoRetried: false,
+          retryMessageId: null
+        })) ?? message;
     }
 
     // Autonomous background learning: observe real human answers and curate reusable Q&A
@@ -4768,7 +4963,7 @@ export class CompanionOrchestrator implements HandoffNotifier {
       }).catch(() => {});
     }
 
-    return message;
+    return finalMessage;
   }
 
   async releaseConversationToAi(conversationId: string): Promise<Conversation | null> {
@@ -4863,6 +5058,7 @@ export class CompanionOrchestrator implements HandoffNotifier {
           externalUserId: client.externalUserId
         });
 
+        let followupDelivery: MessageDelivery | null = null;
         if (!isSimulator && this.wecomClient.isConfigured()) {
           const delivered = await this.deliverWeComTextChunks({
             clientId: client.id,
@@ -4885,13 +5081,24 @@ export class CompanionOrchestrator implements HandoffNotifier {
             failed += 1;
             continue;
           }
+          followupDelivery = {
+            channel: 'wecom_kf',
+            state: 'sent',
+            wecomMsgIds: delivered.sentMsgIds,
+            failType: null,
+            failReason: null,
+            failedAt: null,
+            autoRetried: false,
+            retryMessageId: null
+          };
         }
 
         await this.conversationRepo.appendMessage({
           conversationId: conv.id,
           role: 'assistant',
           content: text,
-          modelUsed: 'proactive-followup'
+          modelUsed: 'proactive-followup',
+          delivery: followupDelivery
         });
 
         await this.followupRepo.markJobOutcome(job.id, 'sent', { sentMessage: text });

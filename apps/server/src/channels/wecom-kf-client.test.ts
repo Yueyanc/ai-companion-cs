@@ -3,6 +3,8 @@ import {
   WECOM_TEXT_CHUNK_MAX_UTF8_BYTES,
   WECOM_TEXT_MAX_UTF8_BYTES,
   WeComKfClient,
+  describeWeComFailType,
+  sanitizeForWeComSafety,
   splitWeComTextByUtf8Bytes,
   truncateUtf8Bytes
 } from './wecom-kf-client.js';
@@ -124,3 +126,36 @@ describe('WeComKfClient.sendTextMessage', () => {
     expect(res.error).toContain('invalid content length');
   });
 });
+
+describe('WeCom KF safety sanitizer & fail_type mapping', () => {
+  it('maps official WeCom fail_type codes to clear Chinese explanations', () => {
+    expect(describeWeComFailType(13)).toContain('安全风控');
+    expect(describeWeComFailType(4)).toContain('48 小时');
+    expect(describeWeComFailType(6)).toContain('5 条');
+    expect(describeWeComFailType(10)).toContain('拒收');
+  });
+
+  it('strips all external URLs, naked domains, and risky keywords while keeping helpful numbers intact', () => {
+    const blockedReply = [
+      '第一步，手机。尽量用苹果，7 以上就能做，AI 类推广建议 11 以上更稳。',
+      '第二步，网络。绝对不能用机场共享网络，电脑魔法下载地址：https://bdoos.com/',
+      '装完检测 IP：https://ipjiance.cn/ 和 www.ping0.cc',
+      '第三步，苹果 ID 购买：https://www.zhanghaoya.com/?from=10794',
+      '备用：https://idappstore.net/pc/26.html',
+      '或者 https://888.kuajing.one/pc/#/mall',
+      '接码：https://messages.pingme.tel/ 或 https://5sim.net/payment',
+      '第四步，剪映用 5.9 破解版，剪映破解版：https://pan.baidu.com/s/1ya_iW0-s2XZj5-U-53Tncg?pwd=f745 提取码 f745'
+    ].join('\n');
+
+    const res = sanitizeForWeComSafety(blockedReply);
+    expect(res.changed).toBe(true);
+    expect(res.strippedUrlCount).toBeGreaterThanOrEqual(8);
+    expect(res.text).not.toMatch(/https?:\/\//i);
+    expect(res.text).not.toMatch(/bdoos|zhanghaoya|idappstore|kuajing|pingme|5sim|baidu|ipjiance|ping0/i);
+    expect(res.text).not.toMatch(/魔法|机场|破解版|接码|苹果 ID 购买|提取码/);
+    // Keeps legitimate guidance & version numbers
+    expect(res.text).toContain('5.9');
+    expect(res.text).toContain('11 以上');
+  });
+});
+
