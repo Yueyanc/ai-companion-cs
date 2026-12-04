@@ -8,6 +8,7 @@ import {
 } from '@companion/db';
 import {
   QaAutopilotConfigSchema,
+  type BackgroundTaskSummary,
   type Client,
   type ClientTier,
   type Conversation,
@@ -60,8 +61,11 @@ import type {
 } from '../channels/feishu-sync-client.js';
 import {
   computeAnchoredExpiresAt,
+  formatLlmUpstreamError,
+  isNonSplittableUpstreamOutage,
   isTimestampExpired,
   parseTranscriptToMessages,
+  splitMessagesIntoDocumentBatches,
   type ExtractedQaCandidate,
   type QaDistiller,
   type SourceChatMessage
@@ -72,7 +76,29 @@ import type {
   WeComKfClient,
   WeComSyncedMessage
 } from '../channels/wecom-kf-client.js';
+import {
+  BackgroundTaskManager,
+  type BackgroundTaskHandle
+} from './background-task-manager.js';
 import type { MediaStore } from './media-store.js';
+
+interface QaIngestCheckpoint {
+  version: 1;
+  input: IngestQaTranscriptInput;
+  visualDescByUrl: Record<string, string>;
+  attemptedImageUrls: string[];
+  failedImageUrls: string[];
+  completedBatchIndices: number[];
+  failedBatches: Array<{ index: number; error: string }>;
+  totalBatches: number;
+}
+
+interface DocsReembedCheckpoint {
+  version: 1;
+  targetDocIds: string[];
+  completedDocIds: string[];
+  failedDocIds: string[];
+}
 
 export interface ProcessTurnResult {
   client: Client;
@@ -262,6 +288,7 @@ export class CompanionOrchestrator implements HandoffNotifier {
   };
 
   private readonly compactor: ConversationCompactor;
+  private readonly taskManager: BackgroundTaskManager;
 
   constructor(
     private readonly knowledgeRepo: KnowledgeRepository,
@@ -274,11 +301,17 @@ export class CompanionOrchestrator implements HandoffNotifier {
     private readonly wecomClient: WeComKfClient,
     private readonly getAgent: () => CompanionAgent,
     private readonly getDefaultOpenKfId: () => string,
-    private readonly mediaStore?: MediaStore
+    private readonly mediaStore?: MediaStore,
+    taskManager?: BackgroundTaskManager
   ) {
+    this.taskManager = taskManager ?? new BackgroundTaskManager();
     this.compactor = new ConversationCompactor(this.conversationRepo, () =>
       this.qaDistiller.getLlmConfig()
     );
+  }
+
+  getTaskManager(): BackgroundTaskManager {
+    return this.taskManager;
   }
 
   async compactConversation(
@@ -444,23 +477,59 @@ export class CompanionOrchestrator implements HandoffNotifier {
   async ingestManualDoc(input: CreateManualDocInput): Promise<KnowledgeDoc> {
     const docToken = `manual_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
     const chunkSpecs = chunkMarkdownWithBreadcrumbs(input.title, input.contentMarkdown);
-    const embeddings = await this.embedDocChunks(chunkSpecs);
-    const tags = input.tags ?? [];
-    const scopeTag = input.scopeTag?.trim() || tags[0] || 'general';
-    return this.knowledgeRepo.upsertDocWithChunks({
-      sourceId: null,
-      folderId: input.folderId ?? null,
-      docToken,
-      docType: 'markdown',
-      origin: 'manual',
-      manuallyModified: true,
-      title: input.title,
-      url: input.url,
-      scopeTag,
-      tags,
-      contentMarkdown: input.contentMarkdown,
-      chunks: chunkSpecs.map((spec, i) => ({ ...spec, embedding: embeddings[i]! }))
-    });
+    const hasEmbeddedMedia = /!\[[^\]]*\]\([^)]+\)/.test(input.contentMarkdown);
+    const trackTask = hasEmbeddedMedia || input.contentMarkdown.length >= 1500;
+    const taskHandle = trackTask
+      ? this.taskManager.createTask({
+          kind: 'doc_manual_ingest',
+          title: `文档入库 · ${input.title}`,
+          stage: '切片与向量化',
+          currentStep: `正在为 ${chunkSpecs.length} 个片段计算向量…`,
+          totalItems: chunkSpecs.length,
+          cancellable: false,
+          meta: {
+            chars: input.contentMarkdown.length,
+            chunks: chunkSpecs.length,
+            hasMedia: hasEmbeddedMedia,
+            multimodal: this.embedder.isMultimodalEmbeddingEnabled()
+          }
+        })
+      : null;
+
+    try {
+      taskHandle?.debug(
+        'chunk',
+        `切分完成：共 ${chunkSpecs.length} 个切片，全文 ${input.contentMarkdown.length} 字`,
+        `multimodal=${this.embedder.isMultimodalEmbeddingEnabled() ? '开启' : '纯文本'}`
+      );
+      const t0 = Date.now();
+      const embeddings = await this.embedDocChunks(chunkSpecs);
+      taskHandle?.info(
+        'embed',
+        `向量计算完成（${((Date.now() - t0) / 1000).toFixed(1)}s），正在写入知识库…`
+      );
+      const tags = input.tags ?? [];
+      const scopeTag = input.scopeTag?.trim() || tags[0] || 'general';
+      const saved = await this.knowledgeRepo.upsertDocWithChunks({
+        sourceId: null,
+        folderId: input.folderId ?? null,
+        docToken,
+        docType: 'markdown',
+        origin: 'manual',
+        manuallyModified: true,
+        title: input.title,
+        url: input.url,
+        scopeTag,
+        tags,
+        contentMarkdown: input.contentMarkdown,
+        chunks: chunkSpecs.map((spec, i) => ({ ...spec, embedding: embeddings[i]! }))
+      });
+      taskHandle?.complete(`已入库「${saved.title}」（${chunkSpecs.length} 个切片）`);
+      return saved;
+    } catch (err) {
+      taskHandle?.fail(err instanceof Error ? err.message : '文档入库失败');
+      throw err;
+    }
   }
 
   async updateDoc(docId: string, patch: UpdateKnowledgeDocInput): Promise<KnowledgeDoc | null> {
@@ -913,6 +982,24 @@ export class CompanionOrchestrator implements HandoffNotifier {
       defaultTags: tags
     };
 
+    const taskHandle = this.taskManager.createTask({
+      kind: 'feishu_doc_sync',
+      title:
+        mode === 'selected'
+          ? `飞书指定文档同步（${dedupedRefs.length} 篇）`
+          : '飞书知识库全量同步',
+      stage: '扫描目录',
+      currentStep: this.bulkSyncStatus.currentTitle,
+      totalItems: mode === 'selected' ? dedupedRefs.length : 0,
+      cancellable: true,
+      meta: {
+        mode,
+        force,
+        autoClassify,
+        multimodal: this.embedder.isMultimodalEmbeddingEnabled()
+      }
+    });
+
     void this.runBulkFeishuDocSyncWorker({
       mode,
       docRefs: dedupedRefs,
@@ -920,7 +1007,8 @@ export class CompanionOrchestrator implements HandoffNotifier {
       rootFolderId: folderId ?? null,
       defaultTags: tags,
       force,
-      autoClassify
+      autoClassify,
+      taskHandle
     });
     return { ...this.bulkSyncStatus };
   }
@@ -933,8 +1021,10 @@ export class CompanionOrchestrator implements HandoffNotifier {
     defaultTags: string[];
     force: boolean;
     autoClassify: boolean;
+    taskHandle: BackgroundTaskHandle;
   }): Promise<void> {
-    const { mode, docRefs, scopeTag, rootFolderId, defaultTags, force, autoClassify } = params;
+    const { mode, docRefs, scopeTag, rootFolderId, defaultTags, force, autoClassify, taskHandle } =
+      params;
     try {
       const existingDocs = await this.knowledgeRepo.listDocs({ limit: 5000 });
       const existingByToken = new Map(existingDocs.map(d => [d.docToken, d]));
@@ -992,6 +1082,15 @@ export class CompanionOrchestrator implements HandoffNotifier {
 
       this.bulkSyncStatus.discoveredCount = targets.length;
       this.bulkSyncStatus.phase = 'fetching';
+      taskHandle.setProgress({
+        stage: '拉取正文',
+        currentStep: `共发现 ${targets.length} 篇飞书文档，开始拉取正文…`,
+        completedItems: 0,
+        totalItems: targets.length,
+        progress: targets.length > 0 ? 5 : 100,
+        meta: { discovered: targets.length }
+      });
+      taskHandle.info('discover', `扫描完成，待处理飞书文档 ${targets.length} 篇`);
 
       if (targets.length === 0) {
         this.bulkSyncStatus.running = false;
@@ -1002,6 +1101,7 @@ export class CompanionOrchestrator implements HandoffNotifier {
           mode === 'selected'
             ? '未解析到有效的飞书文档链接或 Token'
             : '未发现可读取的飞书文档，请先点击「飞书扫码授权」开通文档与知识库读取权限';
+        taskHandle.complete(this.bulkSyncStatus.lastError);
         return;
       }
 
@@ -1034,13 +1134,31 @@ export class CompanionOrchestrator implements HandoffNotifier {
       const fetchedByToken = new Map<string, FetchedCandidate>();
 
       // ==================== STEP 1: FETCH DOC MARKDOWN ====================
-      for (const item of targets) {
+      for (let tIdx = 0; tIdx < targets.length; tIdx += 1) {
+        if (taskHandle.isCancelled()) {
+          this.bulkSyncStatus.running = false;
+          this.bulkSyncStatus.phase = 'completed';
+          this.bulkSyncStatus.currentTitle = '';
+          this.bulkSyncStatus.lastFinishedAt = new Date().toISOString();
+          taskHandle.markCancelled(
+            `已在拉取阶段中止（已拉取 ${this.bulkSyncStatus.fetchedCount}/${targets.length} 篇）`
+          );
+          return;
+        }
+        const item = targets[tIdx]!;
         discoveredTokenSet.add(item.docToken);
         if (item.folderPath?.length) {
           feishuPathByToken.set(item.docToken, item.folderPath);
         }
 
         this.bulkSyncStatus.currentTitle = item.title;
+        taskHandle.setProgress({
+          stage: '拉取正文',
+          currentStep: `正在拉取 (${tIdx + 1}/${targets.length})：${item.title}`,
+          completedItems: tIdx,
+          totalItems: targets.length,
+          progress: 5 + Math.round(((tIdx + 1) / Math.max(1, targets.length)) * 35)
+        });
         const prev =
           existingByToken.get(item.docToken) ??
           (await this.knowledgeRepo.getDocByToken(item.docToken));
@@ -1049,6 +1167,7 @@ export class CompanionOrchestrator implements HandoffNotifier {
         // In explicit selected mode, allow pulling an archived doc only when `force` is enabled.
         if (prev?.archived && (mode === 'all' || !force)) {
           this.bulkSyncStatus.skippedCount += 1;
+          taskHandle.debug('fetch', `跳过已归档文档：${item.title}`);
           continue;
         }
 
@@ -1060,9 +1179,11 @@ export class CompanionOrchestrator implements HandoffNotifier {
           prev.remoteUpdatedAt === item.remoteUpdatedAt
         ) {
           this.bulkSyncStatus.skippedCount += 1;
+          taskHandle.debug('fetch', `未变更跳过：${item.title}`);
           continue;
         }
 
+        const fetchStarted = Date.now();
         try {
           const fetched = await this.feishuClient.fetchSingleDoc(item.docRef);
           const resolvedTitle =
@@ -1092,13 +1213,17 @@ export class CompanionOrchestrator implements HandoffNotifier {
           fetchedBatch.push(candidate);
           fetchedByToken.set(resolvedToken, candidate);
           this.bulkSyncStatus.fetchedCount += 1;
+          taskHandle.debug(
+            'fetch',
+            `已拉取 (${tIdx + 1}/${targets.length})「${resolvedTitle}」（${fetched.contentMarkdown.length} 字，${((Date.now() - fetchStarted) / 1000).toFixed(1)}s）`
+          );
         } catch (err) {
           this.bulkSyncStatus.fetchFailedCount += 1;
           this.bulkSyncStatus.failedCount += 1;
+          const errMsg = err instanceof Error ? err.message : '拉取失败';
+          taskHandle.error('fetch', `拉取失败「${item.title}」：${errMsg}`);
           if (!this.bulkSyncStatus.lastError) {
-            this.bulkSyncStatus.lastError = `${item.title}: ${
-              err instanceof Error ? err.message : '拉取失败'
-            }`;
+            this.bulkSyncStatus.lastError = `${item.title}: ${errMsg}`;
           }
         }
       }
@@ -1174,6 +1299,12 @@ export class CompanionOrchestrator implements HandoffNotifier {
             this.bulkSyncStatus.classifyTotalDocs = classificationInputs.length;
             this.bulkSyncStatus.classifyProcessedCount = 0;
             this.bulkSyncStatus.currentTitle = `正在筛选并归类 ${classificationInputs.length} 篇文档…`;
+            taskHandle.setProgress({
+              stage: 'AI 业务筛选',
+              currentStep: `正在筛选并归类 ${classificationInputs.length} 篇文档…`,
+              progress: 45
+            });
+            taskHandle.info('classify', `开始 AI 业务筛选与归类：共 ${classificationInputs.length} 篇`);
 
             try {
               const { assignments, failed } = await classifyDocsIntoFolders({
@@ -1185,10 +1316,22 @@ export class CompanionOrchestrator implements HandoffNotifier {
                 onBatchProgress: (done, total, lastTitle) => {
                   this.bulkSyncStatus.classifyProcessedCount = done;
                   this.bulkSyncStatus.currentTitle = `(${done}/${total}) ${lastTitle || '业务筛选与归类中…'}`;
+                  taskHandle.setProgress({
+                    stage: 'AI 业务筛选',
+                    currentStep: `业务筛选 (${done}/${total})：${lastTitle || '处理中…'}`,
+                    completedItems: done,
+                    totalItems: total,
+                    progress: 45 + Math.round((done / Math.max(1, total)) * 20)
+                  });
                 }
               });
 
               this.bulkSyncStatus.classifyProcessedCount = classificationInputs.length;
+              if (failed.length > 0) {
+                for (const fail of failed) {
+                  taskHandle.error('classify', `分类失败「${fail.title}」：${fail.error}`);
+                }
+              }
 
               for (const fail of failed) {
                 const pending = pendingKeyToCandidate.get(fail.docId);
@@ -1371,13 +1514,30 @@ export class CompanionOrchestrator implements HandoffNotifier {
           this.bulkSyncStatus.multimodalChunksCount += stats.multimodalChunks;
           this.bulkSyncStatus.embeddedImagesCount += stats.embeddedImages;
           this.bulkSyncStatus.embeddedVideosCount += stats.embeddedVideos;
+          taskHandle.setProgress({
+            stage: '多模态向量入库',
+            currentStep: `已向量化入库 (${this.bulkSyncStatus.embeddedDocsCount}/${this.bulkSyncStatus.embedTotalDocs})：${candidate.title}`,
+            completedItems: this.bulkSyncStatus.embeddedDocsCount,
+            totalItems: this.bulkSyncStatus.embedTotalDocs,
+            progress:
+              65 +
+              Math.round(
+                (this.bulkSyncStatus.embeddedDocsCount /
+                  Math.max(1, this.bulkSyncStatus.embedTotalDocs)) *
+                  33
+              )
+          });
+          taskHandle.debug(
+            'embed',
+            `已入库「${candidate.title}」（${specs.length} 切片，图 ${stats.embeddedImages} / 视频 ${stats.embeddedVideos}）`
+          );
         } catch (err) {
           this.bulkSyncStatus.embedFailedCount += 1;
           this.bulkSyncStatus.failedCount += 1;
+          const errMsg = err instanceof Error ? err.message : '向量化失败';
+          taskHandle.error('embed', `向量化入库失败「${candidate.title}」：${errMsg}`);
           if (!this.bulkSyncStatus.lastError) {
-            this.bulkSyncStatus.lastError = `${candidate.title}: ${
-              err instanceof Error ? err.message : '向量化失败'
-            }`;
+            this.bulkSyncStatus.lastError = `${candidate.title}: ${errMsg}`;
           }
         }
       }
@@ -1402,12 +1562,30 @@ export class CompanionOrchestrator implements HandoffNotifier {
       this.bulkSyncStatus.phase = allClassificationFailed ? 'failed' : 'completed';
       this.bulkSyncStatus.currentTitle = '';
       this.bulkSyncStatus.lastFinishedAt = new Date().toISOString();
+      const summaryText = `入库 ${this.bulkSyncStatus.syncedCount} 篇 · 跳过 ${this.bulkSyncStatus.skippedCount} 篇 · 归档 ${this.bulkSyncStatus.archivedCount} 篇 · 失败 ${this.bulkSyncStatus.failedCount} 篇`;
+      if (newlyFailed.length > 0) {
+        taskHandle.setRetryState(
+          {
+            retryable: true,
+            failedItemsCount: newlyFailed.length,
+            retryLabel: `仅重试失败文档（${newlyFailed.length} 篇）`
+          },
+          true
+        );
+      }
+      if (allClassificationFailed) {
+        taskHandle.fail(this.bulkSyncStatus.lastError || summaryText);
+      } else {
+        taskHandle.complete(summaryText);
+      }
     } catch (err) {
+      const errMsg = err instanceof Error ? err.message : '全量扫描飞书文档失败';
       this.bulkSyncStatus.running = false;
       this.bulkSyncStatus.phase = 'failed';
       this.bulkSyncStatus.currentTitle = '';
       this.bulkSyncStatus.lastFinishedAt = new Date().toISOString();
-      this.bulkSyncStatus.lastError = err instanceof Error ? err.message : '全量扫描飞书文档失败';
+      this.bulkSyncStatus.lastError = errMsg;
+      taskHandle.fail(errMsg);
     }
   }
 
@@ -1599,9 +1777,26 @@ export class CompanionOrchestrator implements HandoffNotifier {
       eligible
     };
 
+    const taskHandle = this.taskManager.createTask({
+      kind: 'doc_reclassify',
+      title:
+        this.reclassifyStatus.mode === 'retry_failed'
+          ? '存量文档 AI 再识别（重试失败项）'
+          : '存量文档 AI 再识别与归类',
+      stage: '扫描文档',
+      currentStep: '正在统计待识别的存量自动同步文档…',
+      cancellable: false,
+      meta: {
+        mode: this.reclassifyStatus.mode,
+        includeAutoArchived,
+        model: this.qaDistiller.getLlmConfig().model
+      }
+    });
+
     void this.runReclassifyAutoDocsWorker({
       includeAutoArchived,
-      targetDocIds: targetIdSet
+      targetDocIds: targetIdSet,
+      taskHandle
     });
     return {
       ...this.reclassifyStatus,
@@ -1613,7 +1808,9 @@ export class CompanionOrchestrator implements HandoffNotifier {
   private async runReclassifyAutoDocsWorker(params: {
     includeAutoArchived: boolean;
     targetDocIds: ReadonlySet<string> | null;
+    taskHandle: BackgroundTaskHandle;
   }): Promise<void> {
+    const { taskHandle } = params;
     try {
       const [currentFolders, currentTags, allDocs, uncategorizedFolderId] = await Promise.all([
         this.knowledgeRepo.listFolders(),
@@ -1632,6 +1829,7 @@ export class CompanionOrchestrator implements HandoffNotifier {
         this.reclassifyStatus.lastFinishedAt = new Date().toISOString();
         this.reclassifyStatus.lastError =
           '当前知识库除「未分类」外还没有业务文件夹，无法执行识别';
+        taskHandle.fail(this.reclassifyStatus.lastError);
         const refreshed = await this.computeReclassifyEligibleSummary();
         this.reclassifyStatus.eligible = refreshed.eligible;
         this.reclassifyStatus.failedDocs = refreshed.persistedFailed;
@@ -1666,6 +1864,7 @@ export class CompanionOrchestrator implements HandoffNotifier {
         this.reclassifyStatus.phase = 'completed';
         this.reclassifyStatus.currentTitle = '';
         this.reclassifyStatus.lastFinishedAt = new Date().toISOString();
+        taskHandle.complete('暂无需要再识别的存量自动同步文档');
         const refreshed = await this.computeReclassifyEligibleSummary();
         this.reclassifyStatus.eligible = refreshed.eligible;
         this.reclassifyStatus.failedDocs = refreshed.persistedFailed;
@@ -1677,6 +1876,17 @@ export class CompanionOrchestrator implements HandoffNotifier {
         this.reclassifyStatus.mode === 'retry_failed'
           ? `准备重试 ${targetDocs.length} 篇失败文档…`
           : `准备识别 ${targetDocs.length} 篇存量自动文档…`;
+      taskHandle.setProgress({
+        stage: 'AI 识别分类',
+        currentStep: this.reclassifyStatus.currentTitle,
+        completedItems: 0,
+        totalItems: targetDocs.length,
+        progress: 5
+      });
+      taskHandle.info(
+        'classify',
+        `开始 AI 识别 ${targetDocs.length} 篇文档（已保护跳过 ${skippedProtectedCount} 篇人工文档）`
+      );
 
       const targetById = new Map(targetDocs.map(d => [d.id, d]));
       const classificationInputs: DocClassificationInput[] = [];
@@ -1699,8 +1909,19 @@ export class CompanionOrchestrator implements HandoffNotifier {
           this.reclassifyStatus.processedCount = done;
           this.reclassifyStatus.totalCount = total;
           this.reclassifyStatus.currentTitle = `(${done}/${total}) ${lastTitle || '大模型业务筛选中…'}`;
+          taskHandle.setProgress({
+            stage: 'AI 识别分类',
+            currentStep: `识别中 (${done}/${total})：${lastTitle || '处理中…'}`,
+            completedItems: done,
+            totalItems: total,
+            progress: 5 + Math.round((done / Math.max(1, total)) * 85)
+          });
         }
       });
+
+      for (const f of failed) {
+        taskHandle.error('classify', `识别失败「${f.title}」：${f.error}`);
+      }
 
       const succeededIds = new Set<string>();
       const newlyFailed: FailedDocClassification[] = [...failed];
@@ -1793,6 +2014,23 @@ export class CompanionOrchestrator implements HandoffNotifier {
         this.reclassifyStatus.phase = 'completed';
       }
 
+      const reclassSummary = `归类/移动 ${this.reclassifyStatus.classifiedCount} 篇 · 归档 ${this.reclassifyStatus.archivedCount} 篇 · 维持 ${this.reclassifyStatus.keptCount} 篇 · 失败 ${newlyFailed.length} 篇`;
+      if (newlyFailed.length > 0) {
+        taskHandle.setRetryState(
+          {
+            retryable: true,
+            failedItemsCount: newlyFailed.length,
+            retryLabel: `仅重试失败文档（${newlyFailed.length} 篇）`
+          },
+          true
+        );
+      }
+      if (this.reclassifyStatus.phase === 'failed') {
+        taskHandle.fail(this.reclassifyStatus.lastError || reclassSummary);
+      } else {
+        taskHandle.complete(reclassSummary);
+      }
+
       // Sync bulkSyncStatus.failedDocs so its banner reflects cleared retries too
       this.bulkSyncStatus.failedDocs = persistedFailed;
       this.bulkSyncStatus.classificationFailedCount = persistedFailed.length;
@@ -1806,6 +2044,7 @@ export class CompanionOrchestrator implements HandoffNotifier {
       this.reclassifyStatus.currentTitle = '';
       this.reclassifyStatus.lastFinishedAt = new Date().toISOString();
       this.reclassifyStatus.lastError = errMsg;
+      taskHandle.fail(errMsg);
       const refreshed = await this.computeReclassifyEligibleSummary().catch(() => ({
         eligible: this.reclassifyStatus.eligible,
         persistedFailed: this.reclassifyStatus.failedDocs
@@ -1921,8 +2160,15 @@ export class CompanionOrchestrator implements HandoffNotifier {
     sourceLabel: string;
     sourceRef?: string | null;
     skipFeishuAlert?: boolean;
+    taskHandle?: BackgroundTaskHandle;
+    progressBase?: number;
+    progressSpan?: number;
   }): Promise<QaCurationRunResult> {
     const config = await this.getQaAutopilotConfig();
+    const { taskHandle } = params;
+    const progressBase = params.progressBase ?? 70;
+    const progressSpan = params.progressSpan ?? 28;
+    const totalCandidates = params.candidates.length;
     let added = 0;
     let updated = 0;
     let superseded = 0;
@@ -1930,12 +2176,41 @@ export class CompanionOrchestrator implements HandoffNotifier {
     let ignored = 0;
     const events: QaCurationEvent[] = [];
 
-    for (const candidate of params.candidates) {
+    if (taskHandle && totalCandidates > 0) {
+      taskHandle.info(
+        'curate',
+        `开始对 ${totalCandidates} 条候选 Q&A 执行语义去重、冲突覆盖与自动入库（模式：${config.mode === 'full_auto' ? '全自动生效' : '高敏守门'}）`
+      );
+    }
+
+    for (let cIdx = 0; cIdx < totalCandidates; cIdx += 1) {
+      if (taskHandle?.isCancelled()) {
+        taskHandle.warn('curate', `任务已中止，已处理 ${cIdx}/${totalCandidates} 条候选 Q&A`);
+        break;
+      }
+      const candidate = params.candidates[cIdx]!;
+      const shortQ = candidate.question;
+      if (taskHandle) {
+        taskHandle.setProgress({
+          stage: '语义去重入库',
+          currentStep: `正在入库判断 (${cIdx + 1}/${totalCandidates})：${shortQ}`,
+          completedItems: cIdx,
+          totalItems: totalCandidates,
+          progress:
+            progressBase + Math.round(((cIdx + 1) / Math.max(1, totalCandidates)) * progressSpan)
+        });
+      }
+
       if (candidate.confidence < config.minConfidence) {
         ignored += 1;
+        taskHandle?.debug(
+          'curate',
+          `[${cIdx + 1}/${totalCandidates}] 忽略低置信度 (${candidate.confidence} < ${config.minConfidence})：${shortQ}`
+        );
         continue;
       }
 
+      const tStart = Date.now();
       const embedText = [candidate.question, ...candidate.altQuestions, candidate.answer].join('\n');
       const embedding = await this.embedder.embedOne(embedText);
       const existingSimilar = await this.knowledgeRepo.searchSimilarQaForCuration({
@@ -1944,6 +2219,7 @@ export class CompanionOrchestrator implements HandoffNotifier {
         limit: 5
       });
 
+      const topScore = existingSimilar[0]?.score ?? 0;
       const decision = await this.qaDistiller.decideCurationAction({
         candidate,
         existingSimilar
@@ -1951,6 +2227,11 @@ export class CompanionOrchestrator implements HandoffNotifier {
 
       if (decision.action === 'ignore') {
         ignored += 1;
+        taskHandle?.debug(
+          'curate',
+          `[${cIdx + 1}/${totalCandidates}] 判重忽略 (${((Date.now() - tStart) / 1000).toFixed(1)}s，最高相似度 ${topScore.toFixed(2)})：${shortQ}`,
+          decision.reason
+        );
         continue;
       }
 
@@ -1969,8 +2250,14 @@ export class CompanionOrchestrator implements HandoffNotifier {
       // Strict temporal gate: never publish an already-expired historical transient notice
       if (isTimestampExpired(expiresAt)) {
         ignored += 1;
+        taskHandle?.debug('curate', `[${cIdx + 1}/${totalCandidates}] 跳过已过期时效消息：${shortQ}`);
         continue;
       }
+
+      const attCount = candidate.sourceEvidence.reduce(
+        (sum, ev) => sum + (ev.attachments?.length ?? 0),
+        0
+      );
 
       if (decision.action === 'update' && decision.targetQaId) {
         const target = await this.knowledgeRepo.getQaById(decision.targetQaId);
@@ -2019,6 +2306,11 @@ export class CompanionOrchestrator implements HandoffNotifier {
               afterSnapshot: toQaSnapshot(nextQa)
             });
             events.push(ev);
+            taskHandle?.info(
+              'curate',
+              `[${cIdx + 1}/${totalCandidates}] 合并更新「${nextQa.question}」（${((Date.now() - tStart) / 1000).toFixed(1)}s${attCount > 0 ? ` · 含 ${attCount} 图` : ''}）`,
+              decision.reason
+            );
           }
           continue;
         }
@@ -2032,6 +2324,7 @@ export class CompanionOrchestrator implements HandoffNotifier {
           const oldMs = oldTarget.sourceOccurredAt ? Date.parse(oldTarget.sourceOccurredAt) : NaN;
           if (Number.isFinite(candMs) && Number.isFinite(oldMs) && candMs < oldMs) {
             ignored += 1;
+            taskHandle?.debug('curate', `[${cIdx + 1}/${totalCandidates}] 跳过早于现有规则的历史口径：${shortQ}`);
             continue;
           }
 
@@ -2084,6 +2377,11 @@ export class CompanionOrchestrator implements HandoffNotifier {
             afterSnapshot: toQaSnapshot(created)
           });
           events.push(ev);
+          taskHandle?.info(
+            'curate',
+            `[${cIdx + 1}/${totalCandidates}] 覆盖旧规则「${created.question}」（${((Date.now() - tStart) / 1000).toFixed(1)}s${attCount > 0 ? ` · 含 ${attCount} 图` : ''}）`,
+            decision.reason
+          );
           continue;
         }
       }
@@ -2131,6 +2429,11 @@ export class CompanionOrchestrator implements HandoffNotifier {
         afterSnapshot: toQaSnapshot(created)
       });
       events.push(ev);
+      taskHandle?.info(
+        'curate',
+        `[${cIdx + 1}/${totalCandidates}] ${targetStatus === 'approved' ? '新增生效' : '入草稿待审'}「${created.question}」（${((Date.now() - tStart) / 1000).toFixed(1)}s · 相似度 ${topScore.toFixed(2)}${attCount > 0 ? ` · 含 ${attCount} 图` : ''}）`,
+        `标签=${created.scopeTag} · 风险=${candidate.riskLevel} · ${decision.reason}`
+      );
     }
 
     // Feishu ops broadcast for high-risk / superseding updates (or all auto-updates when opted in)
@@ -2196,181 +2499,807 @@ export class CompanionOrchestrator implements HandoffNotifier {
   }
 
   /**
+   * Launches Q&A transcript / rich image-bearing document digestion as a non-blocking
+   * background task tracked live in the top-bar Task Center.
+   */
+  startQaTranscriptIngestTask(
+    input: IngestQaTranscriptInput,
+    options?: {
+      resumeCheckpoint?: QaIngestCheckpoint;
+      parentTaskId?: string | null;
+      titleOverride?: string;
+    }
+  ): BackgroundTaskSummary {
+    const sourceLabel = input.sourceLabel?.trim() || '聊天记录 / 带图文档';
+    const rawTranscript = (input.transcript ?? '').trim();
+    const inlineImgCount = (rawTranscript.match(/!\[[^\]]*\]\(\/api\/media\//g) ?? []).length;
+    const approxImgCount = Math.max(input.attachments?.length ?? 0, inlineImgCount);
+
+    const handle = this.taskManager.createTask({
+      kind: 'qa_ingest',
+      title: options?.titleOverride || `投喂消化 · ${sourceLabel}`,
+      stage: options?.resumeCheckpoint ? '断点续跑准备' : '准备任务',
+      currentStep: options?.resumeCheckpoint
+        ? '正在加载上次断点缓存（复用已识图结果与已完成批次）…'
+        : `正在读取正文（${rawTranscript.length} 字）与 ${approxImgCount} 张图片…`,
+      progress: 2,
+      cancellable: true,
+      parentTaskId: options?.parentTaskId ?? null,
+      meta: {
+        sourceLabel,
+        scopeTag: input.scopeTag?.trim() || '通用',
+        chars: rawTranscript.length,
+        images: approxImgCount,
+        model: this.qaDistiller.getLlmConfig().model || '离线规则',
+        ...(options?.resumeCheckpoint ? { mode: '仅重试失败/未完成项' } : {})
+      },
+      checkpoint: options?.resumeCheckpoint
+    });
+
+    void this.ingestQaTranscript(input, handle, options?.resumeCheckpoint, options?.parentTaskId).catch(
+      () => {
+        // Errors are already recorded on `handle.fail(...)` inside `ingestQaTranscript`
+      }
+    );
+
+    return handle.snapshot();
+  }
+
+  /**
+   * Unified 1-click partial retry / checkpoint resume entry point for the Task Center.
+   * Reuses completed results and ONLY retries failed or unfinished items!
+   */
+  async retryBackgroundTask(taskId: string): Promise<BackgroundTaskSummary> {
+    const summary = this.taskManager.getTaskSummary(taskId);
+    if (!summary) {
+      throw new Error('未找到对应的后台任务记录');
+    }
+    if (summary.status === 'running' || summary.status === 'queued') {
+      throw new Error('该任务仍在运行中，请等待结束或先中止后再重试');
+    }
+
+    if (summary.kind === 'qa_ingest') {
+      const ckpt = this.taskManager.getCheckpoint<QaIngestCheckpoint>(taskId);
+      if (!ckpt || ckpt.version !== 1 || !ckpt.input) {
+        throw new Error('该历史任务未保留断点快照，请重新发起投喂');
+      }
+      const sourceLabel = ckpt.input.sourceLabel?.trim() || '聊天记录 / 带图文档';
+      const baseTitle = summary.title.replace(/^补跑失败项 ·\s*/, '');
+      return this.startQaTranscriptIngestTask(ckpt.input, {
+        resumeCheckpoint: ckpt,
+        parentTaskId: taskId,
+        titleOverride: `补跑失败项 · ${baseTitle.replace(/^投喂消化 ·\s*/, '') || sourceLabel}`
+      });
+    }
+
+    if (summary.kind === 'doc_reclassify' || summary.kind === 'feishu_doc_sync') {
+      const prevTaskIds = new Set(this.taskManager.listTasks().tasks.map(t => t.id));
+      await this.startReclassifyAutoDocs({ onlyFailed: true });
+      const created = this.taskManager
+        .listTasks()
+        .tasks.find(t => !prevTaskIds.has(t.id) && t.kind === 'doc_reclassify');
+      if (created) return created;
+      const latest = this.taskManager.listTasks().tasks[0];
+      if (!latest) throw new Error('未能启动失败文档重试任务');
+      return latest;
+    }
+
+    if (summary.kind === 'docs_reembed') {
+      const ckpt = this.taskManager.getCheckpoint<DocsReembedCheckpoint>(taskId);
+      if (!ckpt || ckpt.version !== 1) {
+        throw new Error('该向量重算任务没有可续跑的失败项快照');
+      }
+      const completedSet = new Set(ckpt.completedDocIds);
+      const retryDocIds = [
+        ...new Set([
+          ...ckpt.failedDocIds,
+          ...ckpt.targetDocIds.filter(id => !completedSet.has(id))
+        ])
+      ];
+      if (retryDocIds.length === 0) {
+        throw new Error('该任务已无待重试文档');
+      }
+      return this.startReembedDocsTask({
+        onlyDocIds: retryDocIds,
+        parentTaskId: taskId,
+        titleOverride: `补跑失败向量重算（${retryDocIds.length} 篇）`
+      });
+    }
+
+    throw new Error('当前任务类型暂不支持局部重试，请重新发起');
+  }
+
+  /**
    * Ingests any pasted WeChat/WeCom/Feishu chat log, ops note, rich document (with embedded
    * `/api/media/...` images), or uploaded screenshots straight through the multimodal AI Curator.
+   * Supports checkpointed incremental saving & 1-click partial retry of failed images/batches!
    */
-  async ingestQaTranscript(input: IngestQaTranscriptInput): Promise<QaCurationRunResult> {
-    const tags = (await this.knowledgeRepo.listTags()).map(t => t.name);
+  async ingestQaTranscript(
+    input: IngestQaTranscriptInput,
+    externalHandle?: BackgroundTaskHandle,
+    resumeCheckpoint?: QaIngestCheckpoint,
+    parentTaskId?: string | null
+  ): Promise<QaCurationRunResult> {
     const sourceLabel = input.sourceLabel?.trim() || '聊天记录一键投喂';
-    const nowIso = new Date().toISOString();
     const rawTranscript = (input.transcript ?? '').trim();
+    const taskHandle =
+      externalHandle ??
+      this.taskManager.createTask({
+        kind: 'qa_ingest',
+        title: `投喂消化 · ${sourceLabel}`,
+        stage: '准备任务',
+        currentStep: `正在读取正文（${rawTranscript.length} 字）…`,
+        progress: 2,
+        cancellable: true,
+        meta: {
+          sourceLabel,
+          scopeTag: input.scopeTag?.trim() || '通用',
+          chars: rawTranscript.length,
+          model: this.qaDistiller.getLlmConfig().model || '离线规则'
+        }
+      });
 
-    // 1. Collect deduplicated attachments from explicit uploads AND local `/api/media/<id>` embeds in transcript
-    const attByUrl = new Map<string, MessageAttachment>();
-    for (const att of input.attachments ?? []) {
-      const cleanUrl = att.url?.trim();
-      if (!cleanUrl || attByUrl.has(cleanUrl)) continue;
-      attByUrl.set(cleanUrl, att);
-    }
+    // Working checkpoint persisted incrementally after every image and batch
+    const visualDescByUrl = new Map<string, string>(
+      Object.entries(resumeCheckpoint?.visualDescByUrl ?? {})
+    );
+    const attemptedImageSet = new Set<string>(resumeCheckpoint?.attemptedImageUrls ?? []);
+    const failedImageSet = new Set<string>(resumeCheckpoint?.failedImageUrls ?? []);
+    const completedBatchSet = new Set<number>(resumeCheckpoint?.completedBatchIndices ?? []);
+    const failedBatchMap = new Map<number, string>(
+      (resumeCheckpoint?.failedBatches ?? []).map(b => [b.index, b.error])
+    );
 
-    const localMediaRe = /!\[([^\]]*)\]\((<[^>]+>|\/api\/media\/[a-zA-Z0-9_-]+(?:#video)?)\)/g;
-    if (this.mediaStore && rawTranscript) {
-      for (const m of rawTranscript.matchAll(localMediaRe)) {
-        const rawUrl = (m[2] ?? '').replace(/^<|>$/g, '').trim();
-        const urlWithoutHash = rawUrl.replace(/#.*$/, '');
-        if (!urlWithoutHash || attByUrl.has(urlWithoutHash)) continue;
-        const stored = await this.mediaStore.resolveLocalUrl(urlWithoutHash).catch(() => null);
-        if (stored) {
-          attByUrl.set(urlWithoutHash, this.mediaStore.toAttachment(stored));
+    const buildCheckpointSnapshot = (totalBatches: number): QaIngestCheckpoint => ({
+      version: 1,
+      input: {
+        transcript: rawTranscript,
+        attachments: input.attachments ?? [],
+        sourceLabel,
+        scopeTag: input.scopeTag?.trim() || '通用'
+      },
+      visualDescByUrl: Object.fromEntries(visualDescByUrl.entries()),
+      attemptedImageUrls: [...attemptedImageSet],
+      failedImageUrls: [...failedImageSet],
+      completedBatchIndices: [...completedBatchSet].sort((a, b) => a - b),
+      failedBatches: [...failedBatchMap.entries()]
+        .sort((a, b) => a[0] - b[0])
+        .map(([index, error]) => ({ index, error })),
+      totalBatches
+    });
+
+    const syncCheckpoint = (
+      totalBatches: number,
+      opts?: { immediate?: boolean; markRetryableIfPending?: boolean }
+    ) => {
+      const ckpt = buildCheckpointSnapshot(totalBatches);
+      const remainingBatches = Math.max(0, totalBatches - completedBatchSet.size);
+      const failedImgs = failedImageSet.size;
+      const totalRemaining = remainingBatches + failedImgs;
+      let retryLabel: string | null = null;
+      if (remainingBatches > 0 && failedImgs > 0) {
+        retryLabel = `仅重试失败项（${remainingBatches} 批 · ${failedImgs} 图）`;
+      } else if (remainingBatches > 0) {
+        retryLabel =
+          failedBatchMap.size > 0
+            ? `仅重试失败项（${remainingBatches} 批）`
+            : `断点续跑（剩余 ${remainingBatches} 批）`;
+      } else if (failedImgs > 0) {
+        retryLabel = `仅重试失败图片（${failedImgs} 张）`;
+      }
+
+      taskHandle.setRetryState(
+        {
+          checkpoint: ckpt,
+          ...(opts?.markRetryableIfPending
+            ? {
+                retryable: totalRemaining > 0,
+                retryLabel: totalRemaining > 0 ? retryLabel : null,
+                failedItemsCount: totalRemaining
+              }
+            : {})
+        },
+        Boolean(opts?.immediate)
+      );
+      return { ckpt, remainingBatches, failedImgs, totalRemaining, retryLabel };
+    };
+
+    try {
+      const tags = (await this.knowledgeRepo.listTags()).map(t => t.name);
+      const nowIso = new Date().toISOString();
+      const llmCfg = this.qaDistiller.getLlmConfig();
+
+      // Persist initial checkpoint immediately so even an early restart can resume cleanly
+      syncCheckpoint(resumeCheckpoint?.totalBatches ?? 0, { immediate: true });
+
+      // 1. Collect deduplicated attachments from explicit uploads AND local `/api/media/<id>` embeds in transcript
+      const attByUrl = new Map<string, MessageAttachment>();
+      for (const att of input.attachments ?? []) {
+        const cleanUrl = att.url?.trim();
+        if (!cleanUrl || attByUrl.has(cleanUrl)) continue;
+        attByUrl.set(cleanUrl, att);
+      }
+
+      const localMediaRe = /!\[([^\]]*)\]\((<[^>]+>|\/api\/media\/[a-zA-Z0-9_-]+(?:#video)?)\)/g;
+      if (this.mediaStore && rawTranscript) {
+        for (const m of rawTranscript.matchAll(localMediaRe)) {
+          const rawUrl = (m[2] ?? '').replace(/^<|>$/g, '').trim();
+          const urlWithoutHash = rawUrl.replace(/#.*$/, '');
+          if (!urlWithoutHash || attByUrl.has(urlWithoutHash)) continue;
+          const stored = await this.mediaStore.resolveLocalUrl(urlWithoutHash).catch(() => null);
+          if (stored) {
+            attByUrl.set(urlWithoutHash, this.mediaStore.toAttachment(stored));
+          }
         }
       }
-    }
 
-    const allAttachments = [...attByUrl.values()].slice(0, 16);
+      const allAttachments = [...attByUrl.values()].slice(0, 60);
+      const llmEnabled = this.qaDistiller.isLlmConfigured();
+      let llmHost = '';
+      if (llmCfg.baseUrl) {
+        try {
+          llmHost = new URL(llmCfg.baseUrl).host;
+        } catch {
+          llmHost = llmCfg.baseUrl.slice(0, 40);
+        }
+      }
 
-    // 2. Transcribe attached/embedded images via multimodal LLM so visual rules/screenshots enter Q&A distillation
-    const visualDescByUrl = new Map<string, string>();
-    if (this.mediaStore && allAttachments.length > 0 && this.qaDistiller.isLlmConfigured()) {
-      const concurrency = 3;
-      let cursor = 0;
-      const workers = Array.from(
-        { length: Math.min(concurrency, allAttachments.length) },
-        async () => {
-          while (cursor < allAttachments.length) {
-            const att = allAttachments[cursor]!;
-            cursor += 1;
+      taskHandle.mergeMeta({
+        chars: rawTranscript.length,
+        images: allAttachments.length,
+        model: llmEnabled ? llmCfg.model : '离线规则',
+        gateway: llmHost || 'local'
+      });
+      taskHandle.debug(
+        'parse',
+        `输入解析完毕：正文 ${rawTranscript.length} 字，关联图片 ${allAttachments.length} 张`,
+        `scopeTag=${input.scopeTag?.trim() || '通用'} · LLM=${llmEnabled ? `${llmCfg.model} @ ${llmHost}` : '未配置（离线规则模式）'}`
+      );
+
+      // 2. Transcribe attached/embedded images (checkpoint-aware: skips already-analyzed images!)
+      const visionTargets = allAttachments.slice(0, 16);
+      const pendingVisionTargets = visionTargets.filter(att => !attemptedImageSet.has(att.url));
+      const cachedVisionCount = visionTargets.length - pendingVisionTargets.length;
+      const newlyDescribedImageUrls = new Set<string>();
+
+      if (resumeCheckpoint && cachedVisionCount > 0) {
+        taskHandle.info(
+          'vision',
+          `[断点复用] 已复用 ${cachedVisionCount}/${visionTargets.length} 张识图缓存，${
+            pendingVisionTargets.length > 0
+              ? `本次仅补跑失败/未完成的 ${pendingVisionTargets.length} 张`
+              : '跳过重复识图阶段'
+          }`
+        );
+      }
+
+      if (this.mediaStore && pendingVisionTargets.length > 0 && llmEnabled) {
+        taskHandle.setProgress({
+          stage: '多模态识图',
+          currentStep: `准备识图 0/${pendingVisionTargets.length} 张（并行度 2）`,
+          completedItems: 0,
+          totalItems: pendingVisionTargets.length,
+          progress: 6
+        });
+        taskHandle.info(
+          'vision',
+          `开始多模态识图：待识别 ${pendingVisionTargets.length} 张${allAttachments.length > 16 ? `（文档共 ${allAttachments.length} 张，其余原图仍会完整保留在出处中）` : ''}`
+        );
+
+        let nextIdx = 0;
+        let finishedVision = 0;
+        let consecutiveFailures = 0;
+        let circuitBroken = false;
+        const concurrency = 2;
+
+        const runWorker = async () => {
+          while (!circuitBroken && !taskHandle.isCancelled()) {
+            const idx = nextIdx;
+            if (idx >= pendingVisionTargets.length) break;
+            nextIdx += 1;
+
+            const att = pendingVisionTargets[idx]!;
+            const sizeKb = att.sizeBytes ? `${Math.max(1, Math.round(att.sizeBytes / 1024))}KB` : '未知大小';
+            taskHandle.setProgress({
+              stage: '多模态识图',
+              currentStep: `正在识图 (${finishedVision + 1}/${pendingVisionTargets.length})：${att.filename}`,
+              completedItems: finishedVision,
+              totalItems: pendingVisionTargets.length,
+              progress: 6 + Math.round((finishedVision / Math.max(1, pendingVisionTargets.length)) * 28)
+            });
+            taskHandle.debug(
+              'vision',
+              `[${idx + 1}/${pendingVisionTargets.length}] 开始调用多模态模型分析「${att.filename}」（${sizeKb}）`
+            );
+
+            const t0 = Date.now();
             try {
               const desc = await this.qaDistiller.analyzeMediaForChatMessage(
                 this.mediaStore!,
                 [att],
-                rawTranscript.slice(0, 260) || sourceLabel
+                rawTranscript.slice(0, 260) || sourceLabel,
+                taskHandle.signal
               );
+              const elapsed = ((Date.now() - t0) / 1000).toFixed(1);
+              consecutiveFailures = 0;
+              attemptedImageSet.add(att.url);
+              failedImageSet.delete(att.url);
               if (desc.trim()) {
                 visualDescByUrl.set(att.url, desc.trim());
+                newlyDescribedImageUrls.add(att.url);
+                taskHandle.info(
+                  'vision',
+                  `[${idx + 1}/${pendingVisionTargets.length}] 识图完成「${att.filename}」（${elapsed}s）`,
+                  desc.trim()
+                );
+              } else {
+                taskHandle.debug(
+                  'vision',
+                  `[${idx + 1}/${pendingVisionTargets.length}]「${att.filename}」无额外文字信息（${elapsed}s），仍保留原图出处`
+                );
               }
-            } catch {
-              // Non-fatal: still keep image attachment provenance
+              syncCheckpoint(resumeCheckpoint?.totalBatches ?? 0, { immediate: false });
+            } catch (err) {
+              if (taskHandle.isCancelled()) break;
+              const elapsed = ((Date.now() - t0) / 1000).toFixed(1);
+              const errMsg = formatLlmUpstreamError(err);
+              consecutiveFailures += 1;
+              failedImageSet.add(att.url);
+              console.warn(
+                `[ingestQaTranscript] vision analysis skipped for "${att.filename}": ${errMsg}`
+              );
+              taskHandle.warn(
+                'vision',
+                `[${idx + 1}/${pendingVisionTargets.length}] 识图跳过「${att.filename}」（${elapsed}s，原图已保留）：${errMsg}`
+              );
+              if (isNonSplittableUpstreamOutage(err) || consecutiveFailures >= 2) {
+                circuitBroken = true;
+                for (let rem = nextIdx; rem < pendingVisionTargets.length; rem += 1) {
+                  const remAtt = pendingVisionTargets[rem];
+                  if (remAtt && !attemptedImageSet.has(remAtt.url)) {
+                    failedImageSet.add(remAtt.url);
+                  }
+                }
+                taskHandle.warn(
+                  'vision',
+                  '触发识图熔断保护：上游多模态接口暂不可用或连续报错，跳过剩余图片识图，直接进入文本提炼（所有原图仍会挂到对应 Q&A 出处中）'
+                );
+              }
+              syncCheckpoint(resumeCheckpoint?.totalBatches ?? 0, { immediate: false });
+            } finally {
+              finishedVision += 1;
+              taskHandle.setProgress({
+                stage: '多模态识图',
+                currentStep: `识图进度 ${finishedVision}/${pendingVisionTargets.length}`,
+                completedItems: finishedVision,
+                totalItems: pendingVisionTargets.length,
+                progress: 6 + Math.round((finishedVision / Math.max(1, pendingVisionTargets.length)) * 28)
+              });
             }
           }
-        }
-      );
-      await Promise.all(workers);
-    }
+        };
 
-    // 3. Build structured SourceChatMessage list preserving line-level timestamps, speakers AND image provenance
-    const structuredMessages: SourceChatMessage[] = [];
-    const referencedUrls = new Set<string>();
+        await Promise.all(
+          Array.from({ length: Math.min(concurrency, pendingVisionTargets.length) }, () =>
+            runWorker()
+          )
+        );
+      }
 
-    if (rawTranscript) {
-      const parsedLines = parseTranscriptToMessages(rawTranscript);
+      if (taskHandle.isCancelled()) {
+        syncCheckpoint(resumeCheckpoint?.totalBatches ?? 0, {
+          immediate: true,
+          markRetryableIfPending: true
+        });
+        taskHandle.markCancelled('任务在识图阶段已由用户中止（已保存识图缓存，可随时断点续跑）');
+        return {
+          added: 0,
+          updated: 0,
+          superseded: 0,
+          drafted: 0,
+          ignored: 0,
+          expired: 0,
+          notifiedFeishu: false,
+          events: [],
+          summary: '任务已中止'
+        };
+      }
 
-      for (const msg of parsedLines) {
-        const lineAttachments: MessageAttachment[] = [];
-        const lineVisualNotes: string[] = [];
-        const stripped = msg.content.replace(
-          localMediaRe,
-          (_full, rawAlt: string, rawTarget: string) => {
-            const cleanUrl = rawTarget.replace(/^<|>$/g, '').replace(/#.*$/, '').trim();
-            const att = attByUrl.get(cleanUrl);
-            if (att) {
-              referencedUrls.add(cleanUrl);
-              if (!lineAttachments.some(a => a.url === att.url)) {
-                lineAttachments.push(att);
-              }
-              const visual = visualDescByUrl.get(att.url);
-              const label = rawAlt.trim() || att.filename || '文档图片';
-              if (visual) {
-                const note = `[图片「${label}」识别内容：${visual}]`;
-                lineVisualNotes.push(note);
-                return note;
+      // 3. Build structured SourceChatMessage list preserving line-level timestamps, speakers AND image provenance
+      const structuredMessages: SourceChatMessage[] = [];
+      const referencedUrls = new Set<string>();
+
+      if (rawTranscript) {
+        const parsedLines = parseTranscriptToMessages(rawTranscript);
+
+        for (const msg of parsedLines) {
+          const lineAttachments: MessageAttachment[] = [];
+          const lineVisualNotes: string[] = [];
+          const stripped = msg.content.replace(
+            localMediaRe,
+            (_full, rawAlt: string, rawTarget: string) => {
+              const cleanUrl = rawTarget.replace(/^<|>$/g, '').replace(/#.*$/, '').trim();
+              const att = attByUrl.get(cleanUrl);
+              if (att) {
+                referencedUrls.add(cleanUrl);
+                if (!lineAttachments.some(a => a.url === att.url)) {
+                  lineAttachments.push(att);
+                }
+                const visual = visualDescByUrl.get(att.url);
+                const label = rawAlt.trim() || att.filename || '文档图片';
+                if (visual) {
+                  const note = `[图片「${label}」识别内容：${visual}]`;
+                  lineVisualNotes.push(note);
+                  return note;
+                }
+                return '';
               }
               return '';
             }
-            return '';
-          }
-        );
+          );
 
-        const cleanedContent = stripped.replace(/\n{3,}/g, '\n\n').trim();
-        if (cleanedContent) {
-          structuredMessages.push({
-            ...msg,
-            content: cleanedContent,
-            ...(lineAttachments.length > 0 ? { attachments: lineAttachments } : {})
-          });
-        } else if (lineAttachments.length > 0) {
-          // Image-only line (e.g. screenshot placed right below a Q&A answer or paragraph):
-          // attach directly to the immediately preceding message so Q/A provenance keeps the image!
-          const prev = structuredMessages[structuredMessages.length - 1];
-          if (prev) {
-            const merged = [...(prev.attachments ?? [])];
-            for (const att of lineAttachments) {
-              if (!merged.some(a => a.url === att.url)) merged.push(att);
-            }
-            prev.attachments = merged;
-            if (lineVisualNotes.length > 0) {
-              prev.content = `${prev.content}\n${lineVisualNotes.join('\n')}`;
-            }
-          } else {
-            const labels = lineAttachments.map(a => a.filename || '文档图片').join('、');
+          const cleanedContent = stripped.replace(/\n{3,}/g, '\n\n').trim();
+          if (cleanedContent) {
             structuredMessages.push({
               ...msg,
-              senderName: msg.senderName || sourceLabel,
-              sentAt: msg.sentAt ?? nowIso,
-              content:
-                lineVisualNotes.length > 0 ? lineVisualNotes.join('\n') : `[附带图片：${labels}]`,
-              attachments: lineAttachments
+              content: cleanedContent,
+              ...(lineAttachments.length > 0 ? { attachments: lineAttachments } : {})
             });
+          } else if (lineAttachments.length > 0) {
+            const prev = structuredMessages[structuredMessages.length - 1];
+            if (prev) {
+              const merged = [...(prev.attachments ?? [])];
+              for (const att of lineAttachments) {
+                if (!merged.some(a => a.url === att.url)) merged.push(att);
+              }
+              prev.attachments = merged;
+              if (lineVisualNotes.length > 0) {
+                prev.content = `${prev.content}\n${lineVisualNotes.join('\n')}`;
+              } else if (llmEnabled) {
+                const labels = lineAttachments.map(a => a.filename || '示例图').join('、');
+                prev.content = `${prev.content} [附带示例图：${labels}]`;
+              }
+            } else {
+              const labels = lineAttachments.map(a => a.filename || '文档图片').join('、');
+              structuredMessages.push({
+                ...msg,
+                senderName: msg.senderName || sourceLabel,
+                sentAt: msg.sentAt ?? nowIso,
+                content:
+                  lineVisualNotes.length > 0 ? lineVisualNotes.join('\n') : `[附带图片：${labels}]`,
+                attachments: lineAttachments
+              });
+            }
           }
         }
       }
-    }
 
-    // Add standalone uploaded/pasted images not already referenced inline in transcript
-    let extraImgIdx = 0;
-    for (const att of allAttachments) {
-      if (referencedUrls.has(att.url)) continue;
-      extraImgIdx += 1;
-      const visual = visualDescByUrl.get(att.url);
-      structuredMessages.push({
-        messageId: `ingest_img_${extraImgIdx}`,
-        senderName: sourceLabel,
-        sentAt: nowIso,
-        content: visual
-          ? `[图片「${att.filename}」识别内容] ${visual}`
-          : `[上传图片：${att.filename}]`,
-        attachments: [att]
+      // Add standalone uploaded/pasted images not already referenced inline in transcript
+      let extraImgIdx = 0;
+      for (const att of allAttachments) {
+        if (referencedUrls.has(att.url)) continue;
+        extraImgIdx += 1;
+        const visual = visualDescByUrl.get(att.url);
+        structuredMessages.push({
+          messageId: `ingest_img_${extraImgIdx}`,
+          senderName: sourceLabel,
+          sentAt: nowIso,
+          content: visual
+            ? `[图片「${att.filename}」识别内容] ${visual}`
+            : `[上传图片：${att.filename}]`,
+          attachments: [att]
+        });
+      }
+
+      // 4. Deterministic batching + checkpointed per-batch extraction AND immediate DB curation!
+      const totalChars = structuredMessages.reduce((acc, m) => acc + m.content.length, 0);
+      const batches: SourceChatMessage[][] =
+        structuredMessages.length === 0
+          ? []
+          : llmEnabled && (structuredMessages.length > 30 || totalChars > 3800)
+            ? splitMessagesIntoDocumentBatches(structuredMessages)
+            : [structuredMessages];
+
+      taskHandle.mergeMeta({
+        lines: structuredMessages.length,
+        batches: batches.length
       });
-    }
+      syncCheckpoint(batches.length, { immediate: true });
 
-    const enrichedTranscript = structuredMessages.map(m => m.content).join('\n');
-    const candidates = await this.qaDistiller.extractCandidatesFromTranscript({
-      transcript: enrichedTranscript || rawTranscript,
-      messages: structuredMessages.length > 0 ? structuredMessages : undefined,
-      defaultScopeTag: input.scopeTag?.trim() || '通用',
-      availableTags: tags,
-      sourceLabel
-    });
-    if (candidates.length === 0) {
-      return {
-        added: 0,
-        updated: 0,
-        superseded: 0,
-        drafted: 0,
-        ignored: 0,
-        expired: 0,
-        notifiedFeishu: false,
-        events: [],
-        summary:
+      if (batches.length === 0) {
+        const emptySummary =
           allAttachments.length > 0
             ? `已解析 ${allAttachments.length} 张图片，但 AI 未在内容中发现可复用的有效问答（闲聊/无业务信息已过滤）`
+            : 'AI 未在这段记录中发现可复用的有效问答（闲聊/个案已自动过滤）';
+        const emptyResult: QaCurationRunResult = {
+          added: 0,
+          updated: 0,
+          superseded: 0,
+          drafted: 0,
+          ignored: 0,
+          expired: 0,
+          notifiedFeishu: false,
+          events: [],
+          summary: emptySummary
+        };
+        taskHandle.complete(emptySummary, emptyResult);
+        return emptyResult;
+      }
+
+      // If retried images yielded new visual OCR text, re-enable any batch that references those images
+      if (resumeCheckpoint && newlyDescribedImageUrls.size > 0) {
+        for (let bIdx = 0; bIdx < batches.length; bIdx += 1) {
+          if (!completedBatchSet.has(bIdx)) continue;
+          const hasNewVisual = batches[bIdx]!.some(m =>
+            (m.attachments ?? []).some(a => newlyDescribedImageUrls.has(a.url))
+          );
+          if (hasNewVisual) {
+            completedBatchSet.delete(bIdx);
+          }
+        }
+      }
+
+      const pendingBatchIndices = batches
+        .map((_, idx) => idx)
+        .filter(idx => !completedBatchSet.has(idx));
+
+      if (resumeCheckpoint && completedBatchSet.size > 0) {
+        taskHandle.info(
+          'extract',
+          `[断点复用] 全文共 ${batches.length} 批，已跳过 ${completedBatchSet.size} 个成功批次，本次仅补跑 ${pendingBatchIndices.length} 批（第 ${pendingBatchIndices.map(i => i + 1).join('、')} 批）`
+        );
+      } else if (batches.length > 1) {
+        taskHandle.info(
+          'extract',
+          `文档共 ${structuredMessages.length} 行 / ${totalChars} 字，已按章节/问答边界切分为 ${batches.length} 个批次（每批完成即刻入库，失败可局部续跑）`
+        );
+      }
+
+      let totalAdded = 0;
+      let totalUpdated = 0;
+      let totalSuperseded = 0;
+      let totalDrafted = 0;
+      let totalIgnored = 0;
+      const allEvents: QaCurationEvent[] = [];
+      let firstBatchErr: unknown = null;
+      let succeededBatchesThisRun = 0;
+      let processedPendingCount = 0;
+
+      for (const bIdx of pendingBatchIndices) {
+        if (taskHandle.isCancelled()) {
+          const state = syncCheckpoint(batches.length, {
+            immediate: true,
+            markRetryableIfPending: true
+          });
+          const partialSummary = buildRunSummary({
+            added: totalAdded,
+            updated: totalUpdated,
+            superseded: totalSuperseded,
+            drafted: totalDrafted,
+            ignored: totalIgnored,
+            expired: 0
+          });
+          taskHandle.markCancelled(
+            `已中止（累计完成 ${completedBatchSet.size}/${batches.length} 批 · ${partialSummary}，可点击「${state.retryLabel || '断点续跑'}」继续）`
+          );
+          return {
+            added: totalAdded,
+            updated: totalUpdated,
+            superseded: totalSuperseded,
+            drafted: totalDrafted,
+            ignored: totalIgnored,
+            expired: 0,
+            notifiedFeishu: false,
+            events: allEvents,
+            summary: partialSummary
+          };
+        }
+
+        const batch = batches[bIdx]!;
+        const batchChars = batch.reduce((acc, m) => acc + m.content.length, 0);
+        const previewLine = batch[0]?.content.trim() ?? '';
+        const batchBasePct =
+          36 + Math.round((processedPendingCount / Math.max(1, pendingBatchIndices.length)) * 60);
+        const batchSpanPct = Math.max(
+          2,
+          Math.round(60 / Math.max(1, pendingBatchIndices.length))
+        );
+
+        taskHandle.setProgress({
+          stage: batches.length > 1 ? `AI 提炼入库 (${bIdx + 1}/${batches.length})` : 'AI 提炼 Q&A',
+          currentStep:
+            batches.length > 1
+              ? `正在提炼第 ${bIdx + 1}/${batches.length} 批（${batch.length} 行 · ${batchChars} 字）`
+              : `正在提炼通用 Q&A（${batch.length} 行 · ${batchChars} 字）`,
+          completedItems: completedBatchSet.size,
+          totalItems: batches.length,
+          progress: batchBasePct
+        });
+        taskHandle.info(
+          'extract',
+          batches.length > 1
+            ? `正在提炼第 ${bIdx + 1}/${batches.length} 批（${batch.length} 行 · ${batchChars} 字）`
+            : `开始提炼 Q&A（${batch.length} 行 · ${batchChars} 字）`,
+          previewLine ? `起始内容：「${previewLine}」 · 模型=${llmEnabled ? llmCfg.model : '离线规则'}` : undefined
+        );
+
+        const batchStart = Date.now();
+        try {
+          const batchTranscript = batch.map(m => m.content).join('\n');
+          const batchCandidates = await this.qaDistiller.extractCandidatesFromTranscript({
+            transcript: batchTranscript || rawTranscript,
+            messages: batch,
+            defaultScopeTag: input.scopeTag?.trim() || '通用',
+            availableTags: tags,
+            sourceLabel,
+            maxCandidates: llmEnabled ? 12 : 60,
+            processAllMessages: false,
+            shouldAbort: () => taskHandle.isCancelled(),
+            abortSignal: taskHandle.signal,
+            onProgress: ev => {
+              taskHandle.log(ev.level, ev.stage, ev.message, ev.detail);
+              if (ev.level === 'warn') {
+                taskHandle.setProgress({ currentStep: ev.message });
+              }
+            }
+          });
+
+          if (taskHandle.isCancelled()) continue;
+
+          taskHandle.info(
+            'extract',
+            `第 ${bIdx + 1}/${batches.length} 批提炼完成（${((Date.now() - batchStart) / 1000).toFixed(1)}s），识别出 ${batchCandidates.length} 条候选 Q&A`,
+            batchCandidates.length > 0
+              ? batchCandidates.map(c => `• ${c.question}`).join('\n')
+              : '本批无需要入库的通用 Q&A'
+          );
+
+          if (batchCandidates.length > 0) {
+            const batchCurated = await this.curateCandidates({
+              candidates: batchCandidates,
+              sourceKind: 'transcript_paste',
+              sourceLabel,
+              skipFeishuAlert: true,
+              taskHandle,
+              progressBase: batchBasePct + Math.round(batchSpanPct * 0.5),
+              progressSpan: Math.max(1, Math.round(batchSpanPct * 0.5))
+            });
+            totalAdded += batchCurated.added;
+            totalUpdated += batchCurated.updated;
+            totalSuperseded += batchCurated.superseded;
+            totalDrafted += batchCurated.drafted;
+            totalIgnored += batchCurated.ignored;
+            allEvents.push(...batchCurated.events);
+          }
+
+          completedBatchSet.add(bIdx);
+          failedBatchMap.delete(bIdx);
+          succeededBatchesThisRun += 1;
+          processedPendingCount += 1;
+          syncCheckpoint(batches.length, { immediate: true });
+          taskHandle.setProgress({
+            completedItems: completedBatchSet.size,
+            totalItems: batches.length,
+            progress: Math.min(98, batchBasePct + batchSpanPct)
+          });
+        } catch (err) {
+          if (taskHandle.isCancelled()) continue;
+          if (!firstBatchErr) firstBatchErr = err;
+          const errMsg = formatLlmUpstreamError(err);
+          failedBatchMap.set(bIdx, errMsg);
+          processedPendingCount += 1;
+          taskHandle.error(
+            'extract',
+            `第 ${bIdx + 1}/${batches.length} 批提炼失败（已记入断点，稍后可一键仅补跑该批）：${errMsg}`
+          );
+          syncCheckpoint(batches.length, { immediate: true, markRetryableIfPending: true });
+
+          if (isNonSplittableUpstreamOutage(err)) {
+            taskHandle.warn(
+              'extract',
+              '检测到上游账号池或额度不可用，已暂停剩余批次，已成功入库的批次已安全保存，稍后可一键「断点续跑」'
+            );
+            break;
+          }
+        }
+      }
+
+      // Send one consolidated Feishu ops alert for high-risk/superseding events (if configured)
+      let notifiedFeishu = false;
+      if (allEvents.length > 0) {
+        const config = await this.getQaAutopilotConfig();
+        const eventsToNotify = allEvents.filter(ev => {
+          if (config.notifyFeishuOnAllAuto) return true;
+          if (config.notifyFeishuOnHighRisk && (ev.riskLevel === 'high' || ev.action === 'supersede')) {
+            return true;
+          }
+          return false;
+        });
+        if (eventsToNotify.length > 0) {
+          const actionLabelMap: Record<QaCurationEvent['action'], string> = {
+            add: '新增生效',
+            update: '合并补充',
+            supersede: '覆盖旧规则',
+            auto_expire: '到期下架',
+            rollback: '已回滚',
+            doc_conflict_archive: '文档冲突归档'
+          };
+          const lines = [
+            `🤖【AI 知识管家自动更新播报】`,
+            `来源：${sourceLabel}（${config.mode === 'full_auto' ? '全自动生效模式' : '高敏守门模式'}）`,
+            ...eventsToNotify.slice(0, 6).map(ev => {
+              const riskBadge = ev.riskLevel === 'high' ? '·高敏感' : '';
+              return `• [${actionLabelMap[ev.action]}${riskBadge}] ${ev.afterSnapshot?.question ?? ev.summary}\n  说明：${ev.reason || ev.summary}`;
+            }),
+            `如需撤回或调整，打开中控台「AI 自治 Q&A → AI 自治动态」即可一键回滚。`
+          ];
+          const alertRes = await this.feishuClient.sendOpsAlert(lines.join('\n')).catch(() => ({
+            ok: false
+          }));
+          if (alertRes.ok) {
+            notifiedFeishu = true;
+            await this.knowledgeRepo.markCurationEventsNotified(eventsToNotify.map(e => e.id));
+            for (const ev of eventsToNotify) ev.notifiedFeishu = true;
+          }
+        }
+      }
+
+      const finalState = syncCheckpoint(batches.length, {
+        immediate: true,
+        markRetryableIfPending: true
+      });
+      const baseSummary =
+        allEvents.length === 0 && totalIgnored === 0
+          ? allAttachments.length > 0
+            ? `已解析 ${allAttachments.length} 张图片，但 AI 未在内容中发现可复用的有效问答（闲聊/无业务信息已过滤）`
             : 'AI 未在这段记录中发现可复用的有效问答（闲聊/个案已自动过滤）'
+          : buildRunSummary({
+              added: totalAdded,
+              updated: totalUpdated,
+              superseded: totalSuperseded,
+              drafted: totalDrafted,
+              ignored: totalIgnored,
+              expired: 0
+            });
+
+      const result: QaCurationRunResult = {
+        added: totalAdded,
+        updated: totalUpdated,
+        superseded: totalSuperseded,
+        drafted: totalDrafted,
+        ignored: totalIgnored,
+        expired: 0,
+        notifiedFeishu,
+        events: allEvents,
+        summary:
+          finalState.remainingBatches > 0
+            ? `已完成 ${completedBatchSet.size}/${batches.length} 批（${baseSummary}），另有 ${finalState.remainingBatches} 批失败/未完，可点击「${finalState.retryLabel || '仅重试失败项'}」单独补跑`
+            : baseSummary
       };
+
+      if (finalState.remainingBatches > 0 && succeededBatchesThisRun === 0 && completedBatchSet.size === 0 && firstBatchErr) {
+        const cleanErr = formatLlmUpstreamError(firstBatchErr);
+        taskHandle.fail(cleanErr);
+        if (!externalHandle) throw firstBatchErr;
+        return result;
+      }
+
+      if (finalState.totalRemaining === 0) {
+        this.taskManager.markParentRetried(parentTaskId, taskHandle.id);
+      }
+      taskHandle.complete(result.summary, result);
+      return result;
+    } catch (err) {
+      const cleanErr = formatLlmUpstreamError(err);
+      const rawDetail =
+        err instanceof Error && err.message !== cleanErr ? err.message.slice(0, 600) : null;
+      syncCheckpoint(resumeCheckpoint?.totalBatches ?? 0, {
+        immediate: true,
+        markRetryableIfPending: true
+      });
+      taskHandle.fail(cleanErr, rawDetail);
+      throw err;
     }
-    return this.curateCandidates({
-      candidates,
-      sourceKind: 'transcript_paste',
-      sourceLabel
-    });
   }
 
   /**
@@ -2405,50 +3334,105 @@ export class CompanionOrchestrator implements HandoffNotifier {
    * Triggers immediate patrol: archives expired notices + syncs all enabled `feishu_chat` sources.
    */
   async syncAllFeishuChatsNow(): Promise<QaCurationRunResult> {
-    const expireRes = await this.sweepExpiredQa();
-    const sources = (await this.knowledgeRepo.listSources()).filter(
-      s => s.sourceType === 'feishu_chat' && s.enabled
-    );
+    const taskHandle = this.taskManager.createTask({
+      kind: 'feishu_chat_sync',
+      title: '飞书监控群即时同步',
+      stage: '巡检过期规则',
+      currentStep: '正在清理过期临时通知并读取已绑定群聊…',
+      cancellable: true
+    });
 
-    let added = 0;
-    let updated = 0;
-    let superseded = 0;
-    let drafted = 0;
-    let ignored = 0;
-    let notifiedFeishu = false;
-    const events: QaCurationEvent[] = [...expireRes.events];
-
-    for (const src of sources) {
-      const res = await this.syncKnowledgeSource(src.id);
-      if (res.curation) {
-        added += res.curation.added;
-        updated += res.curation.updated;
-        superseded += res.curation.superseded;
-        drafted += res.curation.drafted;
-        ignored += res.curation.ignored;
-        notifiedFeishu = notifiedFeishu || res.curation.notifiedFeishu;
-        events.push(...res.curation.events);
+    try {
+      const expireRes = await this.sweepExpiredQa();
+      if (expireRes.expired > 0) {
+        taskHandle.info('expire', `已自动下架 ${expireRes.expired} 条过期临时 Q&A`);
       }
-    }
+      const sources = (await this.knowledgeRepo.listSources()).filter(
+        s => s.sourceType === 'feishu_chat' && s.enabled
+      );
+      taskHandle.setProgress({
+        stage: '同步飞书群',
+        currentStep: `共 ${sources.length} 个监控群待同步`,
+        completedItems: 0,
+        totalItems: sources.length,
+        progress: sources.length > 0 ? 5 : 100
+      });
 
-    return {
-      added,
-      updated,
-      superseded,
-      drafted,
-      ignored,
-      expired: expireRes.expired,
-      notifiedFeishu,
-      events,
-      summary: buildRunSummary({
+      let added = 0;
+      let updated = 0;
+      let superseded = 0;
+      let drafted = 0;
+      let ignored = 0;
+      let notifiedFeishu = false;
+      const events: QaCurationEvent[] = [...expireRes.events];
+
+      for (let i = 0; i < sources.length; i += 1) {
+        if (taskHandle.isCancelled()) {
+          taskHandle.markCancelled(`已在第 ${i}/${sources.length} 个群中止同步`);
+          break;
+        }
+        const src = sources[i]!;
+        taskHandle.setProgress({
+          stage: '同步飞书群',
+          currentStep: `正在同步 (${i + 1}/${sources.length})：${src.name}`,
+          completedItems: i,
+          totalItems: sources.length,
+          progress: 5 + Math.round(((i + 1) / Math.max(1, sources.length)) * 92)
+        });
+        const t0 = Date.now();
+        try {
+          const res = await this.syncKnowledgeSource(src.id);
+          if (res.curation) {
+            added += res.curation.added;
+            updated += res.curation.updated;
+            superseded += res.curation.superseded;
+            drafted += res.curation.drafted;
+            ignored += res.curation.ignored;
+            notifiedFeishu = notifiedFeishu || res.curation.notifiedFeishu;
+            events.push(...res.curation.events);
+            taskHandle.info(
+              'sync',
+              `「${src.name}」同步完成（${((Date.now() - t0) / 1000).toFixed(1)}s）：${res.curation.summary}`
+            );
+          } else {
+            taskHandle.debug(
+              'sync',
+              `「${src.name}」暂无新消息（${((Date.now() - t0) / 1000).toFixed(1)}s）`
+            );
+          }
+        } catch (err) {
+          taskHandle.error('sync', `「${src.name}」同步失败：${formatLlmUpstreamError(err)}`);
+          throw err;
+        }
+      }
+
+      const summary = buildRunSummary({
         added,
         updated,
         superseded,
         drafted,
         ignored,
         expired: expireRes.expired
-      })
-    };
+      });
+      const out: QaCurationRunResult = {
+        added,
+        updated,
+        superseded,
+        drafted,
+        ignored,
+        expired: expireRes.expired,
+        notifiedFeishu,
+        events,
+        summary
+      };
+      if (!taskHandle.isCancelled()) {
+        taskHandle.complete(summary, out);
+      }
+      return out;
+    } catch (err) {
+      taskHandle.fail(formatLlmUpstreamError(err));
+      throw err;
+    }
   }
 
   getFeishuChatBackfillStatus(): FeishuChatBackfillStatus {
@@ -2510,7 +3494,32 @@ export class CompanionOrchestrator implements HandoffNotifier {
       summary: '正在按时间顺序拉取飞书群历史消息…'
     };
 
-    void this.runFeishuChatBackfill(source.id, source.name, source.externalRef, source.scopeTag, source.syncCursor, input);
+    const taskHandle = this.taskManager.createTask({
+      kind: 'feishu_chat_backfill',
+      title: `飞书群历史回溯 · ${source.name}`,
+      stage: '拉取历史消息',
+      currentStep: '正在按时间顺序拉取飞书群历史消息…',
+      cancellable: true,
+      meta: {
+        sourceName: source.name,
+        mode: input.mode,
+        sinceDate: sinceDate ?? '全部历史',
+        model: this.qaDistiller.getLlmConfig().model
+      }
+    });
+    taskHandle.onCancel(() => {
+      this.chatBackfillAbort = true;
+    });
+
+    void this.runFeishuChatBackfill(
+      source.id,
+      source.name,
+      source.externalRef,
+      source.scopeTag,
+      source.syncCursor,
+      input,
+      taskHandle
+    );
     return this.getFeishuChatBackfillStatus();
   }
 
@@ -2520,7 +3529,8 @@ export class CompanionOrchestrator implements HandoffNotifier {
     chatId: string,
     scopeTag: string,
     existingCursor: string | null,
-    input: FeishuChatBackfillInput
+    input: FeishuChatBackfillInput,
+    taskHandle: BackgroundTaskHandle
   ): Promise<void> {
     try {
       const sinceIso = input.mode === 'since_date' ? (input.sinceDate?.trim() || null) : null;
@@ -2534,17 +3544,24 @@ export class CompanionOrchestrator implements HandoffNotifier {
         onPage: count => {
           this.chatBackfillStatus.fetchedMessages = count;
           this.chatBackfillStatus.summary = `正在拉取历史消息：已获取 ${count} 条…`;
+          taskHandle.setProgress({
+            stage: '拉取历史消息',
+            currentStep: `正在拉取历史消息：已获取 ${count} 条…`,
+            meta: { fetchedMessages: count }
+          });
         },
-        shouldAbort: () => this.chatBackfillAbort
+        shouldAbort: () => this.chatBackfillAbort || taskHandle.isCancelled()
       });
 
       this.chatBackfillStatus.fetchedMessages = messages.length;
+      taskHandle.info('fetch', `历史消息拉取完成：共 ${messages.length} 条`);
 
-      if (this.chatBackfillAbort) {
+      if (this.chatBackfillAbort || taskHandle.isCancelled()) {
         this.chatBackfillStatus.running = false;
         this.chatBackfillStatus.phase = 'cancelled';
         this.chatBackfillStatus.finishedAt = new Date().toISOString();
         this.chatBackfillStatus.summary = '已手动停止历史回溯';
+        taskHandle.markCancelled('已手动停止历史回溯');
         return;
       }
 
@@ -2557,6 +3574,7 @@ export class CompanionOrchestrator implements HandoffNotifier {
         this.chatBackfillStatus.phase = 'completed';
         this.chatBackfillStatus.finishedAt = new Date().toISOString();
         this.chatBackfillStatus.summary = '该时间范围内暂无可读取的文本消息';
+        taskHandle.complete(this.chatBackfillStatus.summary);
         return;
       }
 
@@ -2573,6 +3591,14 @@ export class CompanionOrchestrator implements HandoffNotifier {
       this.chatBackfillStatus.phase = 'curating';
       this.chatBackfillStatus.totalBatches = batches.length;
       this.chatBackfillStatus.processedBatches = 0;
+      taskHandle.setProgress({
+        stage: '分批提炼入库',
+        currentStep: `已切分为 ${batches.length} 批，开始按时间顺序消化…`,
+        completedItems: 0,
+        totalItems: batches.length,
+        progress: 12,
+        meta: { batches: batches.length, fetchedMessages: messages.length }
+      });
 
       const tags = (await this.knowledgeRepo.listTags()).map(t => t.name);
       const allEvents: QaCurationEvent[] = [];
@@ -2583,7 +3609,7 @@ export class CompanionOrchestrator implements HandoffNotifier {
       const sourceLabel = `飞书群 · ${sourceName}`;
 
       for (let idx = 0; idx < batches.length; idx += 1) {
-        if (this.chatBackfillAbort) {
+        if (this.chatBackfillAbort || taskHandle.isCancelled()) {
           this.chatBackfillStatus.running = false;
           this.chatBackfillStatus.phase = 'cancelled';
           this.chatBackfillStatus.finishedAt = new Date().toISOString();
@@ -2595,10 +3621,18 @@ export class CompanionOrchestrator implements HandoffNotifier {
             ignored: this.chatBackfillStatus.ignored,
             expired: 0
           })}`;
+          taskHandle.markCancelled(this.chatBackfillStatus.summary);
           return;
         }
 
         const batch = batches[idx]!;
+        taskHandle.setProgress({
+          stage: '分批提炼入库',
+          currentStep: `正在消化第 ${idx + 1}/${batches.length} 批（${batch.length} 条消息）…`,
+          completedItems: idx,
+          totalItems: batches.length,
+          progress: 12 + Math.round(((idx + 0.5) / Math.max(1, batches.length)) * 84)
+        });
         const enrichedBatch = await this.enrichFeishuChatMediaMessages(
           batch,
           { chatId, chatName: sourceName },
@@ -2614,7 +3648,9 @@ export class CompanionOrchestrator implements HandoffNotifier {
           defaultScopeTag: scopeTag || '通用',
           availableTags: tags,
           sourceLabel,
-          maxCandidates: 10
+          maxCandidates: 10,
+          shouldAbort: () => this.chatBackfillAbort || taskHandle.isCancelled(),
+          onProgress: ev => taskHandle.log(ev.level, ev.stage, ev.message, ev.detail)
         });
 
         if (candidates.length > 0) {
@@ -2623,7 +3659,10 @@ export class CompanionOrchestrator implements HandoffNotifier {
             sourceKind: 'feishu_chat',
             sourceLabel,
             sourceRef: chatId,
-            skipFeishuAlert: true
+            skipFeishuAlert: true,
+            taskHandle,
+            progressBase: 12 + Math.round((idx / Math.max(1, batches.length)) * 84),
+            progressSpan: Math.max(1, Math.round(84 / Math.max(1, batches.length)))
           });
           this.chatBackfillStatus.added += batchResult.added;
           this.chatBackfillStatus.updated += batchResult.updated;
@@ -2642,6 +3681,10 @@ export class CompanionOrchestrator implements HandoffNotifier {
           ignored: this.chatBackfillStatus.ignored,
           expired: 0
         })}`;
+        taskHandle.info(
+          'backfill',
+          `第 ${idx + 1}/${batches.length} 批完成：${this.chatBackfillStatus.summary}`
+        );
       }
 
       // Advance syncCursor to the newest message so 15-min incremental sync seamlessly continues from here
@@ -2702,8 +3745,9 @@ export class CompanionOrchestrator implements HandoffNotifier {
         ignored: this.chatBackfillStatus.ignored,
         expired: 0
       })}`;
+      taskHandle.complete(this.chatBackfillStatus.summary);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : '飞书群历史回溯失败';
+      const msg = formatLlmUpstreamError(err);
       const batchHint =
         this.chatBackfillStatus.totalBatches > 0
           ? `（第 ${Math.min(this.chatBackfillStatus.processedBatches + 1, this.chatBackfillStatus.totalBatches)}/${this.chatBackfillStatus.totalBatches} 批）`
@@ -2716,6 +3760,7 @@ export class CompanionOrchestrator implements HandoffNotifier {
       this.chatBackfillStatus.finishedAt = new Date().toISOString();
       this.chatBackfillStatus.lastError = `${batchHint}${msg}`;
       this.chatBackfillStatus.summary = `回溯失败${batchHint}：${msg}`;
+      taskHandle.fail(this.chatBackfillStatus.summary);
     }
   }
 
@@ -2962,62 +4007,202 @@ export class CompanionOrchestrator implements HandoffNotifier {
     };
   }
 
-  async reembedAllActiveDocs(): Promise<ReembedDocsResult> {
-    const activeDocs = await this.knowledgeRepo.listDocs({ archived: false, limit: 1000 });
+  startReembedDocsTask(options?: {
+    onlyDocIds?: string[];
+    parentTaskId?: string | null;
+    titleOverride?: string;
+  }): BackgroundTaskSummary {
+    const taskHandle = this.taskManager.createTask({
+      kind: 'docs_reembed',
+      title: options?.titleOverride || '全库多模态向量重算',
+      stage: '重算文档向量',
+      currentStep: options?.onlyDocIds
+        ? `准备补跑 ${options.onlyDocIds.length} 篇失败/未完成文档的向量重算…`
+        : '准备重算生效文档与 Q&A 向量…',
+      cancellable: true,
+      parentTaskId: options?.parentTaskId ?? null
+    });
+    void this.reembedAllActiveDocs({
+      onlyDocIds: options?.onlyDocIds,
+      externalHandle: taskHandle,
+      parentTaskId: options?.parentTaskId
+    }).catch(() => {});
+    return taskHandle.snapshot();
+  }
+
+  async reembedAllActiveDocs(options?: {
+    onlyDocIds?: string[];
+    externalHandle?: BackgroundTaskHandle;
+    parentTaskId?: string | null;
+  }): Promise<ReembedDocsResult> {
+    const allActiveDocs = await this.knowledgeRepo.listDocs({ archived: false, limit: 1000 });
+    const onlySet = options?.onlyDocIds ? new Set(options.onlyDocIds) : null;
+    const activeDocs = onlySet
+      ? allActiveDocs.filter(d => onlySet.has(d.id))
+      : allActiveDocs;
+    const qaEntries = onlySet
+      ? []
+      : (await this.knowledgeRepo.listQa({ limit: 500 })).filter(q => q.status !== 'archived');
+    const totalItems = activeDocs.length + qaEntries.length;
+    const taskHandle =
+      options?.externalHandle ??
+      this.taskManager.createTask({
+        kind: 'docs_reembed',
+        title: '全库多模态向量重算',
+        stage: '重算文档向量',
+        currentStep: `准备重算 ${activeDocs.length} 篇生效文档与 ${qaEntries.length} 条 Q&A…`,
+        totalItems,
+        cancellable: true,
+        meta: {
+          docs: activeDocs.length,
+          qas: qaEntries.length,
+          multimodal: this.embedder.isMultimodalEmbeddingEnabled(),
+          realEmbedding: this.embedder.isEmbeddingApiConfigured()
+        }
+      });
+
+    const targetDocIds = activeDocs.map(d => d.id);
+    const completedDocIds: string[] = [];
+    const failedDocIds: string[] = [];
+
+    const syncReembedCheckpoint = (immediate = false) => {
+      const completedSet = new Set(completedDocIds);
+      const remaining = targetDocIds.filter(id => !completedSet.has(id));
+      const retryCount = new Set([...failedDocIds, ...remaining]).size;
+      const ckpt: DocsReembedCheckpoint = {
+        version: 1,
+        targetDocIds,
+        completedDocIds: [...completedDocIds],
+        failedDocIds: [...failedDocIds]
+      };
+      taskHandle.setRetryState(
+        {
+          checkpoint: ckpt,
+          retryable: retryCount > 0,
+          failedItemsCount: retryCount,
+          retryLabel: retryCount > 0 ? `仅重试失败/未完文档（${retryCount} 篇）` : null
+        },
+        immediate
+      );
+    };
+
     let reindexedDocs = 0;
     let totalChunks = 0;
     let failedDocs = 0;
-
-    for (const summary of activeDocs) {
-      try {
-        const full = await this.knowledgeRepo.getDocById(summary.id);
-        if (!full || full.archived) continue;
-        const chunkSpecs = chunkMarkdownWithBreadcrumbs(full.title, full.contentMarkdown);
-        const embeddings = await this.embedDocChunks(chunkSpecs);
-        await this.knowledgeRepo.upsertDocWithChunks({
-          sourceId: full.sourceId,
-          folderId: full.folderId,
-          docToken: full.docToken,
-          docType: full.docType,
-          title: full.title,
-          url: full.url,
-          scopeTag: full.scopeTag,
-          tags: full.tags,
-          revisionId: full.revisionId,
-          remoteUpdatedAt: full.remoteUpdatedAt,
-          contentMarkdown: full.contentMarkdown,
-          preserveOrgOnUpdate: true,
-          chunks: chunkSpecs.map((spec, i) => ({ ...spec, embedding: embeddings[i]! }))
-        });
-        reindexedDocs += 1;
-        totalChunks += chunkSpecs.length;
-      } catch {
-        failedDocs += 1;
-      }
-    }
-
-    const qaEntries = await this.knowledgeRepo.listQa({ limit: 500 });
     let reindexedQa = 0;
-    for (const qa of qaEntries) {
-      if (qa.status === 'archived') continue;
-      try {
-        const emb = await this.embedder.embedOne(
-          [qa.question, ...qa.altQuestions, qa.answer].join('\n')
-        );
-        await this.knowledgeRepo.updateQa(qa.id, {}, emb);
-        reindexedQa += 1;
-      } catch {
-        // Continue remaining entries
-      }
-    }
+    let processed = 0;
 
-    return {
-      reindexedDocs,
-      reindexedQa,
-      totalChunks,
-      usedRealEmbedding: this.embedder.isEmbeddingApiConfigured(),
-      failedDocs
-    };
+    try {
+      syncReembedCheckpoint(true);
+      for (const summary of activeDocs) {
+        if (taskHandle.isCancelled()) {
+          syncReembedCheckpoint(true);
+          taskHandle.markCancelled(
+            `已在文档重算阶段中止（已完成 ${reindexedDocs}/${activeDocs.length} 篇文档，可断点续跑）`
+          );
+          break;
+        }
+        processed += 1;
+        taskHandle.setProgress({
+          stage: '重算文档向量',
+          currentStep: `正在重算文档 (${processed}/${totalItems})：${summary.title}`,
+          completedItems: processed - 1,
+          totalItems
+        });
+        const t0 = Date.now();
+        try {
+          const full = await this.knowledgeRepo.getDocById(summary.id);
+          if (!full || full.archived) {
+            completedDocIds.push(summary.id);
+            continue;
+          }
+          const chunkSpecs = chunkMarkdownWithBreadcrumbs(full.title, full.contentMarkdown);
+          const embeddings = await this.embedDocChunks(chunkSpecs);
+          await this.knowledgeRepo.upsertDocWithChunks({
+            sourceId: full.sourceId,
+            folderId: full.folderId,
+            docToken: full.docToken,
+            docType: full.docType,
+            title: full.title,
+            url: full.url,
+            scopeTag: full.scopeTag,
+            tags: full.tags,
+            revisionId: full.revisionId,
+            remoteUpdatedAt: full.remoteUpdatedAt,
+            contentMarkdown: full.contentMarkdown,
+            preserveOrgOnUpdate: true,
+            chunks: chunkSpecs.map((spec, i) => ({ ...spec, embedding: embeddings[i]! }))
+          });
+          reindexedDocs += 1;
+          totalChunks += chunkSpecs.length;
+          completedDocIds.push(summary.id);
+          taskHandle.debug(
+            'embed',
+            `文档完成「${full.title}」（${chunkSpecs.length} 切片，${((Date.now() - t0) / 1000).toFixed(1)}s）`
+          );
+        } catch (err) {
+          failedDocs += 1;
+          failedDocIds.push(summary.id);
+          taskHandle.error(
+            'embed',
+            `文档重算失败「${summary.title}」：${err instanceof Error ? err.message : '未知错误'}`
+          );
+        }
+      }
+
+      if (!taskHandle.isCancelled()) {
+        for (const qa of qaEntries) {
+          if (taskHandle.isCancelled()) {
+            taskHandle.markCancelled(
+              `已在 Q&A 重算阶段中止（已完成 ${reindexedDocs} 篇文档 · ${reindexedQa}/${qaEntries.length} 条 Q&A）`
+            );
+            break;
+          }
+          processed += 1;
+          taskHandle.setProgress({
+            stage: '重算 Q&A 向量',
+            currentStep: `正在重算 Q&A (${reindexedQa + 1}/${qaEntries.length})：${qa.question}`,
+            completedItems: processed - 1,
+            totalItems
+          });
+          try {
+            const emb = await this.embedder.embedOne(
+              [qa.question, ...qa.altQuestions, qa.answer].join('\n')
+            );
+            await this.knowledgeRepo.updateQa(qa.id, {}, emb);
+            reindexedQa += 1;
+          } catch (err) {
+            taskHandle.warn(
+              'embed',
+              `Q&A 重算跳过「${qa.question}」：${err instanceof Error ? err.message : '未知错误'}`
+            );
+          }
+        }
+      }
+
+      const result: ReembedDocsResult = {
+        reindexedDocs,
+        reindexedQa,
+        totalChunks,
+        usedRealEmbedding: this.embedder.isEmbeddingApiConfigured(),
+        failedDocs
+      };
+      syncReembedCheckpoint(true);
+      if (!taskHandle.isCancelled()) {
+        if (failedDocs === 0) {
+          this.taskManager.markParentRetried(options?.parentTaskId, taskHandle.id);
+        }
+        taskHandle.complete(
+          `完成 ${reindexedDocs} 篇文档（${totalChunks} 切片）与 ${reindexedQa} 条 Q&A 向量重算${failedDocs > 0 ? `，失败 ${failedDocs} 篇（可一键仅重试失败项）` : ''}`,
+          result
+        );
+      }
+      return result;
+    } catch (err) {
+      syncReembedCheckpoint(true);
+      taskHandle.fail(err instanceof Error ? err.message : '全库向量重算失败');
+      throw err;
+    }
   }
 
   // ==================== CUSTOMER CONVERSATION & WECOM KF FLOW ====================

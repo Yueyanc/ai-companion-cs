@@ -15,7 +15,7 @@ export const MAX_DOCUMENT_UPLOAD_BYTES = 50 * 1024 * 1024; // 50 MB
 const MAX_ZIP_ENTRIES = 500;
 const MAX_ZIP_ENTRY_BYTES = 25 * 1024 * 1024;
 const MAX_ZIP_TOTAL_BYTES = 120 * 1024 * 1024;
-const MAX_EXTRACTED_IMAGES = 30;
+const MAX_EXTRACTED_IMAGES = 60;
 const MAX_SCANNED_PDF_PAGES = 12;
 const MIN_PDF_IMAGE_BYTES = 2048;
 
@@ -326,7 +326,14 @@ async function parseDocxBuffer(params: {
     let isListItem = false;
     const textParts: string[] = [];
     const images: Array<{ alt: string; url: string }> = [];
+    const seenImageUrls = new Set<string>();
     let currentAlt = '';
+
+    const pushUniqueImage = (alt: string, url: string) => {
+      if (seenImageUrls.has(url)) return;
+      seenImageUrls.add(url);
+      images.push({ alt, url });
+    };
 
     const walk = async (nodes: OrderedXmlNode[]) => {
       for (const node of nodes) {
@@ -335,6 +342,18 @@ async function parseDocxBuffer(params: {
 
         if (tag === '#text') {
           textParts.push(String(node['#text'] ?? ''));
+          continue;
+        }
+
+        // Prefer <mc:Choice> over <mc:Fallback> so Word AlternateContent images are not emitted twice
+        if (tag === 'mc:AlternateContent') {
+          const children = getNodeChildren(node, tag);
+          const choices = children.filter(c => getNodeTag(c) === 'mc:Choice');
+          if (choices.length > 0) {
+            await walk(choices);
+          } else {
+            await walk(children);
+          }
           continue;
         }
 
@@ -379,7 +398,7 @@ async function parseDocxBuffer(params: {
               const att = await saveZipImage(zipPath, currentAlt || undefined);
               if (att) {
                 const alt = (currentAlt || '文档图片').replace(/[[\]()\r\n]+/g, ' ').trim();
-                images.push({ alt: alt || '文档图片', url: att.url });
+                pushUniqueImage(alt || '文档图片', att.url);
               }
             }
           }
@@ -393,7 +412,7 @@ async function parseDocxBuffer(params: {
             if (zipPath) {
               const att = await saveZipImage(zipPath);
               if (att) {
-                images.push({ alt: '文档图片', url: att.url });
+                pushUniqueImage('文档图片', att.url);
               }
             }
           }
@@ -416,6 +435,7 @@ async function parseDocxBuffer(params: {
   const extractTable = async (tblNode: OrderedXmlNode): Promise<string> => {
     const rows: string[][] = [];
     const tableImages: Array<{ alt: string; url: string }> = [];
+    const seenTableImgUrls = new Set<string>();
 
     const collectCellNodes = async (
       nodes: OrderedXmlNode[],
@@ -426,7 +446,15 @@ async function parseDocxBuffer(params: {
         if (t === 'w:p') {
           const parsedP = await extractParagraph(n);
           if (parsedP.text) cellTexts.push(parsedP.text.replace(/\n+/g, ' '));
-          for (const img of parsedP.images) tableImages.push(img);
+          for (const img of parsedP.images) {
+            if (!seenTableImgUrls.has(img.url)) {
+              seenTableImgUrls.add(img.url);
+              tableImages.push(img);
+            }
+          }
+        } else if (t === 'w:tbl') {
+          const nested = await extractTable(n);
+          if (nested) cellTexts.push(nested.replace(/\n+/g, ' '));
         } else if (t === 'w:sdt' || t === 'w:sdtContent') {
           await collectCellNodes(getNodeChildren(n, t), cellTexts);
         }
@@ -445,21 +473,29 @@ async function parseDocxBuffer(params: {
       if (cells.length > 0) rows.push(cells);
     }
 
+    // Filter out completely empty layout rows (e.g. side-by-side image grid tables in Word/Feishu exports)
+    const nonEmptyRows = rows.filter(r => r.some(cell => cell.trim().length > 0));
     const blocks: string[] = [];
-    if (rows.length > 0) {
-      const colCount = Math.max(...rows.map(r => r.length));
+
+    if (nonEmptyRows.length === 1 && nonEmptyRows[0]!.filter(Boolean).length === 1) {
+      // Single-cell callout / section banner table (common in Feishu/WPS `.docx` exports)
+      const singleText = nonEmptyRows[0]!.find(Boolean)!.replace(/\\\|/g, '|').trim();
+      if (singleText) blocks.push(singleText);
+    } else if (nonEmptyRows.length > 0) {
+      const colCount = Math.max(...nonEmptyRows.map(r => r.length));
       const padRow = (r: string[]) =>
         `| ${Array.from({ length: colCount }, (_, i) => r[i] ?? '').join(' | ')} |`;
-      blocks.push(padRow(rows[0]!));
+      blocks.push(padRow(nonEmptyRows[0]!));
       blocks.push(`| ${Array.from({ length: colCount }, () => '---').join(' | ')} |`);
-      for (let i = 1; i < rows.length; i += 1) {
-        blocks.push(padRow(rows[i]!));
+      for (let i = 1; i < nonEmptyRows.length; i += 1) {
+        blocks.push(padRow(nonEmptyRows[i]!));
       }
     }
+
     for (const img of tableImages) {
-      blocks.push(`\n![${img.alt}](${img.url})`);
+      blocks.push(`![${img.alt}](${img.url})`);
     }
-    return blocks.join('\n').trim();
+    return blocks.join('\n\n').trim();
   };
 
   const parsedDoc = xmlOrderedParser.parse(docXmlBuf.toString('utf8')) as OrderedXmlNode[];

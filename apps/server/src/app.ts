@@ -27,7 +27,9 @@ import { registerKnowledgeRoutes } from './routes/knowledge-routes.js';
 import { registerMediaRoutes } from './routes/media-routes.js';
 import { registerSettingsRoutes } from './routes/settings-routes.js';
 import { registerSystemRoutes } from './routes/system-routes.js';
+import { registerTaskRoutes } from './routes/task-routes.js';
 import { registerWeComKfRoutes } from './routes/wecom-kf-routes.js';
+import { BackgroundTaskManager } from './services/background-task-manager.js';
 import { CompanionOrchestrator } from './services/companion-orchestrator.js';
 import { MediaStore } from './services/media-store.js';
 import { SettingsManager } from './services/settings-manager.js';
@@ -40,6 +42,7 @@ export interface CompanionRuntime {
   wecomClient: WeComKfClient;
   feishuAuthManager: FeishuAuthManager;
   mediaStore: MediaStore;
+  taskManager: BackgroundTaskManager;
   close(): Promise<void>;
 }
 
@@ -76,6 +79,8 @@ export async function createCompanionServer(
   const qaDistiller = new QaDistiller(config.llm);
   const wecomClient = new WeComKfClient(config.wecom);
   const mediaStore = new MediaStore(config.databaseUrl);
+  const taskManager = new BackgroundTaskManager(followupRepo);
+  await taskManager.hydrateFromDb();
 
   let agent!: CompanionAgent;
   const orchestrator = new CompanionOrchestrator(
@@ -89,7 +94,8 @@ export async function createCompanionServer(
     wecomClient,
     () => agent,
     () => config.wecom.defaultOpenKfId,
-    mediaStore
+    mediaStore,
+    taskManager
   );
 
   agent = new CompanionAgent(
@@ -174,6 +180,10 @@ export async function createCompanionServer(
 
   registerAuthRoutes(app, authManager);
   registerSystemRoutes(app, { versionService });
+  registerTaskRoutes(app, {
+    taskManager,
+    retryTask: taskId => orchestrator.retryBackgroundTask(taskId)
+  });
   registerSettingsRoutes(app, { settingsManager, orchestrator });
   registerWeComKfRoutes(app, { wecomClient, orchestrator });
   registerKnowledgeRoutes(app, { knowledgeRepo, embedder, orchestrator, feishuAuthManager, mediaStore });
@@ -218,10 +228,12 @@ export async function createCompanionServer(
     wecomClient,
     feishuAuthManager,
     mediaStore,
+    taskManager,
     async close() {
       feishuAuthManager.stopAll();
       debouncer.stop();
       if (scheduler) await scheduler.stop();
+      await taskManager.close();
       await app.close();
       await db.close();
       await mediaStore.close();

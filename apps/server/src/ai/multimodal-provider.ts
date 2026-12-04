@@ -1,5 +1,5 @@
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
-import { generateText, type ModelMessage } from 'ai';
+import { streamText, type ModelMessage } from 'ai';
 import type { MessageAttachment } from '@companion/protocol';
 import type { LlmConfig } from './companion-agent.js';
 import type { MediaStore } from '../services/media-store.js';
@@ -218,12 +218,14 @@ export function createMultimodalOpenAICompatible(params: {
   apiKey: string;
   videoMap?: Map<string, MultimodalVideoPayload>;
   baseFetch?: typeof fetch;
+  retryDelaysMs?: number[];
 }) {
   const videoMap = params.videoMap;
   const resilientFetch = createResilientLlmFetch(
     params.baseFetch ?? ((input, init) => globalThis.fetch(input, init)),
     {
-      label: params.name
+      label: params.name,
+      retryDelaysMs: params.retryDelaysMs
     }
   );
 
@@ -282,6 +284,7 @@ export async function describeMediaWithMultimodalLlm(params: {
   contextText?: string;
   instruction?: string;
   maxOutputChars?: number;
+  abortSignal?: AbortSignal;
 }): Promise<string> {
   if (!params.llmCfg.apiKey.trim() || !params.llmCfg.baseUrl.trim()) return '';
   if (params.attachments.length === 0) return '';
@@ -337,17 +340,26 @@ export async function describeMediaWithMultimodalLlm(params: {
     name: 'multimodal-media-reader',
     baseURL: params.llmCfg.baseUrl,
     apiKey: params.llmCfg.apiKey,
-    videoMap
+    videoMap,
+    retryDelaysMs: [1200, 2800]
   });
 
   const messages: ModelMessage[] = [{ role: 'user', content: parts }];
-  const res = await generateText({
+  // Stream internally so reverse proxies (OpenResty/Nginx/Cloudflare) receive continuous
+  // SSE chunks during slow reasoning/vision turns instead of hitting idle proxy_read_timeout.
+  const stream = streamText({
     model: provider(params.llmCfg.model),
     messages,
-    temperature: 0.1
+    temperature: 0.1,
+    maxRetries: 0,
+    abortSignal: params.abortSignal
   });
+  let rawText = '';
+  for await (const delta of stream.textStream) {
+    rawText += delta;
+  }
 
-  const summary = res.text.trim();
+  const summary = rawText.trim();
   if (!summary || /^无业务信息[。！!]*$/.test(summary)) return '';
   const maxChars = params.maxOutputChars ?? 1200;
   return summary.slice(0, maxChars);

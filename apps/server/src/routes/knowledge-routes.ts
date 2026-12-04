@@ -25,6 +25,10 @@ import {
 import type { KnowledgeRepository } from '@companion/db';
 import type { EmbeddingAndRerankClient } from '../ai/embedding-rerank.js';
 import type { FeishuAuthManager } from '../channels/feishu-auth-manager.js';
+import {
+  formatLlmUpstreamError,
+  isTransientLlmGatewayError
+} from '../channels/qa-distiller.js';
 import type { CompanionOrchestrator } from '../services/companion-orchestrator.js';
 import {
   MAX_DOCUMENT_UPLOAD_BYTES,
@@ -597,6 +601,18 @@ export function registerKnowledgeRoutes(
     }
   });
 
+  app.post('/api/knowledge/qa/ingest-transcript/async', async (request, reply) => {
+    const parsed = IngestQaTranscriptInputSchema.safeParse(request.body ?? {});
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: 'VALIDATION_ERROR',
+        message: parsed.error.issues[0]?.message ?? '请输入聊天记录、运营笔记或上传图片'
+      });
+    }
+    const task = deps.orchestrator.startQaTranscriptIngestTask(parsed.data);
+    return reply.code(202).send({ task });
+  });
+
   app.post('/api/knowledge/qa/ingest-transcript', async (request, reply) => {
     const parsed = IngestQaTranscriptInputSchema.safeParse(request.body ?? {});
     if (!parsed.success) {
@@ -605,13 +621,31 @@ export function registerKnowledgeRoutes(
         message: parsed.error.issues[0]?.message ?? '请输入聊天记录或运营笔记'
       });
     }
-    const result = await deps.orchestrator.ingestQaTranscript(parsed.data);
-    return { result };
+    try {
+      const result = await deps.orchestrator.ingestQaTranscript(parsed.data);
+      return { result };
+    } catch (err) {
+      const message = formatLlmUpstreamError(err);
+      request.log.warn({ message }, 'ingest-transcript failed');
+      return reply.code(isTransientLlmGatewayError(err) ? 503 : 502).send({
+        error: 'INGEST_TRANSCRIPT_FAILED',
+        message
+      });
+    }
   });
 
-  app.post('/api/knowledge/qa/sync-chats', async () => {
-    const result = await deps.orchestrator.syncAllFeishuChatsNow();
-    return { result };
+  app.post('/api/knowledge/qa/sync-chats', async (request, reply) => {
+    try {
+      const result = await deps.orchestrator.syncAllFeishuChatsNow();
+      return { result };
+    } catch (err) {
+      const message = formatLlmUpstreamError(err);
+      request.log.warn({ message }, 'sync-chats failed');
+      return reply.code(isTransientLlmGatewayError(err) ? 503 : 502).send({
+        error: 'SYNC_CHATS_FAILED',
+        message
+      });
+    }
   });
 
   app.post('/api/knowledge/qa/expire-sweep', async () => {

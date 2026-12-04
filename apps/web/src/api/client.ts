@@ -2,6 +2,9 @@ import type {
   ActivationCode,
   AdminUserSummary,
   AuthStatus,
+  BackgroundTaskDetail,
+  BackgroundTaskListResponse,
+  BackgroundTaskSummary,
   BatchUpdateDocsInput,
   Client,
   ClientMemory,
@@ -538,6 +541,45 @@ export const companionApi = {
       }
     );
     return data.result;
+  },
+  async startQaTranscriptIngestAsync(input: IngestQaTranscriptInput): Promise<BackgroundTaskSummary> {
+    const data = await req<{ task: BackgroundTaskSummary }>(
+      '/api/knowledge/qa/ingest-transcript/async',
+      {
+        method: 'POST',
+        body: JSON.stringify(input)
+      }
+    );
+    return data.task;
+  },
+
+  // Unified Background Task Center
+  listBackgroundTasks(): Promise<BackgroundTaskListResponse> {
+    return req('/api/tasks');
+  },
+  async getBackgroundTaskDetail(taskId: string, afterSeq?: number): Promise<BackgroundTaskDetail> {
+    const qs = afterSeq ? `?afterSeq=${encodeURIComponent(String(afterSeq))}` : '';
+    const data = await req<{ task: BackgroundTaskDetail }>(
+      `/api/tasks/${encodeURIComponent(taskId)}${qs}`
+    );
+    return data.task;
+  },
+  async cancelBackgroundTask(taskId: string): Promise<BackgroundTaskSummary> {
+    const data = await req<{ task: BackgroundTaskSummary }>(
+      `/api/tasks/${encodeURIComponent(taskId)}/cancel`,
+      { method: 'POST', body: '{}' }
+    );
+    return data.task;
+  },
+  async retryBackgroundTask(taskId: string): Promise<BackgroundTaskSummary> {
+    const data = await req<{ task: BackgroundTaskSummary }>(
+      `/api/tasks/${encodeURIComponent(taskId)}/retry`,
+      { method: 'POST', body: '{}' }
+    );
+    return data.task;
+  },
+  clearFinishedBackgroundTasks(): Promise<{ removedCount: number; removedIds: string[] }> {
+    return req('/api/tasks/finished', { method: 'DELETE' });
   },
   async syncQaFeishuChatsNow(): Promise<QaCurationRunResult> {
     const data = await req<{ result: QaCurationRunResult }>('/api/knowledge/qa/sync-chats', {

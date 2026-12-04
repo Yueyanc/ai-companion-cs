@@ -25,6 +25,8 @@ import { cn } from '../../lib/utils';
 import { CommandPalette } from './CommandPalette';
 import { FeishuTopBarAuth } from './FeishuTopBarAuth';
 import { SidebarVersionBadge } from './SidebarVersionBadge';
+import { TaskCenterProvider } from './TaskCenterContext';
+import { TopBarTaskCenter } from './TopBarTaskCenter';
 
 interface AppShellProps {
   authRequired: boolean;
@@ -167,6 +169,7 @@ export function AppShell({
   }
 
   return (
+    <TaskCenterProvider enabled={isAdmin}>
     <div className="flex h-screen flex-col overflow-hidden bg-[var(--surface-canvas)] lg:flex-row">
       {/* Warm Notion / Feishu Left Workspace Sidebar */}
       <aside
@@ -286,6 +289,7 @@ export function AppShell({
           </div>
 
           <div className="flex shrink-0 items-center gap-2">
+            {isAdmin ? <TopBarTaskCenter /> : null}
             {isAdmin ? <FeishuTopBarAuth /> : null}
 
             <button
@@ -358,5 +362,6 @@ export function AppShell({
 
       <CommandPalette open={cmdOpen} onOpenChange={setCmdOpen} role={role} />
     </div>
+    </TaskCenterProvider>
   );
 }

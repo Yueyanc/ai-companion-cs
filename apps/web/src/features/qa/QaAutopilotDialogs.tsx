@@ -44,6 +44,7 @@ import {
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { toast } from 'sonner';
 import { companionApi } from '../../api/client';
+import { useTaskCenter } from '../../components/layout/TaskCenterContext';
 import { Button } from '../../components/ui/button';
 import {
   Dialog,
@@ -189,7 +190,7 @@ export function ToggleSwitch({
 
 const MAX_INGEST_DOC_BYTES = 30 * 1024 * 1024; // 30 MB
 const MAX_INGEST_IMAGE_BYTES = 20 * 1024 * 1024; // 20 MB
-const MAX_INGEST_IMAGES = 16;
+const MAX_INGEST_IMAGES = 60;
 
 function isImageFileLike(file: File): boolean {
   if (file.type.startsWith('image/')) return true;
@@ -217,6 +218,7 @@ export function TranscriptIngestDialog({
   const [result, setResult] = useState<QaCurationRunResult | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
+  const { openTaskCenter } = useTaskCenter();
 
   function mergeAttachments(incoming: MessageAttachment[]) {
     if (incoming.length === 0) return;
@@ -312,19 +314,21 @@ export function TranscriptIngestDialog({
     setIngesting(true);
     setResult(null);
     try {
-      const res = await companionApi.ingestQaTranscript({
+      const task = await companionApi.startQaTranscriptIngestAsync({
         transcript: transcript.trim(),
         attachments,
         sourceLabel: sourceLabel.trim() || '聊天记录投喂',
         scopeTag: scopeTag.trim() || '通用'
       });
-      setResult(res);
       setTranscript('');
       setAttachments([]);
-      await onDone();
-      toast.success(res.summary);
+      setSourceLabel('');
+      onOpenChange(false);
+      openTaskCenter(task.id);
+      toast.info(`已转入后台任务「${task.title}」，可在右上角任务中心实时查看进度与 Debug 日志`);
+      void onDone();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'AI 消化失败');
+      toast.error(err instanceof Error ? err.message : '启动后台消化任务失败');
     } finally {
       setIngesting(false);
     }
@@ -490,28 +494,33 @@ export function TranscriptIngestDialog({
           ) : null}
         </div>
 
-        <DialogFooter className="mt-4">
-          <Button variant="secondary" size="sm" onClick={() => onOpenChange(false)}>
-            关闭
-          </Button>
-          <Button
-            variant="primary"
-            size="sm"
-            disabled={!canSubmit}
-            onClick={() => void handleRun()}
-          >
-            {ingesting ? (
-              <>
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                {attachments.length > 0 ? 'AI 识图消化中…' : 'AI 消化中…'}
-              </>
-            ) : (
-              <>
-                <Wand2 className="h-3.5 w-3.5" />
-                交给 AI 消化
-              </>
-            )}
-          </Button>
+        <DialogFooter className="mt-4 items-center justify-between gap-2 sm:justify-between">
+          <span className="text-[10.5px] text-[var(--text-muted)]">
+            提交后将在右上角「任务中心」后台运行，可实时查看识图、分批进度与 Debug 日志
+          </span>
+          <div className="flex shrink-0 items-center gap-2">
+            <Button variant="secondary" size="sm" onClick={() => onOpenChange(false)}>
+              关闭
+            </Button>
+            <Button
+              variant="primary"
+              size="sm"
+              disabled={!canSubmit}
+              onClick={() => void handleRun()}
+            >
+              {ingesting ? (
+                <>
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  创建任务中…
+                </>
+              ) : (
+                <>
+                  <Wand2 className="h-3.5 w-3.5" />
+                  交给 AI 后台消化
+                </>
+              )}
+            </Button>
+          </div>
         </DialogFooter>
       </DialogContent>
     </Dialog>

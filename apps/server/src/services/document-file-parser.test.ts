@@ -78,7 +78,7 @@ function createTestConfig(opsDataDir: string): ServerConfig {
     adminUsername: 'admin',
     adminPassword: '',
     sessionSecret: 'test-secret',
-    databaseUrl: 'pglite://:memory:',
+    databaseUrl: ':memory:',
     embeddingDimensions: 16,
     llm: { baseUrl: 'https://api.deepseek.com/v1', apiKey: '', model: 'deepseek-chat' },
     embedding: { baseUrl: '', apiKey: '', model: 'test-emb', dimensions: 16 },
@@ -199,6 +199,72 @@ describe('document-file-parser (rich image-bearing documents & multimodal Q&A in
     const idxTable = parsed.markdown.indexOf('| PineDrama | T+3 |');
     expect(idxHeading).toBeLessThan(idxImg);
     expect(idxImg).toBeLessThan(idxTable);
+  });
+
+  it('cleans up 1x1 banner tables, empty image-grid layout tables, and AlternateContent duplicates in .docx', async () => {
+    const dir = await makeTempDir();
+    const mediaStore = new MediaStore(dir);
+
+    const documentXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+            xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+            xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+            xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+            xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"
+            xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+            xmlns:v="urn:schemas-microsoft-com:vml">
+  <w:body>
+    <w:tbl>
+      <w:tr><w:tc><w:p><w:r><w:t>六、网盘项目专项FAQ</w:t></w:r></w:p></w:tc></w:tr>
+    </w:tbl>
+    <w:p><w:r><w:t>A：格式按下方示例图，不要提取码</w:t></w:r></w:p>
+    <w:tbl>
+      <w:tr>
+        <w:tc>
+          <w:p>
+            <mc:AlternateContent>
+              <mc:Choice>
+                <w:r><w:drawing><wp:inline><wp:docPr id="1" descr="示例图1"/><a:graphic><a:graphicData><pic:pic><pic:blipFill><a:blip r:embed="rIdImg1"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>
+              </mc:Choice>
+              <mc:Fallback>
+                <w:r><w:pict><v:shape><v:imagedata r:id="rIdImg1"/></v:shape></w:pict></w:r>
+              </mc:Fallback>
+            </mc:AlternateContent>
+          </w:p>
+        </w:tc>
+        <w:tc>
+          <w:p><w:r><w:drawing><wp:inline><wp:docPr id="2" descr="示例图2"/><a:graphic><a:graphicData><pic:pic><pic:blipFill><a:blip r:embed="rIdImg2"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>
+        </w:tc>
+      </w:tr>
+    </w:tbl>
+  </w:body>
+</w:document>`;
+
+    const relsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdImg1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/example1.png"/>
+  <Relationship Id="rIdImg2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/example2.png"/>
+</Relationships>`;
+
+    const docxBuf = buildTestZip([
+      { name: 'word/document.xml', data: Buffer.from(documentXml, 'utf8') },
+      { name: 'word/_rels/document.xml.rels', data: Buffer.from(relsXml, 'utf8') },
+      { name: 'word/media/example1.png', data: TINY_PNG },
+      { name: 'word/media/example2.png', data: Buffer.concat([TINY_PNG, Buffer.from('2')]) }
+    ]);
+
+    const parsed = await parseUploadedDocumentFile({
+      buffer: docxBuf,
+      filename: '网盘FAQ.docx',
+      mediaStore
+    });
+
+    expect(parsed.imageCount).toBe(2);
+    expect(parsed.markdown).toContain('六、网盘项目专项FAQ');
+    expect(parsed.markdown).not.toContain('| --- |');
+    expect(parsed.markdown).not.toContain('|  |  |');
+    expect(parsed.markdown.match(/!\[示例图1\]/g)).toHaveLength(1);
+    expect(parsed.markdown.match(/!\[示例图2\]/g)).toHaveLength(1);
   });
 
   it('extracts Markdown + local images from .zip bundles and inline base64 images from Markdown/HTML', async () => {

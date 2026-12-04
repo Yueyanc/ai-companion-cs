@@ -330,7 +330,7 @@ export type QaCurationEvent = z.infer<typeof QaCurationEventSchema>;
 export const IngestQaTranscriptInputSchema = z
   .object({
     transcript: z.string().trim().max(150_000, '单次投喂文本最多 15 万字').default(''),
-    attachments: z.array(MessageAttachmentSchema).max(20).optional().default([]),
+    attachments: z.array(MessageAttachmentSchema).max(60).optional().default([]),
     sourceLabel: z.string().trim().max(120).optional(),
     scopeTag: z.string().trim().max(64).optional()
   })

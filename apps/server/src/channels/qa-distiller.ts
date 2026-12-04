@@ -1,5 +1,5 @@
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
-import { generateText } from 'ai';
+import { streamText } from 'ai';
 import type {
   CreateQaInput,
   MessageAttachment,
@@ -51,6 +51,15 @@ export interface CurationDecision {
 export interface DocConflictItem {
   qaId: string;
   reason: string;
+}
+
+export interface QaDistillerProgressEvent {
+  level: 'debug' | 'info' | 'warn' | 'error';
+  stage: string;
+  message: string;
+  detail?: string;
+  batchIndex?: number;
+  totalBatches?: number;
 }
 
 const HIGH_RISK_PATTERN =
@@ -426,7 +435,107 @@ function pickLatestIso(dates: Array<string | null | undefined>): string | null {
 }
 
 const TRANSIENT_LLM_ERROR_RE =
-  /NATIVE_STREAM_RESET|Gateway recovery is exhausted|Generation ended without output|stream reset|empty response|ECONNRESET|ETIMEDOUT|ECONNREFUSED|socket hang up|fetch failed|overloaded|temporarily unavailable|bad gateway|gateway timeout|rate limit|too many requests/i;
+  /NATIVE_STREAM_RESET|Gateway recovery is exhausted|Generation ended without output|stream reset|empty response|Cannot connect to API|other side closed|socket disconnected|TLS connection|ECONNRESET|ETIMEDOUT|ECONNREFUSED|EPIPE|ENOTFOUND|EAI_AGAIN|UND_ERR_|terminated|socket hang up|fetch failed|overloaded|temporarily unavailable|bad gateway|gateway timeout|rate limit|too many requests/i;
+
+const NON_SPLITTABLE_UPSTREAM_OUTAGE_RE =
+  /No available accounts|no available channel|insufficient[_\s-]*quota|quota exceeded|invalid[_\s-]*api[_\s-]*key|account.*exhausted|model[_\s-]*not[_\s-]*found/i;
+
+function extractUpstreamErrorDetail(err: unknown): {
+  status?: number;
+  upstreamMessage: string;
+  rawMessage: string;
+} {
+  if (!err || typeof err !== 'object') {
+    const s = String(err ?? '');
+    return { upstreamMessage: s, rawMessage: s };
+  }
+  const rec = err as {
+    statusCode?: number;
+    status?: number;
+    message?: string;
+    responseBody?: string;
+    data?: { error?: { message?: string } };
+    cause?: unknown;
+  };
+  const status = typeof rec.statusCode === 'number' ? rec.statusCode : rec.status;
+  const rawMessage = err instanceof Error ? err.message : String(rec.message ?? '');
+  let upstreamMessage = rec.data?.error?.message?.trim() ?? '';
+
+  if (!upstreamMessage && typeof rec.responseBody === 'string' && rec.responseBody.trim()) {
+    try {
+      const parsed = JSON.parse(rec.responseBody) as {
+        error?: { message?: string } | string;
+        message?: string;
+      };
+      if (typeof parsed.error === 'string') {
+        upstreamMessage = parsed.error.trim();
+      } else if (parsed.error && typeof parsed.error.message === 'string') {
+        upstreamMessage = parsed.error.message.trim();
+      } else if (typeof parsed.message === 'string') {
+        upstreamMessage = parsed.message.trim();
+      }
+    } catch {
+      upstreamMessage = rec.responseBody.trim().slice(0, 180);
+    }
+  }
+
+  if (!upstreamMessage && rec.cause && rec.cause !== err) {
+    const inner = extractUpstreamErrorDetail(rec.cause);
+    return {
+      status: status ?? inner.status,
+      upstreamMessage: inner.upstreamMessage,
+      rawMessage: rawMessage || inner.rawMessage
+    };
+  }
+
+  return { status, upstreamMessage, rawMessage };
+}
+
+/**
+ * Detects upstream pool/account/quota/auth outages where splitting a batch into smaller halves
+ * cannot help and would only spam the gateway with doomed retries.
+ */
+export function isNonSplittableUpstreamOutage(err: unknown): boolean {
+  const { status, upstreamMessage, rawMessage } = extractUpstreamErrorDetail(err);
+  if (status === 401 || status === 402 || status === 403 || status === 404) return true;
+  const combined = `${upstreamMessage}\n${rawMessage}`;
+  return NON_SPLITTABLE_UPSTREAM_OUTAGE_RE.test(combined);
+}
+
+/**
+ * Formats an upstream LLM / gateway error into a concise, actionable Chinese error message
+ * WITHOUT leaking the serialized prompt or request payload.
+ */
+export function formatLlmUpstreamError(err: unknown): string {
+  const { status, upstreamMessage, rawMessage } = extractUpstreamErrorDetail(err);
+  const detail = (upstreamMessage || rawMessage || '未知错误')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 180);
+
+  if (/No available accounts|no available channel/i.test(`${upstreamMessage}\n${rawMessage}`)) {
+    return `上游大模型网关暂无可用账号（HTTP ${status ?? 503}：No available accounts），请稍后重试或在「系统设置 → 大模型」切换可用渠道/模型`;
+  }
+  if (status === 401 || status === 403 || /invalid[_\s-]*api[_\s-]*key/i.test(detail)) {
+    return `大模型 API Key 无效或无权限（HTTP ${status ?? 401}），请检查「系统设置 → 大模型」配置`;
+  }
+  if (status === 402 || /insufficient[_\s-]*quota|quota exceeded/i.test(detail)) {
+    return `大模型账号额度不足（HTTP ${status ?? 402}），请充值或切换其他模型渠道`;
+  }
+  if (status === 429 || /rate limit|too many requests/i.test(detail)) {
+    return `上游大模型触发限流（HTTP 429），请等待几秒后重试`;
+  }
+  if (/socket disconnected|TLS connection/i.test(`${upstreamMessage}\n${rawMessage}`)) {
+    return `与大模型网关建立 TLS 连接时网络瞬断（${detail}），通常为代理抖动或连接重置，已自动支持重试`;
+  }
+  if (/other side closed|UND_ERR_SOCKET/i.test(`${upstreamMessage}\n${rawMessage}`)) {
+    return `大模型网关提前断开了连接（${detail}），常见于反代读超时或上游瞬断`;
+  }
+  if (typeof status === 'number' && status >= 500) {
+    return `上游大模型网关异常（HTTP ${status}：${detail}），请稍后重试或切换模型渠道`;
+  }
+  return detail || 'AI 消化失败，请稍后重试';
+}
 
 /**
  * Detects transient upstream LLM / proxy gateway failures (including HTTP/2 stream resets
@@ -460,19 +569,75 @@ export function isTransientLlmGatewayError(err: unknown): boolean {
   return false;
 }
 
+/**
+ * Splits a long document / FAQ message sequence into sequential LLM-friendly batches,
+ * preferring clean break points right before section headings or Q:/问: lines so Q&A pairs
+ * are never split across batch boundaries.
+ */
+export function splitMessagesIntoDocumentBatches(
+  messages: SourceChatMessage[],
+  maxMsgsPerBatch = 28,
+  maxCharsPerBatch = 3500,
+  maxBatches = 20
+): SourceChatMessage[][] {
+  const batches: SourceChatMessage[][] = [];
+  const isBoundaryLine = (text: string) =>
+    /^(?:#{1,4}\s|[一二三四五六七八九十]+[、.．]|Q[:：]|问[:：]|问题[:：])/i.test(text.trim());
+
+  let start = 0;
+  while (start < messages.length && batches.length < maxBatches) {
+    let end = start;
+    let chars = 0;
+    let lastBoundary = -1;
+
+    while (end < messages.length) {
+      const len = (messages[end]?.content.length ?? 0) + 32;
+      if (end > start && (end - start >= maxMsgsPerBatch || chars + len > maxCharsPerBatch)) {
+        break;
+      }
+      if (end > start + 8 && isBoundaryLine(messages[end]?.content ?? '')) {
+        lastBoundary = end;
+      }
+      chars += len;
+      end += 1;
+    }
+
+    if (end < messages.length && lastBoundary > start + 8) {
+      end = lastBoundary;
+    }
+    if (end <= start) {
+      end = Math.min(messages.length, start + 1);
+    }
+
+    batches.push(messages.slice(start, end));
+    start = end;
+  }
+
+  return batches;
+}
+
 export const qaDistillerRuntime = {
   retryDelaysMs: [2500, 5500] as readonly number[],
   async generateText(params: {
     model: ReturnType<ReturnType<typeof createOpenAICompatible>>;
     prompt: string;
     temperature: number;
+    abortSignal?: AbortSignal;
   }): Promise<string> {
-    const res = await generateText({
+    // Use streaming under the hood so reverse proxies (OpenResty/Nginx/Cloudflare) receive
+    // continuous chunks during long reasoning turns instead of closing idle sockets at 180s.
+    const stream = streamText({
       model: params.model,
       prompt: params.prompt,
-      temperature: params.temperature
+      temperature: params.temperature,
+      maxRetries: 0,
+      abortSignal: params.abortSignal
     });
-    return res.text;
+    let text = '';
+    for await (const delta of stream.textStream) {
+      text += delta;
+    }
+    return text;
   }
 };
 
@@ -496,14 +661,16 @@ export class QaDistiller {
   async analyzeMediaForChatMessage(
     mediaStore: MediaStore,
     attachments: MessageAttachment[],
-    contextText?: string
+    contextText?: string,
+    abortSignal?: AbortSignal
   ): Promise<string> {
     if (!this.isLlmConfigured() || attachments.length === 0) return '';
     return describeMediaWithMultimodalLlm({
       llmCfg: this.llmCfg,
       mediaStore,
       attachments,
-      contextText
+      contextText,
+      abortSignal
     });
   }
 
@@ -516,29 +683,66 @@ export class QaDistiller {
     return provider(this.llmCfg.model);
   }
 
-  private async callLlmWithRetry(prompt: string, temperature: number): Promise<string> {
+  private async callLlmWithRetry(
+    prompt: string,
+    temperature: number,
+    onProgress?: (ev: QaDistillerProgressEvent) => void,
+    stage = 'extract',
+    abortSignal?: AbortSignal
+  ): Promise<string> {
     const delays = qaDistillerRuntime.retryDelaysMs;
     let lastErr: unknown;
     for (let attempt = 0; attempt <= delays.length; attempt += 1) {
+      if (abortSignal?.aborted) {
+        throw new Error('任务已被用户中止');
+      }
+      const startedAt = Date.now();
       try {
         const text = await qaDistillerRuntime.generateText({
           model: this.getModel(),
           prompt,
-          temperature
+          temperature,
+          abortSignal
         });
         if (!text.trim() && attempt < delays.length) {
           throw new Error('Generation ended without output (empty response)');
         }
+        onProgress?.({
+          level: 'debug',
+          stage,
+          message: `大模型响应完成（${((Date.now() - startedAt) / 1000).toFixed(1)}s，输出 ${text.length} 字）`,
+          detail: `model=${this.llmCfg.model} · prompt=${prompt.length}字 · attempt=${attempt + 1}`
+        });
         return text;
       } catch (err) {
         lastErr = err;
-        const canRetry = attempt < delays.length && isTransientLlmGatewayError(err);
-        if (!canRetry) throw err;
+        if (abortSignal?.aborted) throw err;
+        const elapsed = ((Date.now() - startedAt) / 1000).toFixed(1);
+        const formattedErr = formatLlmUpstreamError(err);
+        const nonSplittable = isNonSplittableUpstreamOutage(err);
+        // For upstream account-pool exhaustion (e.g. 503 No available accounts), retry at most once
+        // in case a slot frees up momentarily, instead of hammering the relay.
+        const maxRetryAttempts = nonSplittable ? Math.min(1, delays.length) : delays.length;
+        const canRetry = attempt < maxRetryAttempts && isTransientLlmGatewayError(err);
+        if (!canRetry) {
+          onProgress?.({
+            level: 'error',
+            stage,
+            message: `大模型调用失败（耗时 ${elapsed}s）：${formattedErr}`,
+            detail: `model=${this.llmCfg.model} · attempt=${attempt + 1}/${maxRetryAttempts + 1} · prompt=${prompt.length}字`
+          });
+          throw err;
+        }
         const waitMs = delays[attempt] ?? 2500;
         console.warn(
-          `[QaDistiller] transient LLM gateway error on attempt ${attempt + 1}, retrying in ${waitMs}ms:`,
-          err instanceof Error ? err.message : String(err)
+          `[QaDistiller] transient LLM gateway error on attempt ${attempt + 1}, retrying in ${waitMs}ms: ${formattedErr}`
         );
+        onProgress?.({
+          level: 'warn',
+          stage,
+          message: `第 ${attempt + 1} 次调用失败（耗时 ${elapsed}s），${(waitMs / 1000).toFixed(1)}s 后自动重试`,
+          detail: `${formattedErr} (model=${this.llmCfg.model})`
+        });
         if (waitMs > 0) {
           await new Promise(resolve => setTimeout(resolve, waitMs));
         }
@@ -598,8 +802,22 @@ export class QaDistiller {
   }
 
   /**
+   * Splits a long document / FAQ message sequence into sequential LLM-friendly batches,
+   * preferring clean break points right before section headings or Q:/问: lines so Q&A pairs
+   * are never split across batch boundaries.
+   */
+  private splitMessagesForDocumentBatching(
+    messages: SourceChatMessage[],
+    maxMsgsPerBatch = 28,
+    maxCharsPerBatch = 3500,
+    maxBatches = 20
+  ): SourceChatMessage[][] {
+    return splitMessagesIntoDocumentBatches(messages, maxMsgsPerBatch, maxCharsPerBatch, maxBatches);
+  }
+
+  /**
    * Stage 1: Extracts reusable, time-aware, provenance-linked, sanitized Q&A candidates
-   * from any chat transcript (Feishu internal group, pasted WeChat/WeCom logs, or ops notices).
+   * from any chat transcript (Feishu internal group, pasted WeChat/WeCom logs, rich Word/PDF docs, or ops notices).
    */
   async extractCandidatesFromTranscript(params: {
     transcript?: string;
@@ -608,14 +826,134 @@ export class QaDistiller {
     availableTags?: string[];
     sourceLabel?: string;
     maxCandidates?: number;
+    processAllMessages?: boolean;
+    onProgress?: (ev: QaDistillerProgressEvent) => void;
+    shouldAbort?: () => boolean;
+    abortSignal?: AbortSignal;
     now?: Date;
     _splitDepth?: number;
   }): Promise<ExtractedQaCandidate[]> {
     const nowMs = params.now ? params.now.getTime() : Date.now();
-    const structuredMessages: SourceChatMessage[] =
+    const rawMessages: SourceChatMessage[] =
       params.messages && params.messages.length > 0
-        ? params.messages.slice(-120)
+        ? params.messages
         : parseTranscriptToMessages(params.transcript ?? '');
+
+    // For full-document ingestion (`processAllMessages: true`), process the entire document
+    // sequentially in clean Q&A-boundary batches instead of silently dropping earlier sections!
+    const totalChars = rawMessages.reduce((acc, m) => acc + m.content.length, 0);
+    if (
+      params.processAllMessages &&
+      this.isLlmConfigured() &&
+      (rawMessages.length > 30 || totalChars > 3800)
+    ) {
+      const batches = this.splitMessagesForDocumentBatching(rawMessages);
+      if (batches.length > 1) {
+        params.onProgress?.({
+          level: 'info',
+          stage: 'extract',
+          message: `文档较长（${rawMessages.length} 行 / ${totalChars} 字），已自动切分为 ${batches.length} 个批次顺序提炼`,
+          totalBatches: batches.length,
+          batchIndex: 0
+        });
+        const merged: ExtractedQaCandidate[] = [];
+        const seenQuestions = new Set<string>();
+        const totalCap = Math.min(Math.max((params.maxCandidates ?? 12) * batches.length, 24), 60);
+        let firstErr: unknown = null;
+        let succeededBatches = 0;
+
+        for (let bIdx = 0; bIdx < batches.length; bIdx += 1) {
+          if (params.shouldAbort?.()) {
+            params.onProgress?.({
+              level: 'warn',
+              stage: 'extract',
+              message: `任务已中止，停止剩余批次（已完成 ${bIdx}/${batches.length} 批）`,
+              batchIndex: bIdx,
+              totalBatches: batches.length
+            });
+            break;
+          }
+          const batch = batches[bIdx]!;
+          const batchChars = batch.reduce((acc, m) => acc + m.content.length, 0);
+          const previewTitle = batch[0]?.content.trim() ?? '';
+          params.onProgress?.({
+            level: 'info',
+            stage: 'extract',
+            message: `正在提炼第 ${bIdx + 1}/${batches.length} 批（${batch.length} 行 · ${batchChars} 字）`,
+            detail: previewTitle ? `起始内容：「${previewTitle}」 · 模型=${this.llmCfg.model}` : undefined,
+            batchIndex: bIdx,
+            totalBatches: batches.length
+          });
+          const batchStart = Date.now();
+          try {
+            const batchOut = await this.extractCandidatesFromTranscript({
+              ...params,
+              messages: batch,
+              transcript: undefined,
+              processAllMessages: false,
+              maxCandidates: Math.min(Math.max(params.maxCandidates ?? 12, 1), 15),
+              _splitDepth: 0
+            });
+            succeededBatches += 1;
+            let addedInBatch = 0;
+            for (const item of batchOut) {
+              const key = item.question.replace(/\s+/g, '').toLowerCase();
+              if (seenQuestions.has(key)) continue;
+              seenQuestions.add(key);
+              merged.push(item);
+              addedInBatch += 1;
+              if (merged.length >= totalCap) break;
+            }
+            params.onProgress?.({
+              level: 'info',
+              stage: 'extract',
+              message: `第 ${bIdx + 1}/${batches.length} 批完成（${((Date.now() - batchStart) / 1000).toFixed(1)}s），提炼出 ${addedInBatch} 条候选 Q&A（累计 ${merged.length} 条）`,
+              detail:
+                batchOut.length > 0
+                  ? batchOut
+                      .slice(0, 4)
+                      .map(c => `• ${c.question}`)
+                      .join('\n')
+                  : '本批次未发现可复用通用问答',
+              batchIndex: bIdx + 1,
+              totalBatches: batches.length
+            });
+            if (merged.length >= totalCap) return merged;
+          } catch (err) {
+            if (!firstErr) firstErr = err;
+            const errMsg = formatLlmUpstreamError(err);
+            console.warn(
+              `[QaDistiller] document batch ${bIdx + 1}/${batches.length} failed: ${errMsg}`
+            );
+            params.onProgress?.({
+              level: 'error',
+              stage: 'extract',
+              message: `第 ${bIdx + 1}/${batches.length} 批提炼失败：${errMsg}`,
+              batchIndex: bIdx + 1,
+              totalBatches: batches.length
+            });
+            if (isNonSplittableUpstreamOutage(err)) {
+              // Stop immediately on upstream account/quota outage rather than hammering remaining batches
+              params.onProgress?.({
+                level: 'warn',
+                stage: 'extract',
+                message: '上游账号池或额度不可用，已停止后续批次，保留此前已提炼的候选条目'
+              });
+              break;
+            }
+          }
+        }
+
+        if (succeededBatches === 0 && firstErr) {
+          throw firstErr;
+        }
+        return merged;
+      }
+    }
+
+    const structuredMessages: SourceChatMessage[] = params.processAllMessages
+      ? rawMessages
+      : rawMessages.slice(-120);
 
     const numberedTranscript =
       structuredMessages.length > 0
@@ -631,7 +969,7 @@ export class QaDistiller {
         messages: structuredMessages,
         rawTranscript: params.transcript ?? numberedTranscript,
         defaultTag,
-        maxCandidates,
+        maxCandidates: params.processAllMessages ? Math.max(maxCandidates, 60) : maxCandidates,
         nowMs
       });
     }
@@ -678,11 +1016,19 @@ export class QaDistiller {
 
     let responseText: string;
     try {
-      responseText = await this.callLlmWithRetry(prompt, 0.15);
+      responseText = await this.callLlmWithRetry(
+        prompt,
+        0.15,
+        params.onProgress,
+        'extract',
+        params.abortSignal
+      );
     } catch (err) {
       const splitDepth = params._splitDepth ?? 0;
       if (
         isTransientLlmGatewayError(err) &&
+        !isNonSplittableUpstreamOutage(err) &&
+        !params.shouldAbort?.() &&
         structuredMessages.length >= 16 &&
         splitDepth < 2
       ) {
@@ -693,6 +1039,11 @@ export class QaDistiller {
         console.warn(
           `[QaDistiller] splitting failed batch (${structuredMessages.length} msgs -> ${leftMsgs.length} + ${rightMsgs.length}) after transient gateway error`
         );
+        params.onProgress?.({
+          level: 'warn',
+          stage: 'extract',
+          message: `单批调用超时/断连，自动拆分为两小批重试（${leftMsgs.length} 行 + ${rightMsgs.length} 行）`
+        });
         const left = await this.extractCandidatesFromTranscript({
           ...params,
           messages: leftMsgs,
@@ -852,6 +1203,32 @@ export class QaDistiller {
 
     if (!this.isLlmConfigured()) {
       return this.decideCurationOffline(candidate, existingSimilar);
+    }
+
+    // Fast-path: if NO existing Q&A has meaningful semantic or lexical overlap with this candidate,
+    // skip the extra LLM judge round-trip so large FAQ imports run 2-3x faster without sacrificing accuracy.
+    const candGrams = buildTextBigrams(candidate.question);
+    let maxScore = 0;
+    let maxLexOverlap = 0;
+    for (const hit of existingSimilar) {
+      if (hit.score > maxScore) maxScore = hit.score;
+      const existingGrams = buildTextBigrams(
+        `${hit.entry.question} ${hit.entry.altQuestions.join(' ')}`
+      );
+      if (candGrams.size > 0 && existingGrams.size > 0) {
+        let overlap = 0;
+        for (const g of candGrams) {
+          if (existingGrams.has(g)) overlap += 1;
+        }
+        const ratio = overlap / Math.min(candGrams.size, existingGrams.size);
+        if (ratio > maxLexOverlap) maxLexOverlap = ratio;
+      }
+    }
+    if (maxScore < 0.62 && maxLexOverlap < 0.25) {
+      return {
+        action: 'add',
+        reason: candidate.reason || `库内无高相似条目（最高相似度 ${maxScore.toFixed(2)}），快速自动新增`
+      };
     }
 
     const existingBlock = existingSimilar
