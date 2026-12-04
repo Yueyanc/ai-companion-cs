@@ -12,7 +12,9 @@ import {
   Check,
   Edit3,
   FilePlus2,
+  FileUp,
   FolderPlus,
+  ImagePlus,
   Loader2,
   Plus,
   RefreshCw,
@@ -21,7 +23,7 @@ import {
   Trash2,
   X
 } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { companionApi } from '../../api/client';
 import { Button } from '../../components/ui/button';
@@ -362,6 +364,22 @@ export function TagManagerModal({
 
 /* ==================== 3. CREATE MARKDOWN DOC MODAL ==================== */
 
+function extractEmbeddedLocalMediaUrls(markdown: string): Array<{ url: string; alt: string; isVideo: boolean }> {
+  const out: Array<{ url: string; alt: string; isVideo: boolean }> = [];
+  const seen = new Set<string>();
+  const re = /!\[([^\]]*)\]\((<[^>]+>|\/api\/media\/[^)\s]+)\)/g;
+  for (const m of markdown.matchAll(re)) {
+    const alt = (m[1] ?? '').trim() || '文档图片';
+    const raw = (m[2] ?? '').replace(/^<|>$/g, '').trim();
+    const isVideo = /#video$/i.test(raw);
+    const url = raw.replace(/#.*$/, '');
+    if (!url || seen.has(url)) continue;
+    seen.add(url);
+    out.push({ url, alt, isVideo });
+  }
+  return out;
+}
+
 export function CreateDocModal({
   open,
   defaultFolderId,
@@ -386,7 +404,13 @@ export function CreateDocModal({
   const [selectedTags, setSelectedTags] = useState<string[]>(['通用']);
   const [customTag, setCustomTag] = useState('');
   const [contentMarkdown, setContentMarkdown] = useState('');
+  const [importingFile, setImportingFile] = useState(false);
+  const [uploadingMedia, setUploadingMedia] = useState(false);
+  const [dragOver, setDragOver] = useState(false);
   const [saving, setSaving] = useState(false);
+  const docFileInputRef = useRef<HTMLInputElement>(null);
+  const mediaInputRef = useRef<HTMLInputElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => {
     if (open) {
@@ -395,8 +419,14 @@ export function CreateDocModal({
       setSelectedTags(['通用']);
       setCustomTag('');
       setContentMarkdown('');
+      setDragOver(false);
     }
   }, [open, defaultFolderId]);
+
+  const embeddedMedia = useMemo(
+    () => extractEmbeddedLocalMediaUrls(contentMarkdown),
+    [contentMarkdown]
+  );
 
   function toggleTag(name: string) {
     setSelectedTags(prev =>
@@ -409,6 +439,108 @@ export function CreateDocModal({
     if (!clean) return;
     if (!selectedTags.includes(clean)) setSelectedTags(prev => [...prev, clean]);
     setCustomTag('');
+  }
+
+  function insertAtCursor(snippet: string) {
+    const el = textareaRef.current;
+    if (!el) {
+      setContentMarkdown(prev => (prev.trim() ? `${prev.trim()}\n\n${snippet}` : snippet));
+      return;
+    }
+    const start = el.selectionStart ?? contentMarkdown.length;
+    const end = el.selectionEnd ?? contentMarkdown.length;
+    const before = contentMarkdown.slice(0, start);
+    const after = contentMarkdown.slice(end);
+    const prefix = before && !before.endsWith('\n') ? '\n\n' : '';
+    const suffix = after && !after.startsWith('\n') ? '\n\n' : '';
+    setContentMarkdown(`${before}${prefix}${snippet}${suffix}${after}`);
+  }
+
+  async function handleImportDocumentFiles(files: FileList | File[] | null | undefined) {
+    if (!files || files.length === 0) return;
+    const list = Array.from(files);
+    const first = list[0];
+    if (!first) return;
+
+    // If all dropped files are images/videos, insert them inline as media
+    const allMedia = list.every(
+      f =>
+        f.type.startsWith('image/') ||
+        f.type.startsWith('video/') ||
+        /\.(?:png|jpe?g|webp|gif|bmp|mp4|mov|webm)$/i.test(f.name)
+    );
+    if (allMedia) {
+      await handleInsertMediaFiles(list);
+      return;
+    }
+
+    if (first.size > 50 * 1024 * 1024) {
+      toast.error('单个文档请控制在 50MB 以内');
+      return;
+    }
+
+    setImportingFile(true);
+    try {
+      const parsed = await companionApi.parseKnowledgeFile(first);
+      if (!title.trim() && parsed.title) setTitle(parsed.title);
+      if (parsed.markdown.trim()) {
+        setContentMarkdown(prev =>
+          prev.trim() ? `${prev.trim()}\n\n${parsed.markdown.trim()}` : parsed.markdown.trim()
+        );
+      }
+      if (parsed.warnings.length > 0) {
+        toast.warning(parsed.warnings[0]);
+      }
+      const imgHint = parsed.imageCount > 0 ? `，提取 ${parsed.imageCount} 张配图` : '';
+      toast.success(`已导入「${first.name}」${imgHint}`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '导入文档失败');
+    } finally {
+      setImportingFile(false);
+    }
+  }
+
+  async function handleInsertMediaFiles(files: FileList | File[] | null | undefined) {
+    if (!files || files.length === 0) return;
+    setUploadingMedia(true);
+    try {
+      const snippets: string[] = [];
+      for (const file of Array.from(files)) {
+        const isVideo =
+          file.type.startsWith('video/') || /\.(?:mp4|mov|webm|m4v)$/i.test(file.name);
+        const att = await companionApi.uploadMediaFile(
+          file,
+          file.name || `doc_media_${Date.now()}.${isVideo ? 'mp4' : 'png'}`,
+          file.type || (isVideo ? 'video/mp4' : 'image/png')
+        );
+        const label = (att.filename || (isVideo ? '文档视频' : '文档图片')).replace(/[[\]()]/g, '');
+        snippets.push(`![${label}](${att.url}${isVideo ? '#video' : ''})`);
+      }
+      if (snippets.length > 0) {
+        insertAtCursor(snippets.join('\n\n'));
+        toast.success(`已插入 ${snippets.length} 个图片/视频素材`);
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '插入图片/视频失败');
+    } finally {
+      setUploadingMedia(false);
+    }
+  }
+
+  function handleBodyPaste(e: React.ClipboardEvent<HTMLTextAreaElement>) {
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    const imgs: File[] = [];
+    for (const item of Array.from(items)) {
+      if (item.kind === 'file' && item.type.startsWith('image/')) {
+        const f = item.getAsFile();
+        if (f) imgs.push(f);
+      }
+    }
+    if (imgs.length > 0) {
+      e.preventDefault();
+      void handleInsertMediaFiles(imgs);
+    }
   }
 
   async function handleSave() {
@@ -435,14 +567,52 @@ export function CreateDocModal({
 
   return (
     <Dialog open={open} onOpenChange={v => !v && onClose()}>
-      <DialogContent className="max-w-xl space-y-4">
+      <DialogContent
+        className={`max-w-2xl space-y-4 ${dragOver ? 'border-[var(--brand)] ring-2 ring-[var(--brand)]/20' : ''}`}
+        onDragOver={e => {
+          e.preventDefault();
+          setDragOver(true);
+        }}
+        onDragLeave={() => setDragOver(false)}
+        onDrop={e => {
+          e.preventDefault();
+          setDragOver(false);
+          void handleImportDocumentFiles(e.dataTransfer.files);
+        }}
+      >
         <DialogHeader>
-          <DialogTitle className="flex items-center gap-2">
-            <FilePlus2 className="h-4 w-4 text-emerald-500" />
-            新建 Markdown 文档
+          <DialogTitle className="flex items-center justify-between gap-2 pr-6">
+            <span className="flex items-center gap-2">
+              <FilePlus2 className="h-4 w-4 text-emerald-500" />
+              新建 / 导入文档（支持带图 Word / PDF）
+            </span>
+            <input
+              ref={docFileInputRef}
+              type="file"
+              accept=".docx,.pdf,.zip,.md,.markdown,.html,.htm,.txt"
+              className="hidden"
+              onChange={e => {
+                void handleImportDocumentFiles(e.target.files);
+                e.target.value = '';
+              }}
+            />
+            <Button
+              type="button"
+              variant="soft"
+              size="xs"
+              disabled={importingFile || saving}
+              onClick={() => docFileInputRef.current?.click()}
+            >
+              {importingFile ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <FileUp className="h-3.5 w-3.5" />
+              )}
+              {importingFile ? '解析带图文档中…' : '导入 Word / PDF / MD'}
+            </Button>
           </DialogTitle>
           <DialogDescription>
-            系统会自动按 Markdown 标题层级切片并写入 pgvector 混合索引
+            可直接拖入带图片的 Word (.docx)、PDF、含图压缩包 (.zip) 或 Markdown，自动提取内嵌图片并建立多模态向量索引
           </DialogDescription>
         </DialogHeader>
 
@@ -522,17 +692,72 @@ export function CreateDocModal({
             </div>
           </div>
 
-          <div>
-            <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
-              正文内容（Markdown）
-            </label>
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <label className="text-[11px] font-medium text-[var(--text-secondary)]">
+                正文内容（Markdown · 支持 Ctrl+V 直接粘贴截图）
+              </label>
+              <input
+                ref={mediaInputRef}
+                type="file"
+                multiple
+                accept="image/*,video/*"
+                className="hidden"
+                onChange={e => {
+                  void handleInsertMediaFiles(e.target.files);
+                  e.target.value = '';
+                }}
+              />
+              <button
+                type="button"
+                disabled={uploadingMedia || saving}
+                onClick={() => mediaInputRef.current?.click()}
+                className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--surface-card)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:border-[var(--brand)] hover:text-[var(--brand)] disabled:opacity-50"
+              >
+                {uploadingMedia ? (
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                ) : (
+                  <ImagePlus className="h-3 w-3 text-emerald-600" />
+                )}
+                插入图片 / 视频
+              </button>
+            </div>
             <textarea
+              ref={textareaRef}
               rows={7}
               value={contentMarkdown}
               onChange={e => setContentMarkdown(e.target.value)}
-              placeholder={'# 报备步骤\n1. 在绘唐/漫像工坊小程序选择目标项目...\n\n## 回填注意事项\n发完视频后务必及时回填作品链接，避免漏算人头。'}
-              className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--surface-canvas)] p-2.5 font-mono text-xs focus:border-[var(--brand)] focus:outline-none"
+              onPaste={handleBodyPaste}
+              placeholder={'# 报备步骤\n1. 在绘唐/漫像工坊小程序选择目标项目...\n（可直接拖入 .docx / .pdf 文档，或在编辑框内 Ctrl+V 粘贴操作截图）'}
+              className="w-full resize-y rounded-lg border border-[var(--border-strong)] bg-[var(--surface-canvas)] p-2.5 font-mono text-xs focus:border-[var(--brand)] focus:outline-none"
             />
+            {embeddedMedia.length > 0 ? (
+              <div className="flex items-center gap-2 overflow-x-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-canvas)] px-2.5 py-1.5">
+                <span className="shrink-0 text-[10.5px] text-[var(--text-secondary)]">
+                  已含 <b>{embeddedMedia.length}</b> 个素材：
+                </span>
+                {embeddedMedia.slice(0, 8).map(m => (
+                  <div
+                    key={m.url}
+                    className="h-10 w-10 shrink-0 overflow-hidden rounded border border-[var(--border-strong)] bg-[var(--surface-card)]"
+                    title={m.alt}
+                  >
+                    {m.isVideo ? (
+                      <div className="flex h-full w-full items-center justify-center bg-slate-900 text-[9px] text-white">
+                        视频
+                      </div>
+                    ) : (
+                      <img src={m.url} alt={m.alt} className="h-full w-full object-cover" />
+                    )}
+                  </div>
+                ))}
+                {embeddedMedia.length > 8 ? (
+                  <span className="shrink-0 text-[10.5px] text-[var(--text-muted)]">
+                    +{embeddedMedia.length - 8}
+                  </span>
+                ) : null}
+              </div>
+            ) : null}
           </div>
         </div>
 
@@ -542,7 +767,7 @@ export function CreateDocModal({
           </Button>
           <Button
             variant="emerald"
-            disabled={saving || !title.trim() || !contentMarkdown.trim()}
+            disabled={saving || importingFile || uploadingMedia || !title.trim() || !contentMarkdown.trim()}
             onClick={() => void handleSave()}
           >
             {saving ? '向量化入库中…' : '创建并建立索引'}

@@ -176,7 +176,7 @@ export async function createCompanionServer(
   registerSystemRoutes(app, { versionService });
   registerSettingsRoutes(app, { settingsManager, orchestrator });
   registerWeComKfRoutes(app, { wecomClient, orchestrator });
-  registerKnowledgeRoutes(app, { knowledgeRepo, embedder, orchestrator, feishuAuthManager });
+  registerKnowledgeRoutes(app, { knowledgeRepo, embedder, orchestrator, feishuAuthManager, mediaStore });
   registerMediaRoutes(app, { mediaStore, feishuClient });
   registerClientRoutes(app, { clientRepo, followupRepo, orchestrator });
   registerConversationRoutes(app, {

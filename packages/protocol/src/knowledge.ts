@@ -327,12 +327,38 @@ export const QaCurationEventSchema = z.object({
 });
 export type QaCurationEvent = z.infer<typeof QaCurationEventSchema>;
 
-export const IngestQaTranscriptInputSchema = z.object({
-  transcript: z.string().trim().min(4, '请粘贴需要 AI 消化的聊天记录或运营笔记').max(80_000),
-  sourceLabel: z.string().trim().max(120).optional(),
-  scopeTag: z.string().trim().max(64).optional()
-});
+export const IngestQaTranscriptInputSchema = z
+  .object({
+    transcript: z.string().trim().max(150_000, '单次投喂文本最多 15 万字').default(''),
+    attachments: z.array(MessageAttachmentSchema).max(20).optional().default([]),
+    sourceLabel: z.string().trim().max(120).optional(),
+    scopeTag: z.string().trim().max(64).optional()
+  })
+  .refine(data => data.transcript.length >= 4 || data.attachments.length > 0, {
+    message: '请粘贴聊天记录、导入文档，或上传/粘贴至少一张图片'
+  });
 export type IngestQaTranscriptInput = z.infer<typeof IngestQaTranscriptInputSchema>;
+
+export const ParsedDocumentFileFormatSchema = z.enum([
+  'docx',
+  'pdf',
+  'zip',
+  'markdown',
+  'html',
+  'text',
+  'image'
+]);
+export type ParsedDocumentFileFormat = z.infer<typeof ParsedDocumentFileFormatSchema>;
+
+export const ParsedDocumentFileResultSchema = z.object({
+  title: z.string(),
+  format: ParsedDocumentFileFormatSchema,
+  markdown: z.string(),
+  attachments: z.array(MessageAttachmentSchema).default([]),
+  imageCount: z.number().int().min(0).default(0),
+  warnings: z.array(z.string()).default([])
+});
+export type ParsedDocumentFileResult = z.infer<typeof ParsedDocumentFileResultSchema>;
 
 export const QaCurationRunResultSchema = z.object({
   added: z.number().int().min(0),

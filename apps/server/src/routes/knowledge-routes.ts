@@ -26,6 +26,11 @@ import type { KnowledgeRepository } from '@companion/db';
 import type { EmbeddingAndRerankClient } from '../ai/embedding-rerank.js';
 import type { FeishuAuthManager } from '../channels/feishu-auth-manager.js';
 import type { CompanionOrchestrator } from '../services/companion-orchestrator.js';
+import {
+  MAX_DOCUMENT_UPLOAD_BYTES,
+  parseUploadedDocumentFile
+} from '../services/document-file-parser.js';
+import type { MediaStore } from '../services/media-store.js';
 
 export function registerKnowledgeRoutes(
   app: FastifyInstance,
@@ -34,8 +39,18 @@ export function registerKnowledgeRoutes(
     embedder: EmbeddingAndRerankClient;
     orchestrator: CompanionOrchestrator;
     feishuAuthManager: FeishuAuthManager;
+    mediaStore: MediaStore;
   }
 ): void {
+  if (!app.hasContentTypeParser('application/octet-stream')) {
+    app.addContentTypeParser(
+      'application/octet-stream',
+      { parseAs: 'buffer', bodyLimit: MAX_DOCUMENT_UPLOAD_BYTES + 2 * 1024 * 1024 },
+      (_req, body, done) => {
+        done(null, body);
+      }
+    );
+  }
   // ==================== IN-WEB FEISHU QR AUTH & BULK DOC SYNC ====================
 
   app.get('/api/feishu/auth/status', async () => {
@@ -401,6 +416,44 @@ export function registerKnowledgeRoutes(
       query: q.q?.trim() || undefined
     });
     return { docs };
+  });
+
+  app.post('/api/knowledge/parse-file', async (request, reply) => {
+    try {
+      if (!Buffer.isBuffer(request.body) || request.body.length === 0) {
+        return reply.code(400).send({
+          error: 'VALIDATION_ERROR',
+          message: '请上传需要解析的文件（支持 Word .docx、PDF、含图压缩包 .zip、Markdown/HTML/TXT 或图片）'
+        });
+      }
+      const rawNameHeader = request.headers['x-filename'];
+      let filename = '导入文档';
+      if (typeof rawNameHeader === 'string' && rawNameHeader.trim()) {
+        try {
+          filename = decodeURIComponent(rawNameHeader.trim());
+        } catch {
+          filename = rawNameHeader.trim();
+        }
+      }
+      const rawMimeHeader = request.headers['x-mime-type'];
+      const contentType =
+        typeof rawMimeHeader === 'string' && rawMimeHeader.trim()
+          ? rawMimeHeader.trim()
+          : String(request.headers['content-type'] ?? '');
+
+      const parsed = await parseUploadedDocumentFile({
+        buffer: request.body,
+        filename,
+        contentType,
+        mediaStore: deps.mediaStore
+      });
+      return reply.code(200).send({ parsed });
+    } catch (err) {
+      return reply.code(400).send({
+        error: 'DOCUMENT_PARSE_FAILED',
+        message: err instanceof Error ? err.message : '解析文件失败'
+      });
+    }
   });
 
   app.post('/api/knowledge/docs/manual', async (request, reply) => {

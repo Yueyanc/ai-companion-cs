@@ -36,7 +36,9 @@ import type {
   KnowledgeFolder,
   KnowledgeSource,
   KnowledgeTag,
+  MessageAttachment,
   OpsActionRecord,
+  ParsedDocumentFileResult,
   QaAutopilotConfig,
   QaCurationEvent,
   QaCurationRunResult,
@@ -411,6 +413,62 @@ export const companionApi = {
       body: JSON.stringify(input)
     });
     return data.doc;
+  },
+  async parseKnowledgeFile(file: File): Promise<ParsedDocumentFileResult> {
+    const res = await fetch('/api/knowledge/parse-file', {
+      method: 'POST',
+      credentials: 'include',
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'x-filename': encodeURIComponent(file.name || 'document'),
+        'x-mime-type': file.type || ''
+      },
+      body: file
+    });
+    const text = await res.text();
+    let json: Record<string, unknown> = {};
+    if (text) {
+      try {
+        json = JSON.parse(text) as Record<string, unknown>;
+      } catch {
+        // ignore non-json
+      }
+    }
+    if (!res.ok) {
+      if (res.status === 401) unauthorizedHandler?.();
+      throw new ApiError(res.status, String(json.message || `解析文件失败 (${res.status})`));
+    }
+    return json.parsed as ParsedDocumentFileResult;
+  },
+  async uploadMediaFile(
+    file: Blob,
+    filename: string,
+    mediaType?: string
+  ): Promise<MessageAttachment> {
+    const resolvedType = mediaType || file.type || 'image/png';
+    const res = await fetch('/api/media/upload', {
+      method: 'POST',
+      credentials: 'include',
+      headers: {
+        'Content-Type': resolvedType,
+        'x-filename': encodeURIComponent(filename || 'upload.png')
+      },
+      body: file
+    });
+    const text = await res.text();
+    let json: Record<string, unknown> = {};
+    if (text) {
+      try {
+        json = JSON.parse(text) as Record<string, unknown>;
+      } catch {
+        // ignore non-json
+      }
+    }
+    if (!res.ok) {
+      if (res.status === 401) unauthorizedHandler?.();
+      throw new ApiError(res.status, String(json.message || `上传图片/视频失败 (${res.status})`));
+    }
+    return json.attachment as MessageAttachment;
   },
   async updateDoc(id: string, patch: UpdateKnowledgeDocInput): Promise<KnowledgeDoc> {
     const data = await req<{ doc: KnowledgeDoc }>(

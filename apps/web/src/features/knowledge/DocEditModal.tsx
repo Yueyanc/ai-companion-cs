@@ -4,7 +4,9 @@ import {
   ArchiveRestore,
   Edit3,
   ExternalLink,
+  FileUp,
   Folder,
+  ImagePlus,
   Loader2,
   Plus,
   Save,
@@ -13,6 +15,8 @@ import {
   X
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { toast } from 'sonner';
+import { companionApi } from '../../api/client';
 import { Button } from '../../components/ui/button';
 import {
   Dialog,
@@ -83,9 +87,14 @@ export function DocEditModal({
   const [tagsDraft, setTagsDraft] = useState<string[]>([]);
   const [bodyDraft, setBodyDraft] = useState('');
   const [newTagInput, setNewTagInput] = useState('');
+  const [importingFile, setImportingFile] = useState(false);
+  const [uploadingMedia, setUploadingMedia] = useState(false);
   const [saving, setSaving] = useState(false);
 
   const initializedDocIdRef = useRef<string | null>(null);
+  const bodyTextareaRef = useRef<HTMLTextAreaElement>(null);
+  const docFileInputRef = useRef<HTMLInputElement>(null);
+  const mediaInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     if (!open || !doc) {
@@ -141,6 +150,87 @@ export function DocEditModal({
       setTagsDraft(prev => [...prev, clean]);
     }
     setNewTagInput('');
+  }
+
+  function insertAtBodyCursor(snippet: string) {
+    const el = bodyTextareaRef.current;
+    if (!el) {
+      setBodyDraft(prev => (prev.trim() ? `${prev.trim()}\n\n${snippet}` : snippet));
+      return;
+    }
+    const start = el.selectionStart ?? bodyDraft.length;
+    const end = el.selectionEnd ?? bodyDraft.length;
+    const before = bodyDraft.slice(0, start);
+    const after = bodyDraft.slice(end);
+    const prefix = before && !before.endsWith('\n') ? '\n\n' : '';
+    const suffix = after && !after.startsWith('\n') ? '\n\n' : '';
+    setBodyDraft(`${before}${prefix}${snippet}${suffix}${after}`);
+  }
+
+  async function handleInsertMediaFiles(files: FileList | File[] | null | undefined) {
+    if (!files || files.length === 0) return;
+    setUploadingMedia(true);
+    try {
+      const snippets: string[] = [];
+      for (const file of Array.from(files)) {
+        const isVideo =
+          file.type.startsWith('video/') || /\.(?:mp4|mov|webm|m4v)$/i.test(file.name);
+        const att = await companionApi.uploadMediaFile(
+          file,
+          file.name || `doc_media_${Date.now()}.${isVideo ? 'mp4' : 'png'}`,
+          file.type || (isVideo ? 'video/mp4' : 'image/png')
+        );
+        const label = (att.filename || (isVideo ? '文档视频' : '文档图片')).replace(/[[\]()]/g, '');
+        snippets.push(`![${label}](${att.url}${isVideo ? '#video' : ''})`);
+      }
+      if (snippets.length > 0) {
+        insertAtBodyCursor(snippets.join('\n\n'));
+        toast.success(`已插入 ${snippets.length} 个图片/视频素材`);
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '插入图片/视频失败');
+    } finally {
+      setUploadingMedia(false);
+    }
+  }
+
+  async function handleImportReplaceFile(files: FileList | null | undefined) {
+    const file = files?.[0];
+    if (!file) return;
+    if (file.size > 50 * 1024 * 1024) {
+      toast.error('单个文档请控制在 50MB 以内');
+      return;
+    }
+    setImportingFile(true);
+    try {
+      const parsed = await companionApi.parseKnowledgeFile(file);
+      if (parsed.markdown.trim()) {
+        setBodyDraft(parsed.markdown.trim());
+      }
+      if (parsed.warnings.length > 0) toast.warning(parsed.warnings[0]);
+      const imgHint = parsed.imageCount > 0 ? `，自动提取 ${parsed.imageCount} 张配图` : '';
+      toast.success(`已从「${file.name}」导入正文${imgHint}`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '导入文档失败');
+    } finally {
+      setImportingFile(false);
+    }
+  }
+
+  function handleBodyPaste(e: React.ClipboardEvent<HTMLTextAreaElement>) {
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    const imgs: File[] = [];
+    for (const item of Array.from(items)) {
+      if (item.kind === 'file' && item.type.startsWith('image/')) {
+        const f = item.getAsFile();
+        if (f) imgs.push(f);
+      }
+    }
+    if (imgs.length > 0) {
+      e.preventDefault();
+      void handleInsertMediaFiles(imgs);
+    }
   }
 
   async function handleSaveEdit() {
@@ -424,19 +514,70 @@ export function DocEditModal({
 
               {/* Markdown Body */}
               <div>
-                <div className="mb-1 flex items-center justify-between">
+                <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
                   <label className="text-[11px] font-medium text-[var(--text-secondary)]">
-                    正文内容（Markdown）
+                    正文内容（Markdown · 支持 Ctrl+V 粘贴截图）
                   </label>
-                  <span className="text-[10px] tabular-nums text-[var(--text-muted)]">
-                    {bodyDraft.length} 字
-                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      ref={docFileInputRef}
+                      type="file"
+                      accept=".docx,.pdf,.zip,.md,.markdown,.html,.htm,.txt"
+                      className="hidden"
+                      onChange={e => {
+                        void handleImportReplaceFile(e.target.files);
+                        e.target.value = '';
+                      }}
+                    />
+                    <input
+                      ref={mediaInputRef}
+                      type="file"
+                      multiple
+                      accept="image/*,video/*"
+                      className="hidden"
+                      onChange={e => {
+                        void handleInsertMediaFiles(e.target.files);
+                        e.target.value = '';
+                      }}
+                    />
+                    <button
+                      type="button"
+                      disabled={saving || importingFile}
+                      onClick={() => docFileInputRef.current?.click()}
+                      className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--surface-card)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:border-[var(--brand)] hover:text-[var(--brand)] disabled:opacity-50"
+                    >
+                      {importingFile ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <FileUp className="h-3 w-3 text-[var(--brand)]" />
+                      )}
+                      导入 Word / PDF
+                    </button>
+                    <button
+                      type="button"
+                      disabled={saving || uploadingMedia}
+                      onClick={() => mediaInputRef.current?.click()}
+                      className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--surface-card)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:border-[var(--brand)] hover:text-[var(--brand)] disabled:opacity-50"
+                    >
+                      {uploadingMedia ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <ImagePlus className="h-3 w-3 text-emerald-600" />
+                      )}
+                      插入图片 / 视频
+                    </button>
+                    <span className="text-[10px] tabular-nums text-[var(--text-muted)]">
+                      {bodyDraft.length} 字
+                    </span>
+                  </div>
                 </div>
                 <textarea
+                  ref={bodyTextareaRef}
                   value={bodyDraft}
                   onChange={e => setBodyDraft(e.target.value)}
+                  onPaste={handleBodyPaste}
                   rows={13}
-                  placeholder="支持 Markdown 标题、列表、表格、代码块…"
+                  placeholder="支持 Markdown 标题、列表、表格、代码块，可直接 Ctrl+V 粘贴截图…"
                   className="min-h-[260px] w-full resize-y rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-canvas)] p-3 font-mono text-xs leading-relaxed focus:border-[var(--brand)] focus:outline-none"
                 />
               </div>

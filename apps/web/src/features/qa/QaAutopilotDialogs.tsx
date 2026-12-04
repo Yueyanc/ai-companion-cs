@@ -25,6 +25,7 @@ import {
   HelpCircle,
   History,
   ImageOff,
+  ImagePlus,
   Loader2,
   MessageSquarePlus,
   MessageSquareQuote,
@@ -37,6 +38,7 @@ import {
   Square,
   Users,
   Wand2,
+  X,
   ZoomIn
 } from 'lucide-react';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
@@ -185,6 +187,15 @@ export function ToggleSwitch({
 
 /* ==================== 1. TRANSCRIPT INGEST DIALOG ==================== */
 
+const MAX_INGEST_DOC_BYTES = 30 * 1024 * 1024; // 30 MB
+const MAX_INGEST_IMAGE_BYTES = 20 * 1024 * 1024; // 20 MB
+const MAX_INGEST_IMAGES = 16;
+
+function isImageFileLike(file: File): boolean {
+  if (file.type.startsWith('image/')) return true;
+  return /\.(?:png|jpe?g|webp|gif|bmp)$/i.test(file.name);
+}
+
 export function TranscriptIngestDialog({
   open,
   onOpenChange,
@@ -197,40 +208,119 @@ export function TranscriptIngestDialog({
   onViewEvents: () => void;
 }) {
   const [transcript, setTranscript] = useState('');
+  const [attachments, setAttachments] = useState<MessageAttachment[]>([]);
   const [sourceLabel, setSourceLabel] = useState('');
   const [scopeTag, setScopeTag] = useState('通用');
+  const [parsingFiles, setParsingFiles] = useState(false);
   const [ingesting, setIngesting] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const [result, setResult] = useState<QaCurationRunResult | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const imageInputRef = useRef<HTMLInputElement>(null);
 
-  async function handleLoadFile(file: File | undefined | null) {
-    if (!file) return;
-    if (file.size > 512 * 1024) {
-      toast.error('单个文本文件请控制在 500KB 以内');
-      return;
-    }
+  function mergeAttachments(incoming: MessageAttachment[]) {
+    if (incoming.length === 0) return;
+    setAttachments(prev => {
+      const seen = new Set(prev.map(a => a.url));
+      const next = [...prev];
+      for (const att of incoming) {
+        if (!att.url || seen.has(att.url)) continue;
+        if (next.length >= MAX_INGEST_IMAGES) break;
+        seen.add(att.url);
+        next.push(att);
+      }
+      return next;
+    });
+  }
+
+  async function handleLoadFiles(fileList: FileList | File[] | null | undefined) {
+    if (!fileList || fileList.length === 0) return;
+    const files = Array.from(fileList);
+    setParsingFiles(true);
     try {
-      const content = await file.text();
-      setTranscript(content.slice(0, 75_000));
-      if (!sourceLabel.trim()) setSourceLabel(file.name.replace(/\.[^.]+$/, ''));
-    } catch {
-      toast.error('读取文件失败');
+      for (const file of files) {
+        if (isImageFileLike(file)) {
+          if (file.size > MAX_INGEST_IMAGE_BYTES) {
+            toast.error(`图片「${file.name}」超过 20MB 限制`);
+            continue;
+          }
+          const att = await companionApi.uploadMediaFile(
+            file,
+            file.name || `screenshot_${Date.now()}.png`,
+            file.type || 'image/png'
+          );
+          mergeAttachments([att]);
+          if (!sourceLabel.trim() && file.name && !/^image\.png$/i.test(file.name)) {
+            setSourceLabel(file.name.replace(/\.[^.]+$/, ''));
+          }
+          toast.success(`已添加图片「${att.filename}」`);
+          continue;
+        }
+
+        if (file.size > MAX_INGEST_DOC_BYTES) {
+          toast.error(`文件「${file.name}」超过 30MB 限制`);
+          continue;
+        }
+
+        const parsed = await companionApi.parseKnowledgeFile(file);
+        if (parsed.markdown.trim()) {
+          setTranscript(prev => {
+            const next = prev.trim()
+              ? `${prev.trim()}\n\n${parsed.markdown.trim()}`
+              : parsed.markdown.trim();
+            return next.slice(0, 145_000);
+          });
+        }
+        if (parsed.attachments.length > 0) {
+          mergeAttachments(parsed.attachments);
+        }
+        if (!sourceLabel.trim() && parsed.title) {
+          setSourceLabel(parsed.title);
+        }
+        if (parsed.warnings.length > 0) {
+          toast.warning(parsed.warnings[0]);
+        }
+        const imgHint =
+          parsed.imageCount > 0 ? `，自动提取 ${parsed.imageCount} 张配图` : '';
+        toast.success(`已解析「${file.name}」${imgHint}`);
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '导入文件失败');
+    } finally {
+      setParsingFiles(false);
+    }
+  }
+
+  function handlePaste(e: React.ClipboardEvent<HTMLTextAreaElement>) {
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    const pastedImages: File[] = [];
+    for (const item of Array.from(items)) {
+      if (item.kind === 'file' && item.type.startsWith('image/')) {
+        const f = item.getAsFile();
+        if (f) pastedImages.push(f);
+      }
+    }
+    if (pastedImages.length > 0) {
+      e.preventDefault();
+      void handleLoadFiles(pastedImages);
     }
   }
 
   async function handleRun() {
-    if (!transcript.trim()) return;
+    if (transcript.trim().length < 4 && attachments.length === 0) return;
     setIngesting(true);
     setResult(null);
     try {
       const res = await companionApi.ingestQaTranscript({
         transcript: transcript.trim(),
+        attachments,
         sourceLabel: sourceLabel.trim() || '聊天记录投喂',
         scopeTag: scopeTag.trim() || '通用'
       });
       setResult(res);
       setTranscript('');
+      setAttachments([]);
       await onDone();
       toast.success(res.summary);
     } catch (err) {
@@ -240,10 +330,12 @@ export function TranscriptIngestDialog({
     }
   }
 
+  const canSubmit = !ingesting && !parsingFiles && (transcript.trim().length >= 4 || attachments.length > 0);
+
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
-        className={cn('max-w-lg', dragOver && 'border-[var(--brand)]')}
+        className={cn('max-w-xl', dragOver && 'border-[var(--brand)]')}
         onDragOver={e => {
           e.preventDefault();
           setDragOver(true);
@@ -252,14 +344,14 @@ export function TranscriptIngestDialog({
         onDrop={e => {
           e.preventDefault();
           setDragOver(false);
-          void handleLoadFile(e.dataTransfer.files?.[0]);
+          void handleLoadFiles(e.dataTransfer.files);
         }}
       >
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
             <Sparkles className="h-4 w-4 text-[var(--brand)]" />
-            投喂聊天记录
-            <HoverTip content="粘贴微信/企微/飞书聊天记录或拖入 .txt/.md 文件，AI 自动脱敏、去重、合并或覆盖旧规则。" />
+            投喂记录 / 带图文档
+            <HoverTip content="支持粘贴群聊记录、直接粘贴/上传截图，或拖入 Word (.docx)、PDF、含图压缩包 (.zip)、Markdown/TXT（最高 30MB）。AI 会自动识图、脱敏、去重并覆盖旧规则。" />
           </DialogTitle>
         </DialogHeader>
 
@@ -269,28 +361,99 @@ export function TranscriptIngestDialog({
               rows={7}
               value={transcript}
               onChange={e => setTranscript(e.target.value)}
-              placeholder="粘贴群聊记录、公告或答疑片段（也可直接拖入 .txt / .md 文件）…"
-              className="w-full resize-y rounded-xl border border-[var(--border-strong)] bg-[var(--surface-canvas)] p-3 text-xs leading-relaxed placeholder:text-[var(--text-muted)] focus:border-[var(--brand)] focus:outline-none"
+              onPaste={handlePaste}
+              placeholder="粘贴群聊记录/公告，直接 Ctrl+V 粘贴截图，或拖入 Word(.docx) / PDF / 带图文档 / 图片（最高 30MB）…"
+              className="w-full resize-y rounded-xl border border-[var(--border-strong)] bg-[var(--surface-canvas)] p-3 pb-10 text-xs leading-relaxed placeholder:text-[var(--text-muted)] focus:border-[var(--brand)] focus:outline-none"
             />
             <input
               ref={fileInputRef}
               type="file"
-              accept=".txt,.md,.log,.csv"
+              multiple
+              accept=".docx,.pdf,.zip,.md,.markdown,.txt,.html,.htm,.log,.csv,image/*"
               className="hidden"
               onChange={e => {
-                void handleLoadFile(e.target.files?.[0]);
+                void handleLoadFiles(e.target.files);
                 e.target.value = '';
               }}
             />
-            <button
-              type="button"
-              onClick={() => fileInputRef.current?.click()}
-              className="pressable absolute bottom-2.5 right-2.5 inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-card)] px-2 py-1 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-            >
-              <FileUp className="h-3 w-3" />
-              导入文件
-            </button>
+            <input
+              ref={imageInputRef}
+              type="file"
+              multiple
+              accept="image/*"
+              className="hidden"
+              onChange={e => {
+                void handleLoadFiles(e.target.files);
+                e.target.value = '';
+              }}
+            />
+            <div className="absolute bottom-2.5 right-2.5 flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={parsingFiles || ingesting}
+                onClick={() => imageInputRef.current?.click()}
+                className="pressable inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-card)] px-2 py-1 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] disabled:opacity-50"
+              >
+                <ImagePlus className="h-3 w-3 text-emerald-600" />
+                传图 / 截图
+              </button>
+              <button
+                type="button"
+                disabled={parsingFiles || ingesting}
+                onClick={() => fileInputRef.current?.click()}
+                className="pressable inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-card)] px-2 py-1 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] disabled:opacity-50"
+              >
+                {parsingFiles ? (
+                  <Loader2 className="h-3 w-3 animate-spin text-[var(--brand)]" />
+                ) : (
+                  <FileUp className="h-3 w-3 text-[var(--brand)]" />
+                )}
+                {parsingFiles ? '解析中…' : '导入 Word / PDF / 文件'}
+              </button>
+            </div>
           </div>
+
+          {attachments.length > 0 ? (
+            <div className="space-y-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-canvas)] p-2.5">
+              <div className="flex items-center justify-between text-[11px] text-[var(--text-secondary)]">
+                <span>
+                  已附带 <b className="text-[var(--text-primary)]">{attachments.length}</b> 张图片（AI 将自动识图提炼并在出处中保留原图）
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setAttachments([])}
+                  className="text-[10.5px] text-[var(--text-muted)] hover:text-rose-500"
+                >
+                  清空图片
+                </button>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {attachments.map(att => (
+                  <div
+                    key={att.url}
+                    className="group relative h-14 w-14 overflow-hidden rounded-lg border border-[var(--border-strong)] bg-[var(--surface-card)]"
+                    title={att.filename}
+                  >
+                    <img
+                      src={att.url}
+                      alt={att.filename}
+                      className="h-full w-full object-cover"
+                    />
+                    <button
+                      type="button"
+                      aria-label={`移除 ${att.filename}`}
+                      onClick={() =>
+                        setAttachments(prev => prev.filter(item => item.url !== att.url))
+                      }
+                      className="absolute right-0.5 top-0.5 flex h-4 w-4 items-center justify-center rounded-full bg-black/70 text-white opacity-90 hover:bg-rose-600"
+                    >
+                      <X className="h-2.5 w-2.5" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          ) : null}
 
           <div className="grid grid-cols-2 gap-2">
             <input
@@ -334,13 +497,13 @@ export function TranscriptIngestDialog({
           <Button
             variant="primary"
             size="sm"
-            disabled={ingesting || transcript.trim().length < 4}
+            disabled={!canSubmit}
             onClick={() => void handleRun()}
           >
             {ingesting ? (
               <>
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                AI 消化中…
+                {attachments.length > 0 ? 'AI 识图消化中…' : 'AI 消化中…'}
               </>
             ) : (
               <>
@@ -813,7 +976,10 @@ export function QaEditorDialog({
   const [scopeTag, setScopeTag] = useState('通用');
   const [riskLevel, setRiskLevel] = useState<QaRiskLevel>('low');
   const [ttlHours, setTtlHours] = useState<string>('');
+  const [manualMedia, setManualMedia] = useState<MessageAttachment[]>([]);
+  const [uploadingMedia, setUploadingMedia] = useState(false);
   const [saving, setSaving] = useState(false);
+  const mediaInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     if (!open) return;
@@ -823,6 +989,10 @@ export function QaEditorDialog({
       setAnswer(editing.answer);
       setScopeTag(editing.scopeTag || '通用');
       setRiskLevel(editing.riskLevel || 'low');
+      const existingManualAtts = (editing.sourceEvidence ?? [])
+        .filter(ev => ev.messageId === 'manual_media')
+        .flatMap(ev => ev.attachments ?? []);
+      setManualMedia(existingManualAtts);
       if (editing.expiresAt) {
         const hrs = Math.max(
           1,
@@ -839,8 +1009,52 @@ export function QaEditorDialog({
       setScopeTag('通用');
       setRiskLevel('low');
       setTtlHours('');
+      setManualMedia([]);
     }
   }, [open, editing]);
+
+  async function handleUploadQaMedia(files: FileList | File[] | null | undefined) {
+    if (!files || files.length === 0) return;
+    setUploadingMedia(true);
+    try {
+      for (const file of Array.from(files)) {
+        const isImg = isImageFileLike(file);
+        const isVid = file.type.startsWith('video/') || /\.(?:mp4|mov|webm|m4v)$/i.test(file.name);
+        if (!isImg && !isVid) {
+          toast.error(`「${file.name}」仅支持图片或视频素材`);
+          continue;
+        }
+        const att = await companionApi.uploadMediaFile(
+          file,
+          file.name || `qa_media_${Date.now()}.${isVid ? 'mp4' : 'png'}`,
+          file.type || (isVid ? 'video/mp4' : 'image/png')
+        );
+        setManualMedia(prev =>
+          prev.some(a => a.url === att.url) || prev.length >= 6 ? prev : [...prev, att]
+        );
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '上传素材失败');
+    } finally {
+      setUploadingMedia(false);
+    }
+  }
+
+  function handleAnswerPaste(e: React.ClipboardEvent<HTMLTextAreaElement>) {
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    const imgs: File[] = [];
+    for (const item of Array.from(items)) {
+      if (item.kind === 'file' && item.type.startsWith('image/')) {
+        const f = item.getAsFile();
+        if (f) imgs.push(f);
+      }
+    }
+    if (imgs.length > 0) {
+      e.preventDefault();
+      void handleUploadQaMedia(imgs);
+    }
+  }
 
   async function handleSave() {
     if (!question.trim() || !answer.trim()) return;
@@ -856,6 +1070,23 @@ export function QaEditorDialog({
           ? new Date(Date.now() + parsedTtl * 3_600_000).toISOString()
           : null;
 
+      const preservedEvidence = (editing?.sourceEvidence ?? []).filter(
+        ev => ev.messageId !== 'manual_media'
+      );
+      const nextEvidence: QaSourceEvidence[] =
+        manualMedia.length > 0
+          ? [
+              ...preservedEvidence,
+              {
+                messageId: 'manual_media',
+                senderName: '运营配图',
+                sentAt: new Date().toISOString(),
+                content: '人工附带的教程配图/视频素材',
+                attachments: manualMedia
+              }
+            ]
+          : preservedEvidence;
+
       if (editing) {
         await companionApi.updateQa(editing.id, {
           question: question.trim(),
@@ -863,7 +1094,8 @@ export function QaEditorDialog({
           answer: answer.trim(),
           scopeTag: scopeTag.trim() || '通用',
           riskLevel,
-          expiresAt
+          expiresAt,
+          sourceEvidence: nextEvidence
         });
         toast.success('已保存修改');
       } else {
@@ -877,7 +1109,8 @@ export function QaEditorDialog({
           sanitizationNotes: '',
           riskLevel,
           autoManaged: false,
-          expiresAt
+          expiresAt,
+          ...(nextEvidence.length > 0 ? { sourceEvidence: nextEvidence } : {})
         });
         toast.success('已上架生效');
       }
@@ -947,13 +1180,73 @@ export function QaEditorDialog({
             className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--surface-canvas)] p-2.5 focus:border-[var(--brand)] focus:outline-none"
           />
 
-          <textarea
-            rows={5}
-            value={answer}
-            onChange={e => setAnswer(e.target.value)}
-            placeholder="纯文本标准回复…"
-            className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--surface-canvas)] p-2.5 leading-relaxed focus:border-[var(--brand)] focus:outline-none"
-          />
+          <div className="relative">
+            <textarea
+              rows={5}
+              value={answer}
+              onChange={e => setAnswer(e.target.value)}
+              onPaste={handleAnswerPaste}
+              placeholder="纯文本标准回复（支持 Ctrl+V 粘贴附带教程截图）…"
+              className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--surface-canvas)] p-2.5 pb-9 leading-relaxed focus:border-[var(--brand)] focus:outline-none"
+            />
+            <input
+              ref={mediaInputRef}
+              type="file"
+              multiple
+              accept="image/*,video/*"
+              className="hidden"
+              onChange={e => {
+                void handleUploadQaMedia(e.target.files);
+                e.target.value = '';
+              }}
+            />
+            <button
+              type="button"
+              disabled={uploadingMedia}
+              onClick={() => mediaInputRef.current?.click()}
+              className="pressable absolute bottom-2 right-2 inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--surface-card)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+            >
+              {uploadingMedia ? (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              ) : (
+                <ImagePlus className="h-3 w-3 text-emerald-600" />
+              )}
+              附带配图 / 视频
+            </button>
+          </div>
+
+          {manualMedia.length > 0 ? (
+            <div className="flex flex-wrap items-center gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-canvas)] p-2">
+              {manualMedia.map(att => (
+                <div
+                  key={att.url}
+                  className="relative h-12 w-12 overflow-hidden rounded-md border border-[var(--border-strong)] bg-[var(--surface-card)]"
+                  title={att.filename}
+                >
+                  {att.kind === 'video' ? (
+                    <div className="flex h-full w-full items-center justify-center bg-slate-900 text-[10px] font-medium text-white">
+                      视频
+                    </div>
+                  ) : (
+                    <img src={att.url} alt={att.filename} className="h-full w-full object-cover" />
+                  )}
+                  <button
+                    type="button"
+                    aria-label={`移除 ${att.filename}`}
+                    onClick={() =>
+                      setManualMedia(prev => prev.filter(item => item.url !== att.url))
+                    }
+                    className="absolute right-0.5 top-0.5 flex h-4 w-4 items-center justify-center rounded-full bg-black/70 text-white hover:bg-rose-600"
+                  >
+                    <X className="h-2.5 w-2.5" />
+                  </button>
+                </div>
+              ))}
+              <span className="text-[10.5px] text-[var(--text-muted)]">
+                AI 回答该问题时可直接发给学员
+              </span>
+            </div>
+          ) : null}
         </div>
 
         <DialogFooter className="mt-4">

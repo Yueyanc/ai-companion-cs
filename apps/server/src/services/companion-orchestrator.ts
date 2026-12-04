@@ -61,6 +61,7 @@ import type {
 import {
   computeAnchoredExpiresAt,
   isTimestampExpired,
+  parseTranscriptToMessages,
   type ExtractedQaCandidate,
   type QaDistiller,
   type SourceChatMessage
@@ -2195,13 +2196,156 @@ export class CompanionOrchestrator implements HandoffNotifier {
   }
 
   /**
-   * Ingests any pasted WeChat/WeCom/Feishu chat log or ops note straight through the AI Curator.
+   * Ingests any pasted WeChat/WeCom/Feishu chat log, ops note, rich document (with embedded
+   * `/api/media/...` images), or uploaded screenshots straight through the multimodal AI Curator.
    */
   async ingestQaTranscript(input: IngestQaTranscriptInput): Promise<QaCurationRunResult> {
     const tags = (await this.knowledgeRepo.listTags()).map(t => t.name);
     const sourceLabel = input.sourceLabel?.trim() || '聊天记录一键投喂';
+    const nowIso = new Date().toISOString();
+    const rawTranscript = (input.transcript ?? '').trim();
+
+    // 1. Collect deduplicated attachments from explicit uploads AND local `/api/media/<id>` embeds in transcript
+    const attByUrl = new Map<string, MessageAttachment>();
+    for (const att of input.attachments ?? []) {
+      const cleanUrl = att.url?.trim();
+      if (!cleanUrl || attByUrl.has(cleanUrl)) continue;
+      attByUrl.set(cleanUrl, att);
+    }
+
+    const localMediaRe = /!\[([^\]]*)\]\((<[^>]+>|\/api\/media\/[a-zA-Z0-9_-]+(?:#video)?)\)/g;
+    if (this.mediaStore && rawTranscript) {
+      for (const m of rawTranscript.matchAll(localMediaRe)) {
+        const rawUrl = (m[2] ?? '').replace(/^<|>$/g, '').trim();
+        const urlWithoutHash = rawUrl.replace(/#.*$/, '');
+        if (!urlWithoutHash || attByUrl.has(urlWithoutHash)) continue;
+        const stored = await this.mediaStore.resolveLocalUrl(urlWithoutHash).catch(() => null);
+        if (stored) {
+          attByUrl.set(urlWithoutHash, this.mediaStore.toAttachment(stored));
+        }
+      }
+    }
+
+    const allAttachments = [...attByUrl.values()].slice(0, 16);
+
+    // 2. Transcribe attached/embedded images via multimodal LLM so visual rules/screenshots enter Q&A distillation
+    const visualDescByUrl = new Map<string, string>();
+    if (this.mediaStore && allAttachments.length > 0 && this.qaDistiller.isLlmConfigured()) {
+      const concurrency = 3;
+      let cursor = 0;
+      const workers = Array.from(
+        { length: Math.min(concurrency, allAttachments.length) },
+        async () => {
+          while (cursor < allAttachments.length) {
+            const att = allAttachments[cursor]!;
+            cursor += 1;
+            try {
+              const desc = await this.qaDistiller.analyzeMediaForChatMessage(
+                this.mediaStore!,
+                [att],
+                rawTranscript.slice(0, 260) || sourceLabel
+              );
+              if (desc.trim()) {
+                visualDescByUrl.set(att.url, desc.trim());
+              }
+            } catch {
+              // Non-fatal: still keep image attachment provenance
+            }
+          }
+        }
+      );
+      await Promise.all(workers);
+    }
+
+    // 3. Build structured SourceChatMessage list preserving line-level timestamps, speakers AND image provenance
+    const structuredMessages: SourceChatMessage[] = [];
+    const referencedUrls = new Set<string>();
+
+    if (rawTranscript) {
+      const parsedLines = parseTranscriptToMessages(rawTranscript);
+
+      for (const msg of parsedLines) {
+        const lineAttachments: MessageAttachment[] = [];
+        const lineVisualNotes: string[] = [];
+        const stripped = msg.content.replace(
+          localMediaRe,
+          (_full, rawAlt: string, rawTarget: string) => {
+            const cleanUrl = rawTarget.replace(/^<|>$/g, '').replace(/#.*$/, '').trim();
+            const att = attByUrl.get(cleanUrl);
+            if (att) {
+              referencedUrls.add(cleanUrl);
+              if (!lineAttachments.some(a => a.url === att.url)) {
+                lineAttachments.push(att);
+              }
+              const visual = visualDescByUrl.get(att.url);
+              const label = rawAlt.trim() || att.filename || '文档图片';
+              if (visual) {
+                const note = `[图片「${label}」识别内容：${visual}]`;
+                lineVisualNotes.push(note);
+                return note;
+              }
+              return '';
+            }
+            return '';
+          }
+        );
+
+        const cleanedContent = stripped.replace(/\n{3,}/g, '\n\n').trim();
+        if (cleanedContent) {
+          structuredMessages.push({
+            ...msg,
+            content: cleanedContent,
+            ...(lineAttachments.length > 0 ? { attachments: lineAttachments } : {})
+          });
+        } else if (lineAttachments.length > 0) {
+          // Image-only line (e.g. screenshot placed right below a Q&A answer or paragraph):
+          // attach directly to the immediately preceding message so Q/A provenance keeps the image!
+          const prev = structuredMessages[structuredMessages.length - 1];
+          if (prev) {
+            const merged = [...(prev.attachments ?? [])];
+            for (const att of lineAttachments) {
+              if (!merged.some(a => a.url === att.url)) merged.push(att);
+            }
+            prev.attachments = merged;
+            if (lineVisualNotes.length > 0) {
+              prev.content = `${prev.content}\n${lineVisualNotes.join('\n')}`;
+            }
+          } else {
+            const labels = lineAttachments.map(a => a.filename || '文档图片').join('、');
+            structuredMessages.push({
+              ...msg,
+              senderName: msg.senderName || sourceLabel,
+              sentAt: msg.sentAt ?? nowIso,
+              content:
+                lineVisualNotes.length > 0 ? lineVisualNotes.join('\n') : `[附带图片：${labels}]`,
+              attachments: lineAttachments
+            });
+          }
+        }
+      }
+    }
+
+    // Add standalone uploaded/pasted images not already referenced inline in transcript
+    let extraImgIdx = 0;
+    for (const att of allAttachments) {
+      if (referencedUrls.has(att.url)) continue;
+      extraImgIdx += 1;
+      const visual = visualDescByUrl.get(att.url);
+      structuredMessages.push({
+        messageId: `ingest_img_${extraImgIdx}`,
+        senderName: sourceLabel,
+        sentAt: nowIso,
+        content: visual
+          ? `[图片「${att.filename}」识别内容] ${visual}`
+          : `[上传图片：${att.filename}]`,
+        attachments: [att]
+      });
+    }
+
+    const enrichedTranscript = structuredMessages.map(m => m.content).join('\n');
     const candidates = await this.qaDistiller.extractCandidatesFromTranscript({
-      transcript: input.transcript,
+      transcript: enrichedTranscript || rawTranscript,
+      messages: structuredMessages.length > 0 ? structuredMessages : undefined,
       defaultScopeTag: input.scopeTag?.trim() || '通用',
       availableTags: tags,
       sourceLabel
@@ -2216,7 +2360,10 @@ export class CompanionOrchestrator implements HandoffNotifier {
         expired: 0,
         notifiedFeishu: false,
         events: [],
-        summary: 'AI 未在这段记录中发现可复用的有效问答（闲聊/个案已自动过滤）'
+        summary:
+          allAttachments.length > 0
+            ? `已解析 ${allAttachments.length} 张图片，但 AI 未在内容中发现可复用的有效问答（闲聊/无业务信息已过滤）`
+            : 'AI 未在这段记录中发现可复用的有效问答（闲聊/个案已自动过滤）'
       };
     }
     return this.curateCandidates({
